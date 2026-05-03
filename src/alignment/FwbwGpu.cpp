@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cmath>
 #include <limits>
+#include <vector>
 
 #ifdef HAVE_CUDA
 #include "FwbwGpuKernels.cuh"
@@ -16,6 +17,13 @@ namespace {
 static const int FWBW_GPU_MAX_ROWS_V0 = 320;
 static const int FWBW_GPU_MAX_COLS_V0 = 320;
 static const int FWBW_GPU_MAX_BLOCK_LENGTH_V0 = 32;
+static const uint64_t FWBW_GPU_TINY_CELLS = 16ULL * 1024ULL;
+static const uint64_t FWBW_GPU_SMALL_CELLS = 64ULL * 1024ULL;
+static const uint64_t FWBW_GPU_MEDIUM_CELLS = 256ULL * 1024ULL;
+static const uint64_t FWBW_GPU_LARGE_CELLS = 1024ULL * 1024ULL;
+static const uint64_t FWBW_GPU_DEFAULT_MAX_CELLS_PER_PAIR = FWBW_GPU_LARGE_CELLS;
+static const uint64_t FWBW_GPU_DEFAULT_MAX_CELLS_PER_BATCH = FWBW_GPU_LARGE_CELLS;
+static const uint64_t FWBW_GPU_DEFAULT_MAX_SCRATCH_BYTES = 512ULL * 1024ULL * 1024ULL;
 
 bool isSupportedSimdWidth(int width) {
     return width == 0 || width == 4 || width == 8 || width == 16;
@@ -47,6 +55,60 @@ bool checkedMul(uint64_t lhs, uint64_t rhs, uint64_t& out) {
     }
     out = lhs * rhs;
     return true;
+}
+
+FwbwGpuLimits normalizeLimits(const FwbwGpuLimits& limits) {
+    FwbwGpuLimits normalized = limits;
+    if (normalized.maxCellsPerPair == 0) {
+        normalized.maxCellsPerPair = FWBW_GPU_DEFAULT_MAX_CELLS_PER_PAIR;
+    }
+    if (normalized.maxCellsPerBatch == 0) {
+        normalized.maxCellsPerBatch = FWBW_GPU_DEFAULT_MAX_CELLS_PER_BATCH;
+    }
+    if (normalized.maxGpuScratchBytes == 0) {
+        normalized.maxGpuScratchBytes = FWBW_GPU_DEFAULT_MAX_SCRATCH_BYTES;
+    }
+    if (normalized.maxRowsPerPair <= 0) {
+        normalized.maxRowsPerPair = FWBW_GPU_MAX_ROWS_V0;
+    }
+    if (normalized.maxColsPerPair <= 0) {
+        normalized.maxColsPerPair = FWBW_GPU_MAX_COLS_V0;
+    }
+    return normalized;
+}
+
+void clearPlan(FwbwGpuBatchPlan& plan) {
+    plan.numPairs = 0;
+    plan.eligiblePairs = 0;
+    plan.fallbackPairs = 0;
+    for (int i = 0; i < FWBW_GPU_BUCKET_COUNT; ++i) {
+        plan.bucketCounts[i] = 0;
+    }
+    plan.totalCells = 0;
+    plan.requiredScoreCells = 0;
+    plan.requiredProbCells = 0;
+    plan.estimatedGpuScratchBytes = 0;
+    plan.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+}
+
+uint64_t gpuScratchBytesFor(uint64_t requiredScoreCells, uint64_t requiredProbCells, int eligiblePairs, bool& ok) {
+    ok = true;
+    uint64_t scoreBytes = 0;
+    uint64_t probBytes = 0;
+    uint64_t pairBytes = 0;
+    uint64_t resultBytes = 0;
+    uint64_t total = 0;
+    if (!checkedMul(requiredScoreCells, static_cast<uint64_t>(sizeof(float)), scoreBytes) ||
+        !checkedMul(requiredProbCells, static_cast<uint64_t>(sizeof(float)), probBytes) ||
+        !checkedMul(static_cast<uint64_t>(eligiblePairs), static_cast<uint64_t>(sizeof(FwbwGpuPair)), pairBytes) ||
+        !checkedMul(static_cast<uint64_t>(eligiblePairs), static_cast<uint64_t>(sizeof(FwbwGpuResult)), resultBytes) ||
+        !checkedAdd(scoreBytes, probBytes, total) ||
+        !checkedAdd(total, pairBytes, total) ||
+        !checkedAdd(total, resultBytes, total)) {
+        ok = false;
+        return 0;
+    }
+    return total;
 }
 
 FwbwGpuStatus validatePairs(
@@ -212,13 +274,202 @@ const char* fwbwGpuStatusMessage(FwbwGpuStatus status) {
         case FwbwGpuStatus::CudaUnavailable: return "cuda unavailable";
         case FwbwGpuStatus::UnsupportedMode: return "unsupported FwBw GPU mode";
         case FwbwGpuStatus::InvalidInput: return "invalid FwBw GPU input";
-        case FwbwGpuStatus::TooLargeForGpu: return "FwBw pair too large for V1 GPU baseline";
+        case FwbwGpuStatus::TooLargeForGpu: return "FwBw pair too large for configured GPU batch";
         case FwbwGpuStatus::OutOfMemory: return "CUDA out of memory";
         case FwbwGpuStatus::NumericError: return "numeric error in FwBw GPU baseline";
         case FwbwGpuStatus::KernelLaunchFailed: return "CUDA kernel or copy failed";
         case FwbwGpuStatus::InternalError: return "internal FwBw GPU error";
     }
     return "unknown FwBw GPU status";
+}
+
+const char* fwbwGpuBucketName(FwbwGpuBucket bucket) {
+    switch (bucket) {
+        case FwbwGpuBucket::Tiny: return "tiny";
+        case FwbwGpuBucket::Small: return "small";
+        case FwbwGpuBucket::Medium: return "medium";
+        case FwbwGpuBucket::Large: return "large";
+        case FwbwGpuBucket::Huge: return "huge";
+    }
+    return "unknown";
+}
+
+FwbwGpuBucket classifyFwbwGpuBucket(uint64_t cells) {
+    if (cells <= FWBW_GPU_TINY_CELLS) {
+        return FwbwGpuBucket::Tiny;
+    }
+    if (cells <= FWBW_GPU_SMALL_CELLS) {
+        return FwbwGpuBucket::Small;
+    }
+    if (cells <= FWBW_GPU_MEDIUM_CELLS) {
+        return FwbwGpuBucket::Medium;
+    }
+    if (cells <= FWBW_GPU_LARGE_CELLS) {
+        return FwbwGpuBucket::Large;
+    }
+    return FwbwGpuBucket::Huge;
+}
+
+FwbwGpuLimits getDefaultFwbwGpuLimits() {
+    FwbwGpuLimits limits;
+    limits.maxCellsPerPair = FWBW_GPU_DEFAULT_MAX_CELLS_PER_PAIR;
+    limits.maxCellsPerBatch = FWBW_GPU_DEFAULT_MAX_CELLS_PER_BATCH;
+    limits.maxGpuScratchBytes = FWBW_GPU_DEFAULT_MAX_SCRATCH_BYTES;
+    limits.maxRowsPerPair = FWBW_GPU_MAX_ROWS_V0;
+    limits.maxColsPerPair = FWBW_GPU_MAX_COLS_V0;
+    return limits;
+}
+
+FwbwGpuStatus planFwbwGpuBatch(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair* pairs,
+    int numPairs,
+    const FwbwGpuLimits& inputLimits,
+    uint64_t scoreCellCount,
+    uint64_t probCellCount,
+    FwbwGpuBatchEntry* outputEntries,
+    FwbwGpuBatchPlan* outputPlan
+) {
+    if (outputPlan == nullptr || numPairs < 0) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    FwbwGpuBatchPlan& plan = *outputPlan;
+    clearPlan(plan);
+    plan.numPairs = numPairs;
+    if (numPairs == 0) {
+        return FwbwGpuStatus::Ok;
+    }
+    if (pairs == nullptr || outputEntries == nullptr) {
+        plan.status = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    const FwbwGpuStatus paramStatus = validateParams(params);
+    if (paramStatus != FwbwGpuStatus::Ok) {
+        for (int i = 0; i < numPairs; ++i) {
+            outputEntries[i].pairId = pairs[i].pairId;
+            outputEntries[i].inputIndex = i;
+            outputEntries[i].bucket = static_cast<int32_t>(FwbwGpuBucket::Huge);
+            outputEntries[i].status = static_cast<int32_t>(paramStatus);
+            outputEntries[i].cells = 0;
+            outputEntries[i].scoreOffset = pairs[i].scoreOffset;
+            outputEntries[i].probOffset = pairs[i].probOffset;
+            outputEntries[i].batchCellOffset = FWBW_GPU_UNKNOWN_CELL_COUNT;
+        }
+        plan.fallbackPairs = numPairs;
+        plan.status = static_cast<int32_t>(paramStatus);
+        return paramStatus;
+    }
+
+    const FwbwGpuLimits limits = normalizeLimits(inputLimits);
+    uint64_t totalCells = 0;
+    uint64_t requiredScoreCells = 0;
+    uint64_t requiredProbCells = 0;
+    FwbwGpuStatus hardStatus = FwbwGpuStatus::Ok;
+
+    for (int i = 0; i < numPairs; ++i) {
+        const FwbwGpuPair& pair = pairs[i];
+        FwbwGpuBatchEntry& entry = outputEntries[i];
+        entry.pairId = pair.pairId;
+        entry.inputIndex = i;
+        entry.bucket = static_cast<int32_t>(FwbwGpuBucket::Huge);
+        entry.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+        entry.cells = 0;
+        entry.scoreOffset = pair.scoreOffset;
+        entry.probOffset = pair.probOffset;
+        entry.batchCellOffset = FWBW_GPU_UNKNOWN_CELL_COUNT;
+
+        if (pair.rowLen <= 0 || pair.colLen <= 0) {
+            entry.status = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+            hardStatus = FwbwGpuStatus::InvalidInput;
+            plan.fallbackPairs++;
+            continue;
+        }
+
+        uint64_t cells = 0;
+        if (!checkedMul(static_cast<uint64_t>(pair.rowLen), static_cast<uint64_t>(pair.colLen), cells)) {
+            entry.status = static_cast<int32_t>(FwbwGpuStatus::TooLargeForGpu);
+            plan.fallbackPairs++;
+            continue;
+        }
+        const FwbwGpuBucket bucket = classifyFwbwGpuBucket(cells);
+        entry.bucket = static_cast<int32_t>(bucket);
+        entry.cells = cells;
+        if (entry.bucket >= 0 && entry.bucket < FWBW_GPU_BUCKET_COUNT) {
+            plan.bucketCounts[entry.bucket]++;
+        }
+
+        uint64_t scoreEnd = 0;
+        uint64_t probEnd = 0;
+        if (!checkedAdd(pair.scoreOffset, cells, scoreEnd) ||
+            !checkedAdd(pair.probOffset, cells, probEnd)) {
+            entry.status = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+            hardStatus = FwbwGpuStatus::InvalidInput;
+            plan.fallbackPairs++;
+            continue;
+        }
+        if (scoreCellCount != FWBW_GPU_UNKNOWN_CELL_COUNT && scoreEnd > scoreCellCount) {
+            entry.status = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+            hardStatus = FwbwGpuStatus::InvalidInput;
+            plan.fallbackPairs++;
+            continue;
+        }
+        if (probCellCount != FWBW_GPU_UNKNOWN_CELL_COUNT && probEnd > probCellCount) {
+            entry.status = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+            hardStatus = FwbwGpuStatus::InvalidInput;
+            plan.fallbackPairs++;
+            continue;
+        }
+
+        bool pairFits = true;
+        if (pair.rowLen > limits.maxRowsPerPair || pair.colLen > limits.maxColsPerPair ||
+            cells > limits.maxCellsPerPair || bucket == FwbwGpuBucket::Huge) {
+            pairFits = false;
+        }
+
+        uint64_t candidateTotalCells = totalCells;
+        if (pairFits && !checkedAdd(totalCells, cells, candidateTotalCells)) {
+            entry.status = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+            hardStatus = FwbwGpuStatus::InvalidInput;
+            plan.fallbackPairs++;
+            continue;
+        }
+        if (pairFits && candidateTotalCells > limits.maxCellsPerBatch) {
+            pairFits = false;
+        }
+
+        const uint64_t candidateRequiredScoreCells = std::max(requiredScoreCells, scoreEnd);
+        const uint64_t candidateRequiredProbCells = std::max(requiredProbCells, probEnd);
+        bool scratchOk = false;
+        const uint64_t candidateScratch = gpuScratchBytesFor(
+            candidateRequiredScoreCells,
+            candidateRequiredProbCells,
+            plan.eligiblePairs + 1,
+            scratchOk
+        );
+        if (pairFits && (!scratchOk || candidateScratch > limits.maxGpuScratchBytes)) {
+            pairFits = false;
+        }
+
+        if (!pairFits) {
+            entry.status = static_cast<int32_t>(FwbwGpuStatus::TooLargeForGpu);
+            plan.fallbackPairs++;
+            continue;
+        }
+
+        entry.batchCellOffset = totalCells;
+        totalCells = candidateTotalCells;
+        requiredScoreCells = candidateRequiredScoreCells;
+        requiredProbCells = candidateRequiredProbCells;
+        plan.estimatedGpuScratchBytes = candidateScratch;
+        plan.eligiblePairs++;
+    }
+
+    plan.totalCells = totalCells;
+    plan.requiredScoreCells = requiredScoreCells;
+    plan.requiredProbCells = requiredProbCells;
+    plan.status = static_cast<int32_t>(hardStatus);
+    return hardStatus;
 }
 
 bool isFwbwGpuAvailable() {
@@ -371,5 +622,112 @@ FwbwGpuStatus runFwbwGpuBaselineWithLimits(
         return status;
     }
     return aggregateResultStatus(outputResults, numPairs);
+#endif
+}
+
+FwbwGpuStatus runFwbwGpuBatchWithLimits(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair* pairs,
+    int numPairs,
+    const FwbwGpuLimits& limits,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResults,
+    FwbwGpuBatchEntry* outputEntries,
+    FwbwGpuBatchPlan* outputPlan
+) {
+    if (numPairs < 0) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (numPairs > 0 && outputResults == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    const FwbwGpuStatus planStatus = planFwbwGpuBatch(
+        params,
+        pairs,
+        numPairs,
+        limits,
+        scoreCellCount,
+        probCellCount,
+        outputEntries,
+        outputPlan
+    );
+    if (planStatus != FwbwGpuStatus::Ok) {
+        if (pairs != nullptr && outputEntries != nullptr) {
+            for (int i = 0; i < numPairs; ++i) {
+                outputResults[i].pairId = pairs[i].pairId;
+                outputResults[i].status = outputEntries[i].status;
+                outputResults[i].maxP = 0.0f;
+                outputResults[i].maxZm = 0.0f;
+                outputResults[i].sumExp = 0.0f;
+            }
+        }
+        return planStatus;
+    }
+    if (numPairs == 0) {
+        return FwbwGpuStatus::Ok;
+    }
+    if (pairs == nullptr || outputEntries == nullptr || outputPlan == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    for (int i = 0; i < numPairs; ++i) {
+        outputResults[i].pairId = pairs[i].pairId;
+        outputResults[i].status = outputEntries[i].status;
+        outputResults[i].maxP = 0.0f;
+        outputResults[i].maxZm = 0.0f;
+        outputResults[i].sumExp = 0.0f;
+    }
+
+    if (outputPlan->eligiblePairs == 0) {
+        return FwbwGpuStatus::Ok;
+    }
+    if (scaledScoreRowMajor == nullptr || outputProbRowMajor == nullptr) {
+        for (int i = 0; i < numPairs; ++i) {
+            if (outputEntries[i].status == static_cast<int32_t>(FwbwGpuStatus::Ok)) {
+                outputResults[i].status = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+            }
+        }
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+#ifndef HAVE_CUDA
+    for (int i = 0; i < numPairs; ++i) {
+        if (outputEntries[i].status == static_cast<int32_t>(FwbwGpuStatus::Ok)) {
+            outputResults[i].status = static_cast<int32_t>(FwbwGpuStatus::CudaUnavailable);
+        }
+    }
+    return FwbwGpuStatus::CudaUnavailable;
+#else
+    std::vector<FwbwGpuPair> eligiblePairs;
+    std::vector<int> eligibleInputIndices;
+    eligiblePairs.reserve(static_cast<size_t>(outputPlan->eligiblePairs));
+    eligibleInputIndices.reserve(static_cast<size_t>(outputPlan->eligiblePairs));
+    for (int i = 0; i < numPairs; ++i) {
+        if (outputEntries[i].status == static_cast<int32_t>(FwbwGpuStatus::Ok)) {
+            eligiblePairs.push_back(pairs[i]);
+            eligibleInputIndices.push_back(i);
+        }
+    }
+
+    std::vector<FwbwGpuResult> eligibleResults(eligiblePairs.size());
+    const FwbwGpuStatus status = runFwbwGpuBaselineWithLimits(
+        params,
+        eligiblePairs.data(),
+        static_cast<int>(eligiblePairs.size()),
+        scaledScoreRowMajor,
+        scoreCellCount,
+        outputProbRowMajor,
+        probCellCount,
+        eligibleResults.data()
+    );
+
+    for (size_t i = 0; i < eligibleResults.size(); ++i) {
+        outputResults[eligibleInputIndices[i]] = eligibleResults[i];
+    }
+    return status == FwbwGpuStatus::Ok ? FwbwGpuStatus::Ok : status;
 #endif
 }

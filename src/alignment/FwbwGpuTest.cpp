@@ -4,7 +4,9 @@
 #include "simd.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +39,14 @@ struct CpuOutput {
 struct GpuOutput {
     std::vector<float> prob;
     FwbwGpuResult result;
+    FwbwGpuStatus status;
+};
+
+struct BatchOutput {
+    std::vector<float> prob;
+    std::vector<FwbwGpuResult> results;
+    std::vector<FwbwGpuBatchEntry> entries;
+    FwbwGpuBatchPlan plan;
     FwbwGpuStatus status;
 };
 
@@ -132,6 +142,20 @@ static std::vector<float> makeScores(int rows, int cols, const std::string& kind
     return scores;
 }
 
+static uint64_t cellsFor(int rows, int cols) {
+    return static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols);
+}
+
+static FwbwGpuPair makePair(int32_t pairId, int rows, int cols, uint64_t scoreOffset, uint64_t probOffset) {
+    FwbwGpuPair pair;
+    pair.pairId = pairId;
+    pair.rowLen = rows;
+    pair.colLen = cols;
+    pair.scoreOffset = scoreOffset;
+    pair.probOffset = probOffset;
+    return pair;
+}
+
 static CpuOutput runCpuReference(const std::vector<float>& rawScore, int rows, int cols, const FwbwGpuParams& params) {
     std::vector<std::vector<float> > matrix(rows, std::vector<float>(cols, 0.0f));
     std::vector<float*> ptrs(rows, nullptr);
@@ -182,6 +206,33 @@ static GpuOutput runGpuBaseline(const std::vector<float>& scaledScore, int rows,
         out.prob.data(),
         static_cast<uint64_t>(out.prob.size()),
         &out.result
+    );
+    return out;
+}
+
+static BatchOutput runGpuBatch(
+    const std::vector<FwbwGpuPair>& pairs,
+    const std::vector<float>& scaledScore,
+    uint64_t probCells,
+    const FwbwGpuParams& params,
+    const FwbwGpuLimits& limits
+) {
+    BatchOutput out;
+    out.prob.assign(static_cast<size_t>(probCells), 0.0f);
+    out.results.resize(pairs.size());
+    out.entries.resize(pairs.size());
+    out.status = runFwbwGpuBatchWithLimits(
+        params,
+        pairs.empty() ? nullptr : pairs.data(),
+        static_cast<int>(pairs.size()),
+        limits,
+        scaledScore.empty() ? nullptr : scaledScore.data(),
+        static_cast<uint64_t>(scaledScore.size()),
+        out.prob.empty() ? nullptr : out.prob.data(),
+        static_cast<uint64_t>(out.prob.size()),
+        out.results.empty() ? nullptr : out.results.data(),
+        out.entries.empty() ? nullptr : out.entries.data(),
+        &out.plan
     );
     return out;
 }
@@ -351,6 +402,105 @@ static bool expectStatus(const char* name, FwbwGpuStatus got, FwbwGpuStatus expe
     return pass;
 }
 
+static bool expectBucket(const char* name, uint64_t cells, FwbwGpuBucket expected) {
+    const FwbwGpuBucket got = classifyFwbwGpuBucket(cells);
+    const bool pass = got == expected;
+    std::printf("bucket %s cells=%llu got=%s expected=%s %s\n",
+                name,
+                static_cast<unsigned long long>(cells),
+                fwbwGpuBucketName(got),
+                fwbwGpuBucketName(expected),
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+static bool expectEntryStatus(
+    const char* name,
+    const std::vector<FwbwGpuBatchEntry>& entries,
+    size_t index,
+    FwbwGpuStatus expected
+) {
+    const FwbwGpuStatus got = static_cast<FwbwGpuStatus>(entries[index].status);
+    const bool pass = got == expected;
+    std::printf("batch-plan %s index=%zu status=%d(%s) expected=%d(%s) %s\n",
+                name,
+                index,
+                static_cast<int>(got), fwbwGpuStatusMessage(got),
+                static_cast<int>(expected), fwbwGpuStatusMessage(expected),
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+static bool runBucketTests() {
+    bool ok = true;
+    ok = expectBucket("zero-is-tiny", 0, FwbwGpuBucket::Tiny) && ok;
+    ok = expectBucket("tiny-boundary", 16ULL * 1024ULL, FwbwGpuBucket::Tiny) && ok;
+    ok = expectBucket("small-first", 16ULL * 1024ULL + 1ULL, FwbwGpuBucket::Small) && ok;
+    ok = expectBucket("small-boundary", 64ULL * 1024ULL, FwbwGpuBucket::Small) && ok;
+    ok = expectBucket("medium-first", 64ULL * 1024ULL + 1ULL, FwbwGpuBucket::Medium) && ok;
+    ok = expectBucket("medium-boundary", 256ULL * 1024ULL, FwbwGpuBucket::Medium) && ok;
+    ok = expectBucket("large-first", 256ULL * 1024ULL + 1ULL, FwbwGpuBucket::Large) && ok;
+    ok = expectBucket("large-boundary", 1024ULL * 1024ULL, FwbwGpuBucket::Large) && ok;
+    ok = expectBucket("huge-first", 1024ULL * 1024ULL + 1ULL, FwbwGpuBucket::Huge) && ok;
+    return ok;
+}
+
+static bool runBatchPlanTests(const FwbwGpuParams& params) {
+    bool ok = true;
+    FwbwGpuLimits limits = getDefaultFwbwGpuLimits();
+    std::vector<FwbwGpuPair> pairs;
+    pairs.push_back(makePair(1, 4, 4, 0, 0));
+    pairs.push_back(makePair(2, 8, 8, 16, 16));
+    std::vector<FwbwGpuBatchEntry> entries(pairs.size());
+    FwbwGpuBatchPlan plan;
+    FwbwGpuStatus status = planFwbwGpuBatch(params, pairs.data(), static_cast<int>(pairs.size()), limits, 80, 80, entries.data(), &plan);
+    ok = expectStatus("batch-plan-basic", status, FwbwGpuStatus::Ok) && ok;
+    ok = (plan.eligiblePairs == 2 && plan.fallbackPairs == 0 && plan.totalCells == 80 && plan.requiredScoreCells == 80 && plan.requiredProbCells == 80) && ok;
+    ok = (entries[0].batchCellOffset == 0 && entries[1].batchCellOffset == 16) && ok;
+    std::printf("batch-plan basic eligible=%d fallback=%d totalCells=%llu requiredScore=%llu requiredProb=%llu %s\n",
+                plan.eligiblePairs, plan.fallbackPairs,
+                static_cast<unsigned long long>(plan.totalCells),
+                static_cast<unsigned long long>(plan.requiredScoreCells),
+                static_cast<unsigned long long>(plan.requiredProbCells),
+                ok ? "PASS" : "CHECK");
+
+    limits = getDefaultFwbwGpuLimits();
+    limits.maxCellsPerBatch = 32;
+    status = planFwbwGpuBatch(params, pairs.data(), static_cast<int>(pairs.size()), limits, 80, 80, entries.data(), &plan);
+    ok = expectStatus("batch-plan-max-cells-per-batch", status, FwbwGpuStatus::Ok) && ok;
+    ok = expectEntryStatus("max-cells-first-included", entries, 0, FwbwGpuStatus::Ok) && ok;
+    ok = expectEntryStatus("max-cells-second-fallback", entries, 1, FwbwGpuStatus::TooLargeForGpu) && ok;
+    ok = (plan.eligiblePairs == 1 && plan.fallbackPairs == 1 && plan.totalCells == 16) && ok;
+
+    limits = getDefaultFwbwGpuLimits();
+    limits.maxCellsPerPair = 32;
+    status = planFwbwGpuBatch(params, pairs.data(), static_cast<int>(pairs.size()), limits, 80, 80, entries.data(), &plan);
+    ok = expectStatus("batch-plan-max-cells-per-pair", status, FwbwGpuStatus::Ok) && ok;
+    ok = expectEntryStatus("max-pair-first-included", entries, 0, FwbwGpuStatus::Ok) && ok;
+    ok = expectEntryStatus("max-pair-second-fallback", entries, 1, FwbwGpuStatus::TooLargeForGpu) && ok;
+
+    limits = getDefaultFwbwGpuLimits();
+    limits.maxGpuScratchBytes = 128;
+    status = planFwbwGpuBatch(params, pairs.data(), static_cast<int>(pairs.size()), limits, 80, 80, entries.data(), &plan);
+    ok = expectStatus("batch-plan-scratch-limit", status, FwbwGpuStatus::Ok) && ok;
+    ok = (plan.fallbackPairs > 0) && ok;
+
+    std::vector<FwbwGpuPair> tooLarge;
+    tooLarge.push_back(makePair(3, 321, 4, 0, 0));
+    entries.assign(tooLarge.size(), FwbwGpuBatchEntry());
+    status = planFwbwGpuBatch(params, tooLarge.data(), static_cast<int>(tooLarge.size()), getDefaultFwbwGpuLimits(), 1284, 1284, entries.data(), &plan);
+    ok = expectStatus("batch-plan-too-large-row", status, FwbwGpuStatus::Ok) && ok;
+    ok = expectEntryStatus("too-large-row-fallback", entries, 0, FwbwGpuStatus::TooLargeForGpu) && ok;
+
+    std::vector<FwbwGpuPair> overflow;
+    overflow.push_back(makePair(4, 4, 4, UINT64_MAX - 8ULL, 0));
+    entries.assign(overflow.size(), FwbwGpuBatchEntry());
+    status = planFwbwGpuBatch(params, overflow.data(), static_cast<int>(overflow.size()), getDefaultFwbwGpuLimits(), FWBW_GPU_UNKNOWN_CELL_COUNT, 16, entries.data(), &plan);
+    ok = expectStatus("batch-plan-offset-overflow", status, FwbwGpuStatus::InvalidInput) && ok;
+    ok = expectEntryStatus("offset-overflow-invalid", entries, 0, FwbwGpuStatus::InvalidInput) && ok;
+    return ok;
+}
+
 static bool runApiNegativeTests() {
     ParamsCase pc = makeParams("A");
     FwbwGpuPair pair;
@@ -405,6 +555,195 @@ static bool runApiNegativeTests() {
     ok = expectStatus("score-limit-too-small", runFwbwGpuBaselineWithLimits(pc.params, &smallScoreLimit, 1, scores.data(), scores.size(), probs.data(), probs.size(), &result), FwbwGpuStatus::InvalidInput) && ok;
 
     ok = expectStatus("null-score-buffer", runFwbwGpuBaselineWithLimits(pc.params, &pair, 1, nullptr, scores.size(), probs.data(), probs.size(), &result), FwbwGpuStatus::InvalidInput) && ok;
+    ok = runBucketTests() && ok;
+    ok = runBatchPlanTests(pc.params) && ok;
+    return ok;
+}
+
+static bool runBatchCorrectnessTests() {
+    ParamsCase pc = makeParams("A");
+    struct Spec {
+        int rows;
+        int cols;
+        const char* scoreKind;
+        uint32_t seed;
+    };
+    const Spec specs[] = {
+        {4, 4, "uniform", 11},
+        {17, 33, "diagonal", 42},
+        {32, 16, "random_uniform", 77},
+        {64, 32, "mostly_bad", 123}
+    };
+
+    std::vector<FwbwGpuPair> pairs;
+    std::vector<float> rawFlat;
+    std::vector<float> scaledFlat;
+    uint64_t offset = 0;
+    for (size_t i = 0; i < sizeof(specs)/sizeof(specs[0]); ++i) {
+        const uint64_t cells = cellsFor(specs[i].rows, specs[i].cols);
+        pairs.push_back(makePair(static_cast<int32_t>(100 + i), specs[i].rows, specs[i].cols, offset, offset));
+        std::vector<float> raw = makeScores(specs[i].rows, specs[i].cols, specs[i].scoreKind, specs[i].seed);
+        rawFlat.insert(rawFlat.end(), raw.begin(), raw.end());
+        for (size_t j = 0; j < raw.size(); ++j) {
+            scaledFlat.push_back(raw[j] / pc.params.temperature);
+        }
+        offset += cells;
+    }
+
+    BatchOutput batch = runGpuBatch(pairs, scaledFlat, offset, pc.params, getDefaultFwbwGpuLimits());
+    bool ok = expectStatus("batch-correctness-wrapper", batch.status, FwbwGpuStatus::Ok);
+    ok = (batch.plan.eligiblePairs == static_cast<int>(pairs.size()) && batch.plan.fallbackPairs == 0 && batch.plan.totalCells == offset) && ok;
+    std::printf("batch-correctness plan pairs=%d eligible=%d fallback=%d totalCells=%llu buckets tiny=%d small=%d medium=%d large=%d huge=%d\n",
+                batch.plan.numPairs, batch.plan.eligiblePairs, batch.plan.fallbackPairs,
+                static_cast<unsigned long long>(batch.plan.totalCells),
+                batch.plan.bucketCounts[static_cast<int>(FwbwGpuBucket::Tiny)],
+                batch.plan.bucketCounts[static_cast<int>(FwbwGpuBucket::Small)],
+                batch.plan.bucketCounts[static_cast<int>(FwbwGpuBucket::Medium)],
+                batch.plan.bucketCounts[static_cast<int>(FwbwGpuBucket::Large)],
+                batch.plan.bucketCounts[static_cast<int>(FwbwGpuBucket::Huge)]);
+
+    for (size_t i = 0; i < pairs.size(); ++i) {
+        const Spec& spec = specs[i];
+        const uint64_t cells = cellsFor(spec.rows, spec.cols);
+        std::vector<float> raw(rawFlat.begin() + static_cast<std::ptrdiff_t>(pairs[i].scoreOffset),
+                               rawFlat.begin() + static_cast<std::ptrdiff_t>(pairs[i].scoreOffset + cells));
+        std::vector<float> scaled(scaledFlat.begin() + static_cast<std::ptrdiff_t>(pairs[i].scoreOffset),
+                                  scaledFlat.begin() + static_cast<std::ptrdiff_t>(pairs[i].scoreOffset + cells));
+        CpuOutput cpu = runCpuReference(raw, spec.rows, spec.cols, pc.params);
+        GpuOutput single = runGpuBaseline(scaled, spec.rows, spec.cols, pc.params);
+        std::vector<float> batchProb(batch.prob.begin() + static_cast<std::ptrdiff_t>(pairs[i].probOffset),
+                                     batch.prob.begin() + static_cast<std::ptrdiff_t>(pairs[i].probOffset + cells));
+
+        DiffStats diffCpu = compareMatrices(cpu.prob, batchProb, spec.rows, spec.cols);
+        DiffStats diffSingle = compareMatrices(single.prob, batchProb, spec.rows, spec.cols);
+        const double maxPDiff = std::abs(static_cast<double>(single.result.maxP) - static_cast<double>(batch.results[i].maxP));
+        const bool pass = batch.results[i].status == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+                          single.status == FwbwGpuStatus::Ok &&
+                          diffCpu.nanCount == 0 && diffCpu.infCount == 0 &&
+                          diffCpu.maxAbs <= kAbsTolerance &&
+                          diffCpu.maxRel <= kRelTolerance &&
+                          diffSingle.maxAbs == 0.0 &&
+                          diffSingle.maxRel == 0.0 &&
+                          maxPDiff == 0.0;
+        std::printf("batch-pair pairId=%d rows=%d cols=%d scores=%s cells=%llu cpuMaxAbs=%.9g cpuMaxRel=%.9g singleMaxAbs=%.9g maxPDiff=%.9g %s\n",
+                    pairs[i].pairId, spec.rows, spec.cols, spec.scoreKind,
+                    static_cast<unsigned long long>(cells),
+                    diffCpu.maxAbs, diffCpu.maxRel, diffSingle.maxAbs, maxPDiff,
+                    pass ? "PASS" : "FAIL");
+        ok = pass && ok;
+    }
+    return ok;
+}
+
+static double elapsedMs(const std::chrono::steady_clock::time_point& start, const std::chrono::steady_clock::time_point& end) {
+    return std::chrono::duration_cast<std::chrono::duration<double, std::milli> >(end - start).count();
+}
+
+static double percentile(std::vector<double> values, double fraction) {
+    if (values.empty()) {
+        return 0.0;
+    }
+    std::sort(values.begin(), values.end());
+    const size_t index = std::min(values.size() - 1, static_cast<size_t>(std::ceil(fraction * static_cast<double>(values.size())) - 1.0));
+    return values[index];
+}
+
+static bool runBenchmark(int repeats) {
+    if (repeats <= 0) {
+        repeats = 7;
+    }
+    ParamsCase pc = makeParams("A");
+    struct Spec {
+        int rows;
+        int cols;
+        const char* scoreKind;
+        uint32_t seed;
+    };
+    const Spec specs[] = {
+        {8, 8, "diagonal", 1},
+        {16, 16, "random_uniform", 2},
+        {32, 32, "anchors", 3},
+        {50, 80, "mostly_bad", 4},
+        {64, 64, "normal", 5},
+        {96, 96, "very_positive", 6}
+    };
+
+    std::vector<FwbwGpuPair> pairs;
+    std::vector<std::vector<float> > rawPerPair;
+    std::vector<std::vector<float> > scaledPerPair;
+    std::vector<float> scaledFlat;
+    uint64_t totalCells = 0;
+    for (size_t i = 0; i < sizeof(specs)/sizeof(specs[0]); ++i) {
+        const uint64_t cells = cellsFor(specs[i].rows, specs[i].cols);
+        pairs.push_back(makePair(static_cast<int32_t>(200 + i), specs[i].rows, specs[i].cols, totalCells, totalCells));
+        rawPerPair.push_back(makeScores(specs[i].rows, specs[i].cols, specs[i].scoreKind, specs[i].seed));
+        scaledPerPair.push_back(std::vector<float>(rawPerPair.back().size(), 0.0f));
+        for (size_t j = 0; j < rawPerPair.back().size(); ++j) {
+            scaledPerPair.back()[j] = rawPerPair.back()[j] / pc.params.temperature;
+            scaledFlat.push_back(scaledPerPair.back()[j]);
+        }
+        totalCells += cells;
+    }
+
+    FwbwGpuLimits limits = getDefaultFwbwGpuLimits();
+    std::vector<FwbwGpuBatchEntry> entries(pairs.size());
+    FwbwGpuBatchPlan plan;
+    FwbwGpuStatus planStatus = planFwbwGpuBatch(pc.params, pairs.data(), static_cast<int>(pairs.size()), limits, totalCells, totalCells, entries.data(), &plan);
+    bool ok = expectStatus("benchmark-plan", planStatus, FwbwGpuStatus::Ok);
+    if (plan.eligiblePairs != static_cast<int>(pairs.size())) {
+        std::printf("benchmark plan has fallbackPairs=%d; benchmark requires all chosen pairs on GPU\n", plan.fallbackPairs);
+        ok = false;
+    }
+
+    volatile double sink = 0.0;
+    std::vector<double> cpuMs;
+    std::vector<double> gpuSingleMs;
+    std::vector<double> gpuBatchMs;
+    for (int repeat = 0; repeat < repeats; ++repeat) {
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < pairs.size(); ++i) {
+            CpuOutput cpu = runCpuReference(rawPerPair[i], specs[i].rows, specs[i].cols, pc.params);
+            sink += cpu.maxP;
+        }
+        std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
+        cpuMs.push_back(elapsedMs(start, end));
+
+        start = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < pairs.size(); ++i) {
+            GpuOutput single = runGpuBaseline(scaledPerPair[i], specs[i].rows, specs[i].cols, pc.params);
+            sink += single.result.maxP;
+            if (single.status != FwbwGpuStatus::Ok || single.result.status != static_cast<int32_t>(FwbwGpuStatus::Ok)) {
+                ok = false;
+            }
+        }
+        end = std::chrono::steady_clock::now();
+        gpuSingleMs.push_back(elapsedMs(start, end));
+
+        start = std::chrono::steady_clock::now();
+        BatchOutput batch = runGpuBatch(pairs, scaledFlat, totalCells, pc.params, limits);
+        sink += batch.results.empty() ? 0.0 : batch.results[0].maxP;
+        if (batch.status != FwbwGpuStatus::Ok) {
+            ok = false;
+        }
+        end = std::chrono::steady_clock::now();
+        gpuBatchMs.push_back(elapsedMs(start, end));
+    }
+
+    std::printf("benchmark pairs=%zu totalCells=%llu repeats=%d scratchBytes=%llu buckets tiny=%d small=%d medium=%d large=%d huge=%d\n",
+                pairs.size(),
+                static_cast<unsigned long long>(totalCells),
+                repeats,
+                static_cast<unsigned long long>(plan.estimatedGpuScratchBytes),
+                plan.bucketCounts[static_cast<int>(FwbwGpuBucket::Tiny)],
+                plan.bucketCounts[static_cast<int>(FwbwGpuBucket::Small)],
+                plan.bucketCounts[static_cast<int>(FwbwGpuBucket::Medium)],
+                plan.bucketCounts[static_cast<int>(FwbwGpuBucket::Large)],
+                plan.bucketCounts[static_cast<int>(FwbwGpuBucket::Huge)]);
+    std::printf("benchmark wrapper_ms cpu_median=%.3f cpu_p95=%.3f gpu_single_median=%.3f gpu_single_p95=%.3f gpu_batch_median=%.3f gpu_batch_p95=%.3f note=serial-v1-kernel-batch-baseline sink=%.9g\n",
+                percentile(cpuMs, 0.50), percentile(cpuMs, 0.95),
+                percentile(gpuSingleMs, 0.50), percentile(gpuSingleMs, 0.95),
+                percentile(gpuBatchMs, 0.50), percentile(gpuBatchMs, 0.95),
+                static_cast<double>(sink));
     return ok;
 }
 
@@ -418,10 +757,16 @@ int main(int argc, char** argv) {
     bool all = false;
     bool mini = false;
     bool apiNegativeOnly = false;
+    bool batchOnly = false;
+    bool benchmarkOnly = false;
+    int benchmarkRepeats = 7;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--all") == 0) { all = true; }
         else if (std::strcmp(argv[i], "--api-negative") == 0) { apiNegativeOnly = true; }
+        else if (std::strcmp(argv[i], "--batch") == 0) { batchOnly = true; }
+        else if (std::strcmp(argv[i], "--benchmark") == 0) { benchmarkOnly = true; }
+        else if (std::strcmp(argv[i], "--benchmark-repeat") == 0) { benchmarkRepeats = std::atoi(argValue(i, argc, argv)); }
         else if (std::strcmp(argv[i], "--case") == 0) {
             const char* v = argValue(i, argc, argv);
             mini = std::strcmp(v, "mini") == 0;
@@ -432,7 +777,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--seed") == 0) { seed = static_cast<uint32_t>(std::strtoul(argValue(i, argc, argv), nullptr, 10)); }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -451,6 +796,18 @@ int main(int argc, char** argv) {
     if (!isFwbwGpuAvailable()) {
         std::fprintf(stderr, "CUDA GPU unavailable\n");
         return 3;
+    }
+
+    if (all || batchOnly) {
+        ok = runBatchCorrectnessTests() && ok;
+        if (batchOnly) {
+            return ok ? 0 : 1;
+        }
+    }
+
+    if (benchmarkOnly) {
+        ok = runBenchmark(benchmarkRepeats) && ok;
+        return ok ? 0 : 1;
     }
 
     if (all || mini) {
