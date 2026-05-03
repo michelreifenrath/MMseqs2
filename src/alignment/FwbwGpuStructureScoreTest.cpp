@@ -25,6 +25,15 @@ bool expectFloat(const char* name, float got, float expected) {
     return pass;
 }
 
+FwbwGpuDiagonalBand makeBand(FwbwGpuDiagonalBandMode mode, int32_t diagonalOffset, int32_t radius, float outsideScore) {
+    FwbwGpuDiagonalBand band;
+    band.mode = static_cast<int32_t>(mode);
+    band.diagonalOffset = diagonalOffset;
+    band.radius = radius;
+    band.outsideScore = outsideScore;
+    return band;
+}
+
 FwbwGpuStructureDb makeAosDb(
     const std::vector<FwbwGpuFloat4>& ca,
     const std::vector<uint32_t>& offsets,
@@ -197,7 +206,78 @@ bool runInvalidInputTest() {
         FwbwGpuStatus::CudaUnavailable
     ) && ok;
     ok = (result.status == static_cast<int32_t>(FwbwGpuStatus::CudaUnavailable)) && ok;
+
+    FwbwGpuDiagonalBand band = makeBand(FwbwGpuDiagonalBandMode::Single, 0, 1, -80.0f);
+    FwbwGpuPair pair;
+    pair.pairId = 7;
+    pair.rowLen = 2;
+    pair.colLen = 2;
+    pair.scoreOffset = 0;
+    pair.probOffset = 0;
+    ok = expectStatus(
+        "diagonal-band-cuda-unavailable",
+        runFwbwGpuForwardBackwardBandedPrototype(
+            fwbwParams,
+            pair,
+            out.data(),
+            out.size(),
+            band,
+            out.data(),
+            out.size(),
+            &result,
+            nullptr
+        ),
+        FwbwGpuStatus::CudaUnavailable
+    ) && ok;
+    ok = (result.status == static_cast<int32_t>(FwbwGpuStatus::CudaUnavailable)) && ok;
 #endif
+    return ok;
+}
+
+bool runDiagonalBandCpuTest() {
+    bool ok = true;
+    FwbwGpuDiagonalBand band = makeBand(FwbwGpuDiagonalBandMode::Single, 1, 1, -80.0f);
+    FwbwGpuDiagonalBandInfo info;
+    ok = expectStatus("diagonal-band-validate", validateFwbwGpuDiagonalBand(3, 5, band, &info), FwbwGpuStatus::Ok) && ok;
+    ok = (info.fullCells == 15 && info.activeCells == 9 && info.firstActiveRow == 0 && info.lastActiveRow == 3 - 1) && ok;
+
+    FwbwGpuDiagonalBandRowRange range;
+    ok = expectStatus("diagonal-band-row0", getFwbwGpuDiagonalBandRowRange(3, 5, band, 0, &range), FwbwGpuStatus::Ok) && ok;
+    ok = (range.colBegin == 0 && range.colEnd == 3) && ok;
+    ok = expectStatus("diagonal-band-row2", getFwbwGpuDiagonalBandRowRange(3, 5, band, 2, &range), FwbwGpuStatus::Ok) && ok;
+    ok = (range.colBegin == 2 && range.colEnd == 5) && ok;
+    ok = (isFwbwGpuDiagonalBandCellActive(3, 5, band, 2, 4) == 1 &&
+          isFwbwGpuDiagonalBandCellActive(3, 5, band, 2, 1) == 0) && ok;
+
+    const std::vector<float> input = {
+        1.0f, 2.0f, 3.0f, 4.0f, 5.0f,
+        6.0f, 7.0f, 8.0f, 9.0f, 10.0f,
+        11.0f, 12.0f, 13.0f, 14.0f, 15.0f
+    };
+    std::vector<float> masked(input.size(), 0.0f);
+    ok = expectStatus(
+        "diagonal-band-mask",
+        prepareFwbwGpuDiagonalBandMaskedScoresCpu(input.data(), 3, 5, 5, band, masked.data(), 5, &info),
+        FwbwGpuStatus::Ok
+    ) && ok;
+    ok = expectFloat("diagonal-band-active-kept", masked[2], 3.0f) && ok;
+    ok = expectFloat("diagonal-band-outside-sentinel", masked[4], -80.0f) && ok;
+    ok = expectFloat("diagonal-band-row2-active", masked[14], 15.0f) && ok;
+    ok = expectFloat("diagonal-band-row2-outside", masked[11], -80.0f) && ok;
+
+    FwbwGpuDiagonalBand disabled = makeBand(FwbwGpuDiagonalBandMode::Disabled, 100, -1, -1.0f);
+    ok = expectStatus("diagonal-band-disabled", validateFwbwGpuDiagonalBand(3, 5, disabled, &info), FwbwGpuStatus::Ok) && ok;
+    ok = (info.activeCells == info.fullCells && info.activeCellRatio == 1.0) && ok;
+
+    FwbwGpuDiagonalBand invalid = makeBand(FwbwGpuDiagonalBandMode::Single, 100, 0, -80.0f);
+    ok = expectStatus("diagonal-band-empty", validateFwbwGpuDiagonalBand(3, 5, invalid, &info), FwbwGpuStatus::InvalidInput) && ok;
+    invalid = makeBand(FwbwGpuDiagonalBandMode::Single, 0, -1, -80.0f);
+    ok = expectStatus("diagonal-band-negative-radius", validateFwbwGpuDiagonalBand(3, 5, invalid, &info), FwbwGpuStatus::InvalidInput) && ok;
+    invalid = makeBand(FwbwGpuDiagonalBandMode::Single, 0, 1, std::numeric_limits<float>::quiet_NaN());
+    ok = expectStatus("diagonal-band-nan-outside", validateFwbwGpuDiagonalBand(3, 5, invalid, &info), FwbwGpuStatus::InvalidInput) && ok;
+    invalid = makeBand(static_cast<FwbwGpuDiagonalBandMode>(9), 0, 1, -80.0f);
+    ok = expectStatus("diagonal-band-unsupported-mode", validateFwbwGpuDiagonalBand(3, 5, invalid, &info), FwbwGpuStatus::UnsupportedMode) && ok;
+    std::printf("diagonal-band-cpu note=V5.1 semantics/accounting only; no anchors/adaptive/production dispatch %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -208,6 +288,7 @@ int main() {
     ok = runFormulaAndMissingTest() && ok;
     ok = runNonFiniteCoordinateTest() && ok;
     ok = runInvalidInputTest() && ok;
+    ok = runDiagonalBandCpuTest() && ok;
     std::printf("structure-score-cpu tests %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

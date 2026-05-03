@@ -116,6 +116,47 @@ struct FwbwGpuDispatchInfo {
     int32_t fallbackStatus;      // FwbwGpuStatus explaining experimental fallback, or Ok.
 };
 
+// V5.1 optional diagonal-banding preparation only. This model describes a
+// single row/column diagonal band for explicit prototype calls; it is not
+// anchor multi-banding, adaptive expansion, or production/batch dispatch.
+//
+// Cell membership is 0-based:
+//   abs((col - row) - diagonalOffset) <= radius
+//
+// Disabled mode means full dense matrix semantics. In Single mode, cells
+// outside the band use outsideScore as a finite sentinel in the same units as
+// the caller-provided score matrix. For runFwbwGpuForwardBackwardBandedPrototype
+// the score matrix is already temperature-scaled, so outsideScore must be
+// scaled too. This V5.1 prototype validates and accounts active cells but still
+// uses the serial dense FwBw kernel internally; it does not reduce loop work.
+enum class FwbwGpuDiagonalBandMode : int32_t {
+    Disabled = 0,
+    Single = 1
+};
+
+struct FwbwGpuDiagonalBand {
+    int32_t mode;           // FwbwGpuDiagonalBandMode as int32_t.
+    int32_t diagonalOffset; // col - row offset for the band center.
+    int32_t radius;         // Inclusive half-width; must be >= 0 in Single mode.
+    float outsideScore;     // Finite sentinel for cells outside the band.
+};
+
+struct FwbwGpuDiagonalBandRowRange {
+    int32_t colBegin;       // Inclusive.
+    int32_t colEnd;         // Exclusive; equal to colBegin for an empty row.
+};
+
+struct FwbwGpuDiagonalBandInfo {
+    int32_t rows;
+    int32_t cols;
+    FwbwGpuDiagonalBand band;
+    uint64_t fullCells;
+    uint64_t activeCells;
+    double activeCellRatio;
+    int32_t firstActiveRow;
+    int32_t lastActiveRow;  // Inclusive; -1 when no active row exists.
+};
+
 // V4.2 structure/feature layout only. These POD descriptors make C-alpha
 // coordinates and optional per-residue features GPU-addressable without
 // defining LoL score semantics. The V4.3 score kernel owns actual score
@@ -267,6 +308,57 @@ FwbwGpuStatus runFwbwGpuForwardBackwardStructureOnTheFlyPrototype(
     float* outputProbRowMajor,
     uint64_t probCellCount,
     FwbwGpuResult* outputResult
+);
+
+FwbwGpuStatus validateFwbwGpuDiagonalBand(
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuDiagonalBand& band,
+    FwbwGpuDiagonalBandInfo* outputInfo
+);
+
+FwbwGpuStatus getFwbwGpuDiagonalBandRowRange(
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuDiagonalBand& band,
+    int32_t row,
+    FwbwGpuDiagonalBandRowRange* outputRange
+);
+
+int32_t isFwbwGpuDiagonalBandCellActive(
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuDiagonalBand& band,
+    int32_t row,
+    int32_t col
+);
+
+FwbwGpuStatus prepareFwbwGpuDiagonalBandMaskedScoresCpu(
+    const float* inputScoreRowMajor,
+    int32_t rows,
+    int32_t cols,
+    uint64_t inputStride,
+    const FwbwGpuDiagonalBand& band,
+    float* outputScoreRowMajor,
+    uint64_t outputStride,
+    FwbwGpuDiagonalBandInfo* outputInfo
+);
+
+// V5.1 explicit dense-score banded prototype. This is opt-in per call and
+// disable-able by passing Disabled mode. It reuses the serial dense FwBw GPU
+// prototype with a masked score source, so it validates diagonal-band semantics
+// and active-cell accounting but does not yet skip DP cells or alter batch/Auto
+// dispatch. Full-matrix dense FwBw remains the reference/debug path.
+FwbwGpuStatus runFwbwGpuForwardBackwardBandedPrototype(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair& pair,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    const FwbwGpuDiagonalBand& band,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResult,
+    FwbwGpuDiagonalBandInfo* outputBandInfo
 );
 
 static const int32_t FWBW_GPU_MAC_PROTOTYPE_MAX_ROWS = 512;

@@ -98,6 +98,36 @@ struct DenseScoreSource {
     }
 };
 
+__device__ bool diagonalBandEnabled(const FwbwGpuDiagonalBand& band) {
+    return band.mode == static_cast<int32_t>(FwbwGpuDiagonalBandMode::Single);
+}
+
+__device__ bool diagonalBandContains(
+    const FwbwGpuDiagonalBand& band,
+    int row,
+    int col
+) {
+    const int64_t diag = static_cast<int64_t>(col) - static_cast<int64_t>(row);
+    const int64_t delta = diag - static_cast<int64_t>(band.diagonalOffset);
+    const int64_t absDelta = delta < 0 ? -delta : delta;
+    return absDelta <= static_cast<int64_t>(band.radius);
+}
+
+struct BandedDenseScoreSource {
+    const float* scores;
+    FwbwGpuDiagonalBand band;
+
+    __device__ float at(const FwbwGpuPair& pair, int row, int col) const {
+        if (row < 0 || row >= pair.rowLen || col < 0 || col >= pair.colLen) {
+            return static_cast<float>(FLT_MIN_EXP);
+        }
+        if (diagonalBandEnabled(band) && !diagonalBandContains(band, row, col)) {
+            return band.outsideScore;
+        }
+        return scores[pair.scoreOffset + static_cast<uint64_t>(row) * pair.colLen + col];
+    }
+};
+
 struct StructureOnTheFlyScoreSource {
     FwbwGpuStructureDb targetDb;
     FwbwGpuStructureDb queryDb;
@@ -699,6 +729,24 @@ __global__ void fwbwGpuStructureOnTheFlyPrototypeKernel(
     runOnePairSerial(params, pair, source, outputProbRowMajor, *result);
 }
 
+__global__ void fwbwGpuBandedPrototypeKernel(
+    FwbwGpuParams params,
+    FwbwGpuPair pair,
+    const float* scores,
+    FwbwGpuDiagonalBand band,
+    float* outputProbRowMajor,
+    FwbwGpuResult* result
+) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) {
+        return;
+    }
+
+    BandedDenseScoreSource source;
+    source.scores = scores;
+    source.band = band;
+    runOnePairSerial(params, pair, source, outputProbRowMajor, *result);
+}
+
 } // namespace
 
 FwbwGpuStatus launchFwbwGpuBaselineKernel(
@@ -824,6 +872,39 @@ FwbwGpuStatus launchFwbwGpuStructureOnTheFlyPrototypeKernel(
         queryLength,
         scoreParams,
         d_outputProbRowMajor,
+        d_result
+    );
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        return FwbwGpuStatus::KernelLaunchFailed;
+    }
+    const char* debugSync = std::getenv("FWBW_GPU_DEBUG_SYNC");
+    if (debugSync != nullptr && debugSync[0] != '\0' && debugSync[0] != '0') {
+        err = cudaDeviceSynchronize();
+        if (err != cudaSuccess) {
+            return FwbwGpuStatus::KernelLaunchFailed;
+        }
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus launchFwbwGpuBandedPrototypeKernel(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair& pair,
+    const float* d_scaledScore,
+    const FwbwGpuDiagonalBand& band,
+    float* d_outputProb,
+    FwbwGpuResult* d_result
+) {
+    if (d_scaledScore == nullptr || d_outputProb == nullptr || d_result == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    fwbwGpuBandedPrototypeKernel<<<1, 1>>>(
+        params,
+        pair,
+        d_scaledScore,
+        band,
+        d_outputProb,
         d_result
     );
     cudaError_t err = cudaGetLastError();

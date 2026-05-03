@@ -46,4 +46,13 @@ FwbwGpuStatus launchFwbwGpuStructureOnTheFlyPrototypeKernel(
     FwbwGpuResult* d_result
 );
 
+FwbwGpuStatus launchFwbwGpuBandedPrototypeKernel(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair& pair,
+    const float* d_scaledScore,
+    const FwbwGpuDiagonalBand& band,
+    float* d_outputProb,
+    FwbwGpuResult* d_result
+);
+
 #endif // FWBW_GPU_KERNELS_CUH
