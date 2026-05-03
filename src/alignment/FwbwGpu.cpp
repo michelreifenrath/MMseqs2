@@ -374,6 +374,14 @@ void markResults(FwbwGpuResult* outputResults, const FwbwGpuPair* pairs, int num
     }
 }
 
+void clearFwbwResult(FwbwGpuResult& result, FwbwGpuStatus status) {
+    result.pairId = 0;
+    result.status = static_cast<int32_t>(status);
+    result.maxP = 0.0f;
+    result.maxZm = 0.0f;
+    result.sumExp = 0.0f;
+}
+
 void clearMacResult(FwbwGpuMacResult& result, FwbwGpuStatus status) {
     result.status = static_cast<int32_t>(status);
     result.posteriorMax = 0.0f;
@@ -1188,6 +1196,149 @@ FwbwGpuStatus runFwbwGpuStructureScoreMatrix(
         outputScoreRowMajorDevice,
         outputStride
     );
+#endif
+}
+
+FwbwGpuStatus runFwbwGpuForwardBackwardStructureOnTheFlyPrototype(
+    const FwbwGpuParams& fwbwParams,
+    const FwbwGpuStructureDb& targetDeviceDb,
+    const FwbwGpuStructureDb& queryDeviceDb,
+    uint32_t targetStructureIndex,
+    uint32_t queryStructureIndex,
+    const FwbwGpuStructureScoreParams& scoreParams,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResult
+) {
+    if (outputResult == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    clearFwbwResult(*outputResult, FwbwGpuStatus::InvalidInput);
+
+    FwbwGpuStatus status = validateParams(fwbwParams);
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        return status;
+    }
+    status = validateStructureScoreParams(scoreParams);
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        return status;
+    }
+    status = validateStructureDbDeviceDescriptor(targetDeviceDb);
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        return status;
+    }
+    status = validateStructureDbDeviceDescriptor(queryDeviceDb);
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        return status;
+    }
+    if (targetStructureIndex >= targetDeviceDb.structureCount ||
+        queryStructureIndex >= queryDeviceDb.structureCount ||
+        outputProbRowMajor == nullptr) {
+        clearFwbwResult(*outputResult, FwbwGpuStatus::InvalidInput);
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+#ifndef HAVE_CUDA
+    clearFwbwResult(*outputResult, FwbwGpuStatus::CudaUnavailable);
+    return FwbwGpuStatus::CudaUnavailable;
+#else
+    if (!isFwbwGpuAvailable()) {
+        clearFwbwResult(*outputResult, FwbwGpuStatus::CudaUnavailable);
+        return FwbwGpuStatus::CudaUnavailable;
+    }
+
+    uint32_t targetOffset = 0;
+    uint32_t targetLength = 0;
+    uint32_t queryOffset = 0;
+    uint32_t queryLength = 0;
+    status = copySelectedStructureRangeFromDevice(targetDeviceDb, targetStructureIndex, targetOffset, targetLength);
+    if (status == FwbwGpuStatus::Ok) {
+        status = copySelectedStructureRangeFromDevice(queryDeviceDb, queryStructureIndex, queryOffset, queryLength);
+    }
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        return status;
+    }
+    if (targetLength > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) ||
+        queryLength > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+        clearFwbwResult(*outputResult, FwbwGpuStatus::TooLargeForGpu);
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+
+    FwbwGpuPair pair;
+    pair.pairId = 0;
+    pair.rowLen = static_cast<int32_t>(targetLength);
+    pair.colLen = static_cast<int32_t>(queryLength);
+    pair.scoreOffset = 0;
+    pair.probOffset = 0;
+    uint64_t requiredProbCells = 0;
+    status = validatePairs(
+        &pair,
+        1,
+        FWBW_GPU_UNKNOWN_CELL_COUNT,
+        probCellCount,
+        nullptr,
+        &requiredProbCells
+    );
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        return status;
+    }
+    if (requiredProbCells == 0) {
+        clearFwbwResult(*outputResult, FwbwGpuStatus::InvalidInput);
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    DeviceBuffer<float> dProbs;
+    DeviceBuffer<FwbwGpuResult> dResult;
+    status = dProbs.allocate(requiredProbCells);
+    if (status == FwbwGpuStatus::Ok) { status = dResult.allocate(1); }
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        return status;
+    }
+
+    cudaError_t err = cudaMemset(dProbs.data(), 0, static_cast<size_t>(requiredProbCells) * sizeof(float));
+    if (err != cudaSuccess) {
+        status = mapCudaError(err);
+        clearFwbwResult(*outputResult, status);
+        return status;
+    }
+
+    status = launchFwbwGpuStructureOnTheFlyPrototypeKernel(
+        fwbwParams,
+        targetDeviceDb,
+        queryDeviceDb,
+        static_cast<uint64_t>(targetOffset),
+        static_cast<uint64_t>(queryOffset),
+        targetLength,
+        queryLength,
+        scoreParams,
+        dProbs.data(),
+        dResult.data()
+    );
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        return status;
+    }
+
+    err = cudaMemcpy(outputProbRowMajor, dProbs.data(), static_cast<size_t>(requiredProbCells) * sizeof(float), cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) {
+        status = mapCudaError(err);
+        clearFwbwResult(*outputResult, status);
+        return status;
+    }
+    err = cudaMemcpy(outputResult, dResult.data(), sizeof(FwbwGpuResult), cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) {
+        status = mapCudaError(err);
+        clearFwbwResult(*outputResult, status);
+        return status;
+    }
+    return static_cast<FwbwGpuStatus>(outputResult->status);
 #endif
 }
 

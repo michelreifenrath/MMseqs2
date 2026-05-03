@@ -246,6 +246,29 @@ FwbwGpuStatus runFwbwGpuStructureScoreMatrix(
     uint64_t outputStride
 );
 
+// V4.4 explicit single-pair prototype for computing FwBw probabilities with
+// structure scores generated on the fly. This uses the exact V4.3 C-alpha
+// primitive above, applies normal FwBw temperature scaling internally, and
+// intentionally does not allocate or fill a dense score matrix. The dense score
+// matrix path remains the debug/reference path; this is not final LoL scoring
+// and is not used by batch, Auto, or production dispatch.
+//
+// With HAVE_CUDA enabled, descriptor pointer fields must be device-accessible.
+// Host validation checks descriptor shape, selected offset/length metadata,
+// FwBw params, score params, dimensions, and caller-owned output buffers; it
+// cannot prove coordinate/mask device-pointer lifetime or allocation extent.
+FwbwGpuStatus runFwbwGpuForwardBackwardStructureOnTheFlyPrototype(
+    const FwbwGpuParams& fwbwParams,
+    const FwbwGpuStructureDb& targetDeviceDb,
+    const FwbwGpuStructureDb& queryDeviceDb,
+    uint32_t targetStructureIndex,
+    uint32_t queryStructureIndex,
+    const FwbwGpuStructureScoreParams& scoreParams,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResult
+);
+
 static const int32_t FWBW_GPU_MAC_PROTOTYPE_MAX_ROWS = 512;
 static const int32_t FWBW_GPU_MAC_PROTOTYPE_MAX_COLS = 512;
 static const uint64_t FWBW_GPU_MAC_PROTOTYPE_MAX_CELLS = 256ULL * 1024ULL;

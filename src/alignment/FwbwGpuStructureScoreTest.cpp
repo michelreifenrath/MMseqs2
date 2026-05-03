@@ -170,6 +170,34 @@ bool runInvalidInputTest() {
     params.bias = 1.0f;
     db.caAos = nullptr;
     ok = expectStatus("invalid-db", computeFwbwGpuStructureScoreMatrixCpu(db, db, 0, 0, params, out.data(), 2), FwbwGpuStatus::InvalidInput) && ok;
+#ifndef HAVE_CUDA
+    db.caAos = ca.data();
+    FwbwGpuParams fwbwParams;
+    fwbwParams.gapOpen = -10.0f;
+    fwbwParams.gapExtend = -1.0f;
+    fwbwParams.temperature = 1.0f;
+    fwbwParams.mact = 0.0f;
+    fwbwParams.blockLength = 16;
+    fwbwParams.backtraceMode = 0;
+    fwbwParams.simdFloatWidth = 8;
+    FwbwGpuResult result;
+    ok = expectStatus(
+        "onthefly-cuda-unavailable",
+        runFwbwGpuForwardBackwardStructureOnTheFlyPrototype(
+            fwbwParams,
+            db,
+            db,
+            0,
+            0,
+            params,
+            out.data(),
+            out.size(),
+            &result
+        ),
+        FwbwGpuStatus::CudaUnavailable
+    ) && ok;
+    ok = (result.status == static_cast<int32_t>(FwbwGpuStatus::CudaUnavailable)) && ok;
+#endif
     return ok;
 }
 

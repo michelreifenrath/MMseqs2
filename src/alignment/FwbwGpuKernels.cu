@@ -90,6 +90,38 @@ __device__ float structureCaScore(
     return params.bias - params.distanceScale * dist2;
 }
 
+struct DenseScoreSource {
+    const float* scores;
+
+    __device__ float at(const FwbwGpuPair& pair, int row, int col) const {
+        return scoreAt(scores, pair, row, col);
+    }
+};
+
+struct StructureOnTheFlyScoreSource {
+    FwbwGpuStructureDb targetDb;
+    FwbwGpuStructureDb queryDb;
+    uint64_t targetResidueOffset;
+    uint64_t queryResidueOffset;
+    FwbwGpuStructureScoreParams scoreParams;
+    float inverseTemperature;
+
+    __device__ float at(const FwbwGpuPair& pair, int row, int col) const {
+        if (row < 0 || row >= pair.rowLen || col < 0 || col >= pair.colLen) {
+            return static_cast<float>(FLT_MIN_EXP);
+        }
+        const FwbwGpuStructureCaRead targetCa = structureCaAtGlobalOffset(
+            targetDb,
+            targetResidueOffset + static_cast<uint64_t>(row)
+        );
+        const FwbwGpuStructureCaRead queryCa = structureCaAtGlobalOffset(
+            queryDb,
+            queryResidueOffset + static_cast<uint64_t>(col)
+        );
+        return structureCaScore(targetCa, queryCa, scoreParams) * inverseTemperature;
+    }
+};
+
 __device__ uint8_t bestMacStateGpu(float& out, float stopTerm, float matchTerm, float insertTerm, float deleteTerm) {
     uint8_t state;
     if (stopTerm > matchTerm) {
@@ -118,10 +150,11 @@ __device__ void setFailure(FwbwGpuResult& result, const FwbwGpuPair& pair, FwbwG
     result.sumExp = 0.0f;
 }
 
+template <typename ScoreSource>
 __device__ void runOnePairSerial(
     const FwbwGpuParams params,
     const FwbwGpuPair pair,
-    const float* scores,
+    ScoreSource source,
     float* probs,
     FwbwGpuResult& result
 ) {
@@ -212,7 +245,7 @@ __device__ void runOnePairSerial(
             for (int j = 1; j <= cols; j += vecSize) {
                 for (int lane = 0; lane < vecSize; ++lane) {
                     const int idx = j + lane;
-                    const float score = scoreAt(scores, pair, i - 1, start + idx - 1);
+                    const float score = source.at(pair, i - 1, start + idx - 1);
                     float value = (zmBlockPrev[idx - 1] + zeBlock[idx - 1] + zfBlock[idx - 1] + expMax) * expf(score);
                     zmBlockCurr[idx] = value;
                     if (value > zmMaxRowBlock) {
@@ -342,7 +375,7 @@ __device__ void runOnePairSerial(
                 for (int lane = 0; lane < vecSize; ++lane) {
                     const int idx = j + lane;
                     const int reverseCol = colLen - start - idx;
-                    const float score = scoreAt(scores, pair, reverseRow, reverseCol);
+                    const float score = source.at(pair, reverseRow, reverseCol);
                     float value = (zmBlockPrev[idx - 1] + zeBlock[idx - 1] + zfBlock[idx - 1] + expMax) * expf(score);
                     zmBlockCurr[idx] = value;
                     if (value > zmMaxRowBlock) {
@@ -417,7 +450,7 @@ __device__ void runOnePairSerial(
     float maxP = 0.0f;
     for (int i = 0; i < rowLen; ++i) {
         for (int j = 0; j < colLen; ++j) {
-            const float p = expf(workAt(probs, pair, i, j) - scoreAt(scores, pair, i, j) - logSumExpZm);
+            const float p = expf(workAt(probs, pair, i, j) - source.at(pair, i, j) - logSumExpZm);
             if (!finiteFloat(p)) {
                 setFailure(result, pair, FwbwGpuStatus::NumericError);
                 return;
@@ -433,6 +466,18 @@ __device__ void runOnePairSerial(
     result.maxP = maxP;
     result.maxZm = maxZm;
     result.sumExp = sumExp;
+}
+
+__device__ void runOnePairSerial(
+    const FwbwGpuParams params,
+    const FwbwGpuPair pair,
+    const float* scores,
+    float* probs,
+    FwbwGpuResult& result
+) {
+    DenseScoreSource source;
+    source.scores = scores;
+    runOnePairSerial(params, pair, source, probs, result);
 }
 
 __global__ void fwbwGpuBaselineSerialKernel(
@@ -620,6 +665,40 @@ __global__ void fwbwGpuStructureScoreMatrixKernel(
         structureCaScore(targetCa, queryCa, params);
 }
 
+__global__ void fwbwGpuStructureOnTheFlyPrototypeKernel(
+    FwbwGpuParams params,
+    FwbwGpuStructureDb targetDb,
+    FwbwGpuStructureDb queryDb,
+    uint64_t targetResidueOffset,
+    uint64_t queryResidueOffset,
+    uint32_t targetLength,
+    uint32_t queryLength,
+    FwbwGpuStructureScoreParams scoreParams,
+    float* outputProbRowMajor,
+    FwbwGpuResult* result
+) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) {
+        return;
+    }
+
+    FwbwGpuPair pair;
+    pair.pairId = 0;
+    pair.rowLen = static_cast<int32_t>(targetLength);
+    pair.colLen = static_cast<int32_t>(queryLength);
+    pair.scoreOffset = 0;
+    pair.probOffset = 0;
+
+    StructureOnTheFlyScoreSource source;
+    source.targetDb = targetDb;
+    source.queryDb = queryDb;
+    source.targetResidueOffset = targetResidueOffset;
+    source.queryResidueOffset = queryResidueOffset;
+    source.scoreParams = scoreParams;
+    source.inverseTemperature = 1.0f / params.temperature;
+
+    runOnePairSerial(params, pair, source, outputProbRowMajor, *result);
+}
+
 } // namespace
 
 FwbwGpuStatus launchFwbwGpuBaselineKernel(
@@ -706,6 +785,47 @@ FwbwGpuStatus launchFwbwGpuMacPrototypeKernel(
     FwbwGpuMacResult* d_result
 ) {
     fwbwGpuMacPrototypeKernel<<<1, 1>>>(input, d_posterior, d_prev, d_curr, d_trace, d_result);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        return FwbwGpuStatus::KernelLaunchFailed;
+    }
+    const char* debugSync = std::getenv("FWBW_GPU_DEBUG_SYNC");
+    if (debugSync != nullptr && debugSync[0] != '\0' && debugSync[0] != '0') {
+        err = cudaDeviceSynchronize();
+        if (err != cudaSuccess) {
+            return FwbwGpuStatus::KernelLaunchFailed;
+        }
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus launchFwbwGpuStructureOnTheFlyPrototypeKernel(
+    const FwbwGpuParams& params,
+    const FwbwGpuStructureDb& targetDb,
+    const FwbwGpuStructureDb& queryDb,
+    uint64_t targetResidueOffset,
+    uint64_t queryResidueOffset,
+    uint32_t targetLength,
+    uint32_t queryLength,
+    const FwbwGpuStructureScoreParams& scoreParams,
+    float* d_outputProbRowMajor,
+    FwbwGpuResult* d_result
+) {
+    if (targetLength == 0 || queryLength == 0 || d_outputProbRowMajor == nullptr || d_result == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    fwbwGpuStructureOnTheFlyPrototypeKernel<<<1, 1>>>(
+        params,
+        targetDb,
+        queryDb,
+        targetResidueOffset,
+        queryResidueOffset,
+        targetLength,
+        queryLength,
+        scoreParams,
+        d_outputProbRowMajor,
+        d_result
+    );
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         return FwbwGpuStatus::KernelLaunchFailed;

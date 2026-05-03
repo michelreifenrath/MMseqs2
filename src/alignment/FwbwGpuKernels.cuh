@@ -33,4 +33,17 @@ FwbwGpuStatus launchFwbwGpuStructureScoreMatrixKernel(
     uint64_t outputStride
 );
 
+FwbwGpuStatus launchFwbwGpuStructureOnTheFlyPrototypeKernel(
+    const FwbwGpuParams& params,
+    const FwbwGpuStructureDb& targetDb,
+    const FwbwGpuStructureDb& queryDb,
+    uint64_t targetResidueOffset,
+    uint64_t queryResidueOffset,
+    uint32_t targetLength,
+    uint32_t queryLength,
+    const FwbwGpuStructureScoreParams& scoreParams,
+    float* d_outputProbRowMajor,
+    FwbwGpuResult* d_result
+);
+
 #endif // FWBW_GPU_KERNELS_CUH

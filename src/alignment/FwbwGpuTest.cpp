@@ -269,6 +269,40 @@ static GpuOutput runGpuBaseline(const std::vector<float>& scaledScore, int rows,
     return out;
 }
 
+#ifdef HAVE_CUDA
+static GpuOutput runGpuStructureOnTheFly(
+    const FwbwGpuStructureDb& targetDeviceDb,
+    const FwbwGpuStructureDb& queryDeviceDb,
+    uint32_t targetStructureIndex,
+    uint32_t queryStructureIndex,
+    const FwbwGpuStructureScoreParams& scoreParams,
+    int rows,
+    int cols,
+    const FwbwGpuParams& params,
+    uint64_t probCellCount
+) {
+    GpuOutput out;
+    out.prob.assign(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0.0f);
+    out.result.pairId = -1;
+    out.result.status = -1;
+    out.result.maxP = 0.0f;
+    out.result.maxZm = 0.0f;
+    out.result.sumExp = 0.0f;
+    out.status = runFwbwGpuForwardBackwardStructureOnTheFlyPrototype(
+        params,
+        targetDeviceDb,
+        queryDeviceDb,
+        targetStructureIndex,
+        queryStructureIndex,
+        scoreParams,
+        out.prob.empty() ? nullptr : out.prob.data(),
+        probCellCount,
+        &out.result
+    );
+    return out;
+}
+#endif
+
 static BatchOutput runGpuBatch(
     const std::vector<FwbwGpuPair>& pairs,
     const std::vector<float>& scaledScore,
@@ -1251,6 +1285,315 @@ static bool runStructureScoreTests() {
 #endif
 }
 
+static bool runStructureOnTheFlyTests() {
+    std::printf("structure-on-the-fly note=V4.4 optional single-pair prototype using V4.3 C-alpha primitive only; dense score matrix remains reference/debug; not final LoL scoring; not production or batch dispatch\n");
+    std::printf("structure-on-the-fly supported-subset=FwBw probability path with backtraceMode=0; MAC Local/SemiGlobal/Global dispatch is outside this V4.4 wrapper\n");
+    bool ok = true;
+
+    const std::vector<FwbwGpuFloat4> targetAos = {
+        {-10.0f, 0.0f, 0.0f, 0.0f},
+        {-9.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {1.0f, 0.0f, 0.0f, 0.0f},
+        {2.0f, 0.0f, 0.0f, 0.0f}
+    };
+    const std::vector<uint32_t> targetOffsets = {0, 2};
+    const std::vector<uint32_t> targetLengths = {2, 3};
+    const std::vector<uint8_t> targetMask = {1, 1, 1, 1, 0};
+    const FwbwGpuStructureDb targetHost = makeHostAosStructureDb(
+        targetAos,
+        targetOffsets,
+        targetLengths,
+        &targetMask
+    );
+
+    const std::vector<float> queryX = {-4.0f, -3.0f, -2.0f, 0.0f, 1.0f, 2.0f, 3.0f, 0.0f};
+    const std::vector<float> queryY = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.0f};
+    const std::vector<float> queryZ = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f};
+    const std::vector<uint32_t> queryOffsets = {0, 3};
+    const std::vector<uint32_t> queryLengths = {3, 5};
+    const FwbwGpuStructureDb queryHost = makeHostSoaStructureDb(
+        queryX,
+        queryY,
+        queryZ,
+        queryOffsets,
+        queryLengths,
+        nullptr
+    );
+
+    FwbwGpuStructureScoreParams scoreParams;
+    scoreParams.bias = 1.5f;
+    scoreParams.distanceScale = 0.2f;
+    scoreParams.missingScore = -3.5f;
+
+    ParamsCase pc = makeParams("C");
+    const uint32_t targetIndex = 1;
+    const uint32_t queryIndex = 1;
+    const int rows = 3;
+    const int cols = 5;
+    std::vector<float> denseRaw(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0.0f);
+    FwbwGpuStatus status = computeFwbwGpuStructureScoreMatrixCpu(
+        targetHost,
+        queryHost,
+        targetIndex,
+        queryIndex,
+        scoreParams,
+        denseRaw.data(),
+        cols
+    );
+    ok = expectStatus("structure-on-the-fly-cpu-dense-reference", status, FwbwGpuStatus::Ok) && ok;
+    std::vector<float> denseScaled(denseRaw.size(), 0.0f);
+    for (size_t i = 0; i < denseRaw.size(); ++i) {
+        denseScaled[i] = denseRaw[i] / pc.params.temperature;
+    }
+
+#ifndef HAVE_CUDA
+    FwbwGpuResult result;
+    std::vector<float> out(denseRaw.size(), 0.0f);
+    status = runFwbwGpuForwardBackwardStructureOnTheFlyPrototype(
+        pc.params,
+        targetHost,
+        queryHost,
+        targetIndex,
+        queryIndex,
+        scoreParams,
+        out.data(),
+        out.size(),
+        &result
+    );
+    ok = expectStatus("structure-on-the-fly-cuda-unavailable", status, FwbwGpuStatus::CudaUnavailable) && ok;
+    return ok;
+#else
+    TestDeviceBuffer<FwbwGpuFloat4> dTargetAos;
+    TestDeviceBuffer<uint32_t> dTargetOffsets;
+    TestDeviceBuffer<uint32_t> dTargetLengths;
+    TestDeviceBuffer<uint8_t> dTargetMask;
+    TestDeviceBuffer<float> dQueryX;
+    TestDeviceBuffer<float> dQueryY;
+    TestDeviceBuffer<float> dQueryZ;
+    TestDeviceBuffer<uint32_t> dQueryOffsets;
+    TestDeviceBuffer<uint32_t> dQueryLengths;
+    TestDeviceBuffer<float> dDenseScore;
+
+    bool deviceOk = dTargetAos.assign(targetAos) &&
+                    dTargetOffsets.assign(targetOffsets) &&
+                    dTargetLengths.assign(targetLengths) &&
+                    dTargetMask.assign(targetMask) &&
+                    dQueryX.assign(queryX) &&
+                    dQueryY.assign(queryY) &&
+                    dQueryZ.assign(queryZ) &&
+                    dQueryOffsets.assign(queryOffsets) &&
+                    dQueryLengths.assign(queryLengths) &&
+                    dDenseScore.allocate(denseRaw.size(), 0.0f);
+    if (!deviceOk) {
+        std::printf("structure-on-the-fly device-setup FAIL\n");
+        return false;
+    }
+
+    const FwbwGpuStructureDb targetDevice = makeDeviceAosStructureDb(
+        targetHost,
+        dTargetAos,
+        dTargetOffsets,
+        dTargetLengths,
+        &dTargetMask
+    );
+    const FwbwGpuStructureDb queryDevice = makeDeviceSoaStructureDb(
+        queryHost,
+        dQueryX,
+        dQueryY,
+        dQueryZ,
+        dQueryOffsets,
+        dQueryLengths,
+        nullptr
+    );
+
+    status = runFwbwGpuStructureScoreMatrix(
+        targetDevice,
+        queryDevice,
+        targetIndex,
+        queryIndex,
+        scoreParams,
+        dDenseScore.ptr,
+        cols
+    );
+    ok = expectStatus("structure-on-the-fly-dense-gpu-score-path", status, FwbwGpuStatus::Ok) && ok;
+    std::vector<float> denseGpuRaw;
+    ok = dDenseScore.copyTo(denseGpuRaw) && ok;
+    ok = compareStructureScoreDense("on-the-fly-dense-score-reference", denseRaw, denseGpuRaw, rows, cols, cols) && ok;
+    for (size_t i = 0; i < denseGpuRaw.size(); ++i) {
+        denseGpuRaw[i] /= pc.params.temperature;
+    }
+
+    GpuOutput denseGpu = runGpuBaseline(denseGpuRaw, rows, cols, pc.params);
+    GpuOutput onTheFly = runGpuStructureOnTheFly(
+        targetDevice,
+        queryDevice,
+        targetIndex,
+        queryIndex,
+        scoreParams,
+        rows,
+        cols,
+        pc.params,
+        denseRaw.size()
+    );
+    DiffStats diff = compareMatrices(denseGpu.prob, onTheFly.prob, rows, cols);
+    const double maxPDiff = std::abs(static_cast<double>(denseGpu.result.maxP) - static_cast<double>(onTheFly.result.maxP));
+    const double maxZmDiff = std::abs(static_cast<double>(denseGpu.result.maxZm) - static_cast<double>(onTheFly.result.maxZm));
+    const bool matchPass = denseGpu.status == FwbwGpuStatus::Ok &&
+                           denseGpu.result.status == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+                           onTheFly.status == FwbwGpuStatus::Ok &&
+                           onTheFly.result.status == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+                           diff.maxAbs <= kAbsTolerance &&
+                           diff.maxRel <= kRelTolerance &&
+                           maxPDiff <= kMaxPDiffTolerance &&
+                           maxZmDiff <= kAbsTolerance;
+    std::printf("structure-on-the-fly compare-dense rows=%d cols=%d maxAbs=%.9g maxRel=%.9g maxPDiff=%.9g maxZmDiff=%.9g %s\n",
+                rows,
+                cols,
+                diff.maxAbs,
+                diff.maxRel,
+                maxPDiff,
+                maxZmDiff,
+                matchPass ? "PASS" : "FAIL");
+    ok = matchPass && ok;
+
+    GpuOutput smallProb = runGpuStructureOnTheFly(
+        targetDevice,
+        queryDevice,
+        targetIndex,
+        queryIndex,
+        scoreParams,
+        rows,
+        cols,
+        pc.params,
+        denseRaw.size() - 1U
+    );
+    ok = expectStatus("structure-on-the-fly-small-prob-buffer", smallProb.status, FwbwGpuStatus::InvalidInput) && ok;
+
+    GpuOutput badIndex = runGpuStructureOnTheFly(
+        targetDevice,
+        queryDevice,
+        99,
+        queryIndex,
+        scoreParams,
+        rows,
+        cols,
+        pc.params,
+        denseRaw.size()
+    );
+    ok = expectStatus("structure-on-the-fly-bad-index", badIndex.status, FwbwGpuStatus::InvalidInput) && ok;
+
+    FwbwGpuStructureScoreParams badScoreParams = scoreParams;
+    badScoreParams.bias = std::numeric_limits<float>::infinity();
+    GpuOutput badParams = runGpuStructureOnTheFly(
+        targetDevice,
+        queryDevice,
+        targetIndex,
+        queryIndex,
+        badScoreParams,
+        rows,
+        cols,
+        pc.params,
+        denseRaw.size()
+    );
+    ok = expectStatus("structure-on-the-fly-bad-score-params", badParams.status, FwbwGpuStatus::InvalidInput) && ok;
+
+    ParamsCase unsupported = makeParams("C");
+    unsupported.params.backtraceMode = 1;
+    GpuOutput unsupportedMode = runGpuStructureOnTheFly(
+        targetDevice,
+        queryDevice,
+        targetIndex,
+        queryIndex,
+        scoreParams,
+        rows,
+        cols,
+        unsupported.params,
+        denseRaw.size()
+    );
+    ok = expectStatus("structure-on-the-fly-unsupported-backtrace", unsupportedMode.status, FwbwGpuStatus::UnsupportedMode) && ok;
+
+    FwbwGpuStructureDb badDeviceDb = targetDevice;
+    badDeviceDb.caAos = nullptr;
+    GpuOutput badDb = runGpuStructureOnTheFly(
+        badDeviceDb,
+        queryDevice,
+        targetIndex,
+        queryIndex,
+        scoreParams,
+        rows,
+        cols,
+        pc.params,
+        denseRaw.size()
+    );
+    ok = expectStatus("structure-on-the-fly-bad-device-db", badDb.status, FwbwGpuStatus::InvalidInput) && ok;
+
+    const std::vector<FwbwGpuFloat4> tooLargeCa(321, FwbwGpuFloat4{0.0f, 0.0f, 0.0f, 0.0f});
+    const std::vector<uint32_t> tooLargeOffsets = {0};
+    const std::vector<uint32_t> tooLargeLengths = {321};
+    const FwbwGpuStructureDb tooLargeHost = makeHostAosStructureDb(tooLargeCa, tooLargeOffsets, tooLargeLengths, nullptr);
+    TestDeviceBuffer<FwbwGpuFloat4> dTooLargeCa;
+    TestDeviceBuffer<uint32_t> dTooLargeOffsets;
+    TestDeviceBuffer<uint32_t> dTooLargeLengths;
+    deviceOk = dTooLargeCa.assign(tooLargeCa) &&
+               dTooLargeOffsets.assign(tooLargeOffsets) &&
+               dTooLargeLengths.assign(tooLargeLengths);
+    if (!deviceOk) {
+        std::printf("structure-on-the-fly too-large-device-setup FAIL\n");
+        return false;
+    }
+    const FwbwGpuStructureDb tooLargeDevice = makeDeviceAosStructureDb(
+        tooLargeHost,
+        dTooLargeCa,
+        dTooLargeOffsets,
+        dTooLargeLengths,
+        nullptr
+    );
+    GpuOutput tooLarge = runGpuStructureOnTheFly(
+        tooLargeDevice,
+        queryDevice,
+        0,
+        queryIndex,
+        scoreParams,
+        321,
+        cols,
+        pc.params,
+        static_cast<uint64_t>(321) * static_cast<uint64_t>(cols)
+    );
+    ok = expectStatus("structure-on-the-fly-too-large-row", tooLarge.status, FwbwGpuStatus::TooLargeForGpu) && ok;
+
+    FwbwGpuResult nullResult;
+    std::vector<float> out(denseRaw.size(), 0.0f);
+    status = runFwbwGpuForwardBackwardStructureOnTheFlyPrototype(
+        pc.params,
+        targetDevice,
+        queryDevice,
+        targetIndex,
+        queryIndex,
+        scoreParams,
+        out.data(),
+        out.size(),
+        nullptr
+    );
+    ok = expectStatus("structure-on-the-fly-null-result", status, FwbwGpuStatus::InvalidInput) && ok;
+    status = runFwbwGpuForwardBackwardStructureOnTheFlyPrototype(
+        pc.params,
+        targetDevice,
+        queryDevice,
+        targetIndex,
+        queryIndex,
+        scoreParams,
+        nullptr,
+        out.size(),
+        &nullResult
+    );
+    ok = expectStatus("structure-on-the-fly-null-prob", status, FwbwGpuStatus::InvalidInput) && ok;
+
+    std::printf("structure-on-the-fly tests %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+#endif
+}
+
 static bool runMacReferenceTests() {
     bool ok = true;
 
@@ -1847,6 +2190,149 @@ static double percentile(std::vector<double> values, double fraction) {
     return values[index];
 }
 
+static bool runStructureOnTheFlyBenchmark(int repeats) {
+#ifndef HAVE_CUDA
+    (void)repeats;
+    return true;
+#else
+    if (repeats <= 0) {
+        repeats = 7;
+    }
+    const int rows = 8;
+    const int cols = 11;
+    std::vector<FwbwGpuFloat4> targetAos;
+    std::vector<float> queryX;
+    std::vector<float> queryY;
+    std::vector<float> queryZ;
+    targetAos.reserve(rows);
+    queryX.reserve(cols);
+    queryY.reserve(cols);
+    queryZ.reserve(cols);
+    for (int i = 0; i < rows; ++i) {
+        targetAos.push_back(FwbwGpuFloat4{
+            static_cast<float>(i) * 0.7f,
+            static_cast<float>((i * 3) % 5) * 0.25f,
+            static_cast<float>((i * 7) % 4) * 0.2f,
+            0.0f
+        });
+    }
+    for (int j = 0; j < cols; ++j) {
+        queryX.push_back(static_cast<float>(j) * 0.45f);
+        queryY.push_back(static_cast<float>((j * 5) % 7) * 0.2f);
+        queryZ.push_back(static_cast<float>((j * 2) % 5) * 0.15f);
+    }
+    const std::vector<uint32_t> offsets = {0};
+    const std::vector<uint32_t> targetLengths = {static_cast<uint32_t>(rows)};
+    const std::vector<uint32_t> queryLengths = {static_cast<uint32_t>(cols)};
+    const FwbwGpuStructureDb targetHost = makeHostAosStructureDb(targetAos, offsets, targetLengths, nullptr);
+    const FwbwGpuStructureDb queryHost = makeHostSoaStructureDb(queryX, queryY, queryZ, offsets, queryLengths, nullptr);
+
+    TestDeviceBuffer<FwbwGpuFloat4> dTargetAos;
+    TestDeviceBuffer<float> dQueryX;
+    TestDeviceBuffer<float> dQueryY;
+    TestDeviceBuffer<float> dQueryZ;
+    TestDeviceBuffer<uint32_t> dOffsets;
+    TestDeviceBuffer<uint32_t> dTargetLengths;
+    TestDeviceBuffer<uint32_t> dQueryLengths;
+    TestDeviceBuffer<float> dDenseScore;
+    bool deviceOk = dTargetAos.assign(targetAos) &&
+                    dQueryX.assign(queryX) &&
+                    dQueryY.assign(queryY) &&
+                    dQueryZ.assign(queryZ) &&
+                    dOffsets.assign(offsets) &&
+                    dTargetLengths.assign(targetLengths) &&
+                    dQueryLengths.assign(queryLengths) &&
+                    dDenseScore.allocate(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0.0f);
+    if (!deviceOk) {
+        std::printf("structure-on-the-fly benchmark-device-setup FAIL\n");
+        return false;
+    }
+    const FwbwGpuStructureDb targetDevice = makeDeviceAosStructureDb(
+        targetHost,
+        dTargetAos,
+        dOffsets,
+        dTargetLengths,
+        nullptr
+    );
+    const FwbwGpuStructureDb queryDevice = makeDeviceSoaStructureDb(
+        queryHost,
+        dQueryX,
+        dQueryY,
+        dQueryZ,
+        dOffsets,
+        dQueryLengths,
+        nullptr
+    );
+    FwbwGpuStructureScoreParams scoreParams;
+    scoreParams.bias = 1.25f;
+    scoreParams.distanceScale = 0.15f;
+    scoreParams.missingScore = -4.0f;
+    ParamsCase pc = makeParams("C");
+
+    bool ok = true;
+    volatile double sink = 0.0;
+    std::vector<float> denseRaw(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0.0f);
+    std::vector<float> denseScaled(denseRaw.size(), 0.0f);
+    std::vector<double> densePathMs;
+    std::vector<double> onTheFlyMs;
+
+    for (int repeat = 0; repeat < repeats; ++repeat) {
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        FwbwGpuStatus status = runFwbwGpuStructureScoreMatrix(
+            targetDevice,
+            queryDevice,
+            0,
+            0,
+            scoreParams,
+            dDenseScore.ptr,
+            cols
+        );
+        ok = (status == FwbwGpuStatus::Ok) && ok;
+        ok = dDenseScore.copyTo(denseRaw) && ok;
+        for (size_t i = 0; i < denseRaw.size(); ++i) {
+            denseScaled[i] = denseRaw[i] / pc.params.temperature;
+        }
+        GpuOutput denseGpu = runGpuBaseline(denseScaled, rows, cols, pc.params);
+        sink += denseGpu.result.maxP;
+        ok = (denseGpu.status == FwbwGpuStatus::Ok &&
+              denseGpu.result.status == static_cast<int32_t>(FwbwGpuStatus::Ok)) && ok;
+        std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
+        densePathMs.push_back(elapsedMs(start, end));
+
+        start = std::chrono::steady_clock::now();
+        GpuOutput onTheFly = runGpuStructureOnTheFly(
+            targetDevice,
+            queryDevice,
+            0,
+            0,
+            scoreParams,
+            rows,
+            cols,
+            pc.params,
+            denseRaw.size()
+        );
+        sink += onTheFly.result.maxP;
+        ok = (onTheFly.status == FwbwGpuStatus::Ok &&
+              onTheFly.result.status == static_cast<int32_t>(FwbwGpuStatus::Ok)) && ok;
+        end = std::chrono::steady_clock::now();
+        onTheFlyMs.push_back(elapsedMs(start, end));
+    }
+
+    const uint64_t denseScoreBytes = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) * sizeof(float);
+    std::printf("structure-on-the-fly benchmark rows=%d cols=%d repeats=%d dense_path_median_ms=%.3f dense_path_p95_ms=%.3f onthefly_median_ms=%.3f onthefly_p95_ms=%.3f dense_score_bytes=%llu note=on-the-fly-avoids-dense-score-matrix-storage-and-copy;no-speedup-claim sink=%.9g\n",
+                rows,
+                cols,
+                repeats,
+                percentile(densePathMs, 0.50),
+                percentile(densePathMs, 0.95),
+                percentile(onTheFlyMs, 0.50),
+                percentile(onTheFlyMs, 0.95),
+                static_cast<unsigned long long>(denseScoreBytes),
+                static_cast<double>(sink));
+    return ok;
+#endif
+}
+
 static bool runBenchmark(int repeats) {
     if (repeats <= 0) {
         repeats = 7;
@@ -1988,6 +2474,7 @@ static bool runBenchmark(int repeats) {
                 percentile(gpuBatchAutoMs, 0.50), percentile(gpuBatchAutoMs, 0.95),
                 percentile(gpuBatchTinyFallbackMs, 0.50), percentile(gpuBatchTinyFallbackMs, 0.95),
                 static_cast<double>(sink));
+    ok = runStructureOnTheFlyBenchmark(repeats) && ok;
     return ok;
 }
 
@@ -2006,6 +2493,7 @@ int main(int argc, char** argv) {
     bool macReferenceOnly = false;
     bool tracePackOnly = false;
     bool structureScoreOnly = false;
+    bool structureOnTheFlyOnly = false;
     bool gpuMacOnly = false;
     bool gpuMacTraceOnly = false;
     bool benchmarkOnly = false;
@@ -2019,6 +2507,8 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--mac-reference") == 0) { macReferenceOnly = true; }
         else if (std::strcmp(argv[i], "--trace-pack") == 0) { tracePackOnly = true; }
         else if (std::strcmp(argv[i], "--structure-score") == 0) { structureScoreOnly = true; }
+        else if (std::strcmp(argv[i], "--structure-on-the-fly") == 0 ||
+                 std::strcmp(argv[i], "--structure-score-onthefly") == 0) { structureOnTheFlyOnly = true; }
         else if (std::strcmp(argv[i], "--gpu-mac") == 0) { gpuMacOnly = true; }
         else if (std::strcmp(argv[i], "--gpu-mac-trace") == 0) { gpuMacTraceOnly = true; }
         else if (std::strcmp(argv[i], "--benchmark") == 0) { benchmarkOnly = true; }
@@ -2033,7 +2523,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--seed") == 0) { seed = static_cast<uint32_t>(std::strtoul(argValue(i, argc, argv), nullptr, 10)); }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--structure-score|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--structure-score|--structure-on-the-fly|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -2071,6 +2561,13 @@ int main(int argc, char** argv) {
     if (all || structureScoreOnly) {
         ok = runStructureScoreTests() && ok;
         if (structureScoreOnly) {
+            return ok ? 0 : 1;
+        }
+    }
+
+    if (all || structureOnTheFlyOnly) {
+        ok = runStructureOnTheFlyTests() && ok;
+        if (structureOnTheFlyOnly) {
             return ok ? 0 : 1;
         }
     }
