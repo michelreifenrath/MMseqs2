@@ -39,6 +39,13 @@ enum class FwbwGpuBucket : int32_t {
 
 static const int32_t FWBW_GPU_BUCKET_COUNT = 5;
 
+enum class FwbwGpuExecutionMode : int32_t {
+    Serial = 0,                // V1/V2.1 dense serial per-pair CUDA kernel.
+    Auto = 1,                  // Conservative selector; only chooses correctness-gated paths.
+    TinySmallExperimental = 2, // Reserved V2.3 mode; falls back unless explicitly disabled.
+    MediumExperimental = 3     // Reserved V2.4 mode; falls back unless explicitly disabled.
+};
+
 enum class FwbwGpuStatus : int32_t {
     Ok = 0,
     CudaUnavailable = 1,
@@ -92,6 +99,22 @@ struct FwbwGpuBatchPlan {
     int32_t status;       // FwbwGpuStatus as int32_t.
 };
 
+struct FwbwGpuExecutionConfig {
+    int32_t mode;                // FwbwGpuExecutionMode as int32_t.
+    int32_t allowSerialFallback; // Non-zero lets experimental modes use Serial when no gated kernel exists.
+};
+
+struct FwbwGpuDispatchInfo {
+    int32_t requestedMode;       // FwbwGpuExecutionMode as int32_t.
+    int32_t resolvedMode;        // FwbwGpuExecutionMode as int32_t.
+    int32_t usedSerialFallback;
+    int32_t eligiblePairs;
+    int32_t fallbackPairs;
+    int32_t tinySmallPairs;
+    int32_t mediumPairs;
+    int32_t fallbackStatus;      // FwbwGpuStatus explaining experimental fallback, or Ok.
+};
+
 // V0 GPU baseline for FwBwAligner parity testing.
 // Supports profile=false and backtrace=0 only.
 // Input scores must be row-major and already divided by temperature,
@@ -103,9 +126,13 @@ const char* fwbwGpuStatusMessage(FwbwGpuStatus status);
 
 const char* fwbwGpuBucketName(FwbwGpuBucket bucket);
 
+const char* fwbwGpuExecutionModeName(FwbwGpuExecutionMode mode);
+
 FwbwGpuBucket classifyFwbwGpuBucket(uint64_t cells);
 
 FwbwGpuLimits getDefaultFwbwGpuLimits();
+
+FwbwGpuExecutionConfig getDefaultFwbwGpuExecutionConfig();
 
 FwbwGpuStatus planFwbwGpuBatch(
     const FwbwGpuParams& params,
@@ -158,6 +185,22 @@ FwbwGpuStatus runFwbwGpuBatchWithLimits(
     FwbwGpuResult* outputResults,
     FwbwGpuBatchEntry* outputEntries,
     FwbwGpuBatchPlan* outputPlan
+);
+
+FwbwGpuStatus runFwbwGpuBatchWithConfig(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair* pairs,
+    int numPairs,
+    const FwbwGpuLimits& limits,
+    const FwbwGpuExecutionConfig& config,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResults,
+    FwbwGpuBatchEntry* outputEntries,
+    FwbwGpuBatchPlan* outputPlan,
+    FwbwGpuDispatchInfo* outputDispatch
 );
 
 #endif // FWBW_GPU_H

@@ -47,6 +47,7 @@ struct BatchOutput {
     std::vector<FwbwGpuResult> results;
     std::vector<FwbwGpuBatchEntry> entries;
     FwbwGpuBatchPlan plan;
+    FwbwGpuDispatchInfo dispatch;
     FwbwGpuStatus status;
 };
 
@@ -156,6 +157,13 @@ static FwbwGpuPair makePair(int32_t pairId, int rows, int cols, uint64_t scoreOf
     return pair;
 }
 
+static FwbwGpuExecutionConfig makeExecutionConfig(FwbwGpuExecutionMode mode, bool allowSerialFallback) {
+    FwbwGpuExecutionConfig config;
+    config.mode = static_cast<int32_t>(mode);
+    config.allowSerialFallback = allowSerialFallback ? 1 : 0;
+    return config;
+}
+
 static CpuOutput runCpuReference(const std::vector<float>& rawScore, int rows, int cols, const FwbwGpuParams& params) {
     std::vector<std::vector<float> > matrix(rows, std::vector<float>(cols, 0.0f));
     std::vector<float*> ptrs(rows, nullptr);
@@ -215,24 +223,27 @@ static BatchOutput runGpuBatch(
     const std::vector<float>& scaledScore,
     uint64_t probCells,
     const FwbwGpuParams& params,
-    const FwbwGpuLimits& limits
+    const FwbwGpuLimits& limits,
+    const FwbwGpuExecutionConfig& config
 ) {
     BatchOutput out;
     out.prob.assign(static_cast<size_t>(probCells), 0.0f);
     out.results.resize(pairs.size());
     out.entries.resize(pairs.size());
-    out.status = runFwbwGpuBatchWithLimits(
+    out.status = runFwbwGpuBatchWithConfig(
         params,
         pairs.empty() ? nullptr : pairs.data(),
         static_cast<int>(pairs.size()),
         limits,
+        config,
         scaledScore.empty() ? nullptr : scaledScore.data(),
         static_cast<uint64_t>(scaledScore.size()),
         out.prob.empty() ? nullptr : out.prob.data(),
         static_cast<uint64_t>(out.prob.size()),
         out.results.empty() ? nullptr : out.results.data(),
         out.entries.empty() ? nullptr : out.entries.data(),
-        &out.plan
+        &out.plan,
+        &out.dispatch
     );
     return out;
 }
@@ -590,7 +601,14 @@ static bool runBatchCorrectnessTests() {
         offset += cells;
     }
 
-    BatchOutput batch = runGpuBatch(pairs, scaledFlat, offset, pc.params, getDefaultFwbwGpuLimits());
+    BatchOutput batch = runGpuBatch(
+        pairs,
+        scaledFlat,
+        offset,
+        pc.params,
+        getDefaultFwbwGpuLimits(),
+        makeExecutionConfig(FwbwGpuExecutionMode::Serial, true)
+    );
     bool ok = expectStatus("batch-correctness-wrapper", batch.status, FwbwGpuStatus::Ok);
     ok = (batch.plan.eligiblePairs == static_cast<int>(pairs.size()) && batch.plan.fallbackPairs == 0 && batch.plan.totalCells == offset) && ok;
     std::printf("batch-correctness plan pairs=%d eligible=%d fallback=%d totalCells=%llu buckets tiny=%d small=%d medium=%d large=%d huge=%d\n",
@@ -632,6 +650,172 @@ static bool runBatchCorrectnessTests() {
                     pass ? "PASS" : "FAIL");
         ok = pass && ok;
     }
+    return ok;
+}
+
+static void printDispatchInfo(const char* label, const FwbwGpuDispatchInfo& info) {
+    const FwbwGpuExecutionMode requested = static_cast<FwbwGpuExecutionMode>(info.requestedMode);
+    const FwbwGpuExecutionMode resolved = static_cast<FwbwGpuExecutionMode>(info.resolvedMode);
+    const FwbwGpuStatus fallbackStatus = static_cast<FwbwGpuStatus>(info.fallbackStatus);
+    std::printf("dispatch %s requested=%s resolved=%s serialFallback=%d eligible=%d fallback=%d tinySmall=%d medium=%d fallbackStatus=%d(%s)\n",
+                label,
+                fwbwGpuExecutionModeName(requested),
+                fwbwGpuExecutionModeName(resolved),
+                info.usedSerialFallback,
+                info.eligiblePairs,
+                info.fallbackPairs,
+                info.tinySmallPairs,
+                info.mediumPairs,
+                static_cast<int>(fallbackStatus),
+                fwbwGpuStatusMessage(fallbackStatus));
+}
+
+static bool compareBatchOutputs(
+    const char* label,
+    const BatchOutput& expected,
+    const BatchOutput& got
+) {
+    double maxProbAbs = 0.0;
+    for (size_t i = 0; i < expected.prob.size() && i < got.prob.size(); ++i) {
+        maxProbAbs = std::max(maxProbAbs, std::abs(static_cast<double>(expected.prob[i]) - static_cast<double>(got.prob[i])));
+    }
+    double maxResultAbs = 0.0;
+    bool statusesOk = expected.results.size() == got.results.size();
+    for (size_t i = 0; i < expected.results.size() && i < got.results.size(); ++i) {
+        statusesOk = statusesOk &&
+                     expected.results[i].pairId == got.results[i].pairId &&
+                     expected.results[i].status == got.results[i].status;
+        maxResultAbs = std::max(maxResultAbs, std::abs(static_cast<double>(expected.results[i].maxP) - static_cast<double>(got.results[i].maxP)));
+        maxResultAbs = std::max(maxResultAbs, std::abs(static_cast<double>(expected.results[i].maxZm) - static_cast<double>(got.results[i].maxZm)));
+        maxResultAbs = std::max(maxResultAbs, std::abs(static_cast<double>(expected.results[i].sumExp) - static_cast<double>(got.results[i].sumExp)));
+    }
+    const bool pass = expected.status == got.status &&
+                      expected.prob.size() == got.prob.size() &&
+                      statusesOk &&
+                      maxProbAbs == 0.0 &&
+                      maxResultAbs == 0.0;
+    std::printf("mode-compare %s maxProbAbs=%.9g maxResultAbs=%.9g statusExpected=%d statusGot=%d %s\n",
+                label,
+                maxProbAbs,
+                maxResultAbs,
+                static_cast<int>(expected.status),
+                static_cast<int>(got.status),
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+static bool runModeDispatchTests() {
+    ParamsCase pc = makeParams("A");
+    struct Spec {
+        int rows;
+        int cols;
+        const char* scoreKind;
+        uint32_t seed;
+    };
+    const Spec specs[] = {
+        {8, 8, "diagonal", 301},
+        {129, 129, "anchors", 302},
+        {257, 256, "uniform", 303}
+    };
+
+    std::vector<FwbwGpuPair> pairs;
+    std::vector<float> scaledFlat;
+    uint64_t totalCells = 0;
+    for (size_t i = 0; i < sizeof(specs)/sizeof(specs[0]); ++i) {
+        pairs.push_back(makePair(static_cast<int32_t>(300 + i), specs[i].rows, specs[i].cols, totalCells, totalCells));
+        std::vector<float> raw = makeScores(specs[i].rows, specs[i].cols, specs[i].scoreKind, specs[i].seed);
+        for (size_t j = 0; j < raw.size(); ++j) {
+            scaledFlat.push_back(raw[j] / pc.params.temperature);
+        }
+        totalCells += cellsFor(specs[i].rows, specs[i].cols);
+    }
+
+    const FwbwGpuLimits limits = getDefaultFwbwGpuLimits();
+    BatchOutput serial = runGpuBatch(
+        pairs,
+        scaledFlat,
+        totalCells,
+        pc.params,
+        limits,
+        makeExecutionConfig(FwbwGpuExecutionMode::Serial, true)
+    );
+    BatchOutput automatic = runGpuBatch(
+        pairs,
+        scaledFlat,
+        totalCells,
+        pc.params,
+        limits,
+        makeExecutionConfig(FwbwGpuExecutionMode::Auto, true)
+    );
+    BatchOutput tinyFallback = runGpuBatch(
+        pairs,
+        scaledFlat,
+        totalCells,
+        pc.params,
+        limits,
+        makeExecutionConfig(FwbwGpuExecutionMode::TinySmallExperimental, true)
+    );
+    BatchOutput noFallback = runGpuBatch(
+        pairs,
+        scaledFlat,
+        totalCells,
+        pc.params,
+        limits,
+        makeExecutionConfig(FwbwGpuExecutionMode::TinySmallExperimental, false)
+    );
+    BatchOutput mediumFallback = runGpuBatch(
+        pairs,
+        scaledFlat,
+        totalCells,
+        pc.params,
+        limits,
+        makeExecutionConfig(FwbwGpuExecutionMode::MediumExperimental, true)
+    );
+    BatchOutput mediumNoFallback = runGpuBatch(
+        pairs,
+        scaledFlat,
+        totalCells,
+        pc.params,
+        limits,
+        makeExecutionConfig(FwbwGpuExecutionMode::MediumExperimental, false)
+    );
+
+    printDispatchInfo("serial", serial.dispatch);
+    printDispatchInfo("auto", automatic.dispatch);
+    printDispatchInfo("tiny-small-experimental", tinyFallback.dispatch);
+    printDispatchInfo("tiny-small-no-fallback", noFallback.dispatch);
+    printDispatchInfo("medium-experimental", mediumFallback.dispatch);
+    printDispatchInfo("medium-no-fallback", mediumNoFallback.dispatch);
+
+    bool ok = expectStatus("mode-serial-status", serial.status, FwbwGpuStatus::Ok);
+    ok = expectStatus("mode-auto-status", automatic.status, FwbwGpuStatus::Ok) && ok;
+    ok = expectStatus("mode-tiny-fallback-status", tinyFallback.status, FwbwGpuStatus::Ok) && ok;
+    ok = expectStatus("mode-tiny-no-fallback-status", noFallback.status, FwbwGpuStatus::UnsupportedMode) && ok;
+    ok = expectStatus("mode-medium-fallback-status", mediumFallback.status, FwbwGpuStatus::Ok) && ok;
+    ok = expectStatus("mode-medium-no-fallback-status", mediumNoFallback.status, FwbwGpuStatus::UnsupportedMode) && ok;
+    ok = compareBatchOutputs("auto-vs-serial", serial, automatic) && ok;
+    ok = compareBatchOutputs("tiny-fallback-vs-serial", serial, tinyFallback) && ok;
+    ok = compareBatchOutputs("medium-fallback-vs-serial", serial, mediumFallback) && ok;
+    ok = (automatic.dispatch.requestedMode == static_cast<int32_t>(FwbwGpuExecutionMode::Auto) &&
+          automatic.dispatch.resolvedMode == static_cast<int32_t>(FwbwGpuExecutionMode::Serial) &&
+          automatic.dispatch.usedSerialFallback == 0) && ok;
+    ok = (tinyFallback.dispatch.usedSerialFallback == 1 &&
+          tinyFallback.dispatch.fallbackStatus == static_cast<int32_t>(FwbwGpuStatus::UnsupportedMode) &&
+          tinyFallback.dispatch.resolvedMode == static_cast<int32_t>(FwbwGpuExecutionMode::Serial)) && ok;
+    ok = (tinyFallback.dispatch.tinySmallPairs == 2 && tinyFallback.dispatch.mediumPairs == 1) && ok;
+    ok = (mediumFallback.dispatch.usedSerialFallback == 1 &&
+          mediumFallback.dispatch.fallbackStatus == static_cast<int32_t>(FwbwGpuStatus::UnsupportedMode) &&
+          mediumFallback.dispatch.resolvedMode == static_cast<int32_t>(FwbwGpuExecutionMode::Serial)) && ok;
+    ok = (mediumFallback.dispatch.tinySmallPairs == 2 && mediumFallback.dispatch.mediumPairs == 1) && ok;
+    ok = (noFallback.results.size() == pairs.size()) && ok;
+    for (size_t i = 0; i < noFallback.results.size(); ++i) {
+        ok = (noFallback.results[i].status == static_cast<int32_t>(FwbwGpuStatus::UnsupportedMode)) && ok;
+    }
+    ok = (mediumNoFallback.results.size() == pairs.size()) && ok;
+    for (size_t i = 0; i < mediumNoFallback.results.size(); ++i) {
+        ok = (mediumNoFallback.results[i].status == static_cast<int32_t>(FwbwGpuStatus::UnsupportedMode)) && ok;
+    }
+    std::printf("mode-dispatch %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -698,7 +882,9 @@ static bool runBenchmark(int repeats) {
     volatile double sink = 0.0;
     std::vector<double> cpuMs;
     std::vector<double> gpuSingleMs;
-    std::vector<double> gpuBatchMs;
+    std::vector<double> gpuBatchSerialMs;
+    std::vector<double> gpuBatchAutoMs;
+    std::vector<double> gpuBatchTinyFallbackMs;
     for (int repeat = 0; repeat < repeats; ++repeat) {
         std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
         for (size_t i = 0; i < pairs.size(); ++i) {
@@ -720,13 +906,54 @@ static bool runBenchmark(int repeats) {
         gpuSingleMs.push_back(elapsedMs(start, end));
 
         start = std::chrono::steady_clock::now();
-        BatchOutput batch = runGpuBatch(pairs, scaledFlat, totalCells, pc.params, limits);
-        sink += batch.results.empty() ? 0.0 : batch.results[0].maxP;
-        if (batch.status != FwbwGpuStatus::Ok) {
+        BatchOutput batchSerial = runGpuBatch(
+            pairs,
+            scaledFlat,
+            totalCells,
+            pc.params,
+            limits,
+            makeExecutionConfig(FwbwGpuExecutionMode::Serial, true)
+        );
+        sink += batchSerial.results.empty() ? 0.0 : batchSerial.results[0].maxP;
+        if (batchSerial.status != FwbwGpuStatus::Ok) {
             ok = false;
         }
         end = std::chrono::steady_clock::now();
-        gpuBatchMs.push_back(elapsedMs(start, end));
+        gpuBatchSerialMs.push_back(elapsedMs(start, end));
+
+        start = std::chrono::steady_clock::now();
+        BatchOutput batchAuto = runGpuBatch(
+            pairs,
+            scaledFlat,
+            totalCells,
+            pc.params,
+            limits,
+            makeExecutionConfig(FwbwGpuExecutionMode::Auto, true)
+        );
+        sink += batchAuto.results.empty() ? 0.0 : batchAuto.results[0].maxP;
+        if (batchAuto.status != FwbwGpuStatus::Ok ||
+            batchAuto.dispatch.resolvedMode != static_cast<int32_t>(FwbwGpuExecutionMode::Serial)) {
+            ok = false;
+        }
+        end = std::chrono::steady_clock::now();
+        gpuBatchAutoMs.push_back(elapsedMs(start, end));
+
+        start = std::chrono::steady_clock::now();
+        BatchOutput batchTinyFallback = runGpuBatch(
+            pairs,
+            scaledFlat,
+            totalCells,
+            pc.params,
+            limits,
+            makeExecutionConfig(FwbwGpuExecutionMode::TinySmallExperimental, true)
+        );
+        sink += batchTinyFallback.results.empty() ? 0.0 : batchTinyFallback.results[0].maxP;
+        if (batchTinyFallback.status != FwbwGpuStatus::Ok ||
+            batchTinyFallback.dispatch.usedSerialFallback != 1) {
+            ok = false;
+        }
+        end = std::chrono::steady_clock::now();
+        gpuBatchTinyFallbackMs.push_back(elapsedMs(start, end));
     }
 
     std::printf("benchmark pairs=%zu totalCells=%llu repeats=%d scratchBytes=%llu buckets tiny=%d small=%d medium=%d large=%d huge=%d\n",
@@ -739,10 +966,12 @@ static bool runBenchmark(int repeats) {
                 plan.bucketCounts[static_cast<int>(FwbwGpuBucket::Medium)],
                 plan.bucketCounts[static_cast<int>(FwbwGpuBucket::Large)],
                 plan.bucketCounts[static_cast<int>(FwbwGpuBucket::Huge)]);
-    std::printf("benchmark wrapper_ms cpu_median=%.3f cpu_p95=%.3f gpu_single_median=%.3f gpu_single_p95=%.3f gpu_batch_median=%.3f gpu_batch_p95=%.3f note=serial-v1-kernel-batch-baseline sink=%.9g\n",
+    std::printf("benchmark wrapper_ms cpu_median=%.3f cpu_p95=%.3f gpu_single_median=%.3f gpu_single_p95=%.3f gpu_batch_serial_median=%.3f gpu_batch_serial_p95=%.3f gpu_batch_auto_median=%.3f gpu_batch_auto_p95=%.3f gpu_batch_tiny_exp_fallback_median=%.3f gpu_batch_tiny_exp_fallback_p95=%.3f note=auto-resolves-serial;experimental-tiny-small-falls-back-to-serial-no-specialized-kernel-yet sink=%.9g\n",
                 percentile(cpuMs, 0.50), percentile(cpuMs, 0.95),
                 percentile(gpuSingleMs, 0.50), percentile(gpuSingleMs, 0.95),
-                percentile(gpuBatchMs, 0.50), percentile(gpuBatchMs, 0.95),
+                percentile(gpuBatchSerialMs, 0.50), percentile(gpuBatchSerialMs, 0.95),
+                percentile(gpuBatchAutoMs, 0.50), percentile(gpuBatchAutoMs, 0.95),
+                percentile(gpuBatchTinyFallbackMs, 0.50), percentile(gpuBatchTinyFallbackMs, 0.95),
                 static_cast<double>(sink));
     return ok;
 }
@@ -758,6 +987,7 @@ int main(int argc, char** argv) {
     bool mini = false;
     bool apiNegativeOnly = false;
     bool batchOnly = false;
+    bool modeOnly = false;
     bool benchmarkOnly = false;
     int benchmarkRepeats = 7;
 
@@ -765,6 +995,7 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--all") == 0) { all = true; }
         else if (std::strcmp(argv[i], "--api-negative") == 0) { apiNegativeOnly = true; }
         else if (std::strcmp(argv[i], "--batch") == 0) { batchOnly = true; }
+        else if (std::strcmp(argv[i], "--modes") == 0) { modeOnly = true; }
         else if (std::strcmp(argv[i], "--benchmark") == 0) { benchmarkOnly = true; }
         else if (std::strcmp(argv[i], "--benchmark-repeat") == 0) { benchmarkRepeats = std::atoi(argValue(i, argc, argv)); }
         else if (std::strcmp(argv[i], "--case") == 0) {
@@ -777,7 +1008,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--seed") == 0) { seed = static_cast<uint32_t>(std::strtoul(argValue(i, argc, argv), nullptr, 10)); }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -801,6 +1032,13 @@ int main(int argc, char** argv) {
     if (all || batchOnly) {
         ok = runBatchCorrectnessTests() && ok;
         if (batchOnly) {
+            return ok ? 0 : 1;
+        }
+    }
+
+    if (all || modeOnly) {
+        ok = runModeDispatchTests() && ok;
+        if (modeOnly) {
             return ok ? 0 : 1;
         }
     }

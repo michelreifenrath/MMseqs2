@@ -91,6 +91,51 @@ void clearPlan(FwbwGpuBatchPlan& plan) {
     plan.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
 }
 
+void clearDispatchInfo(FwbwGpuDispatchInfo& info, FwbwGpuExecutionMode requested) {
+    info.requestedMode = static_cast<int32_t>(requested);
+    info.resolvedMode = static_cast<int32_t>(FwbwGpuExecutionMode::Serial);
+    info.usedSerialFallback = 0;
+    info.eligiblePairs = 0;
+    info.fallbackPairs = 0;
+    info.tinySmallPairs = 0;
+    info.mediumPairs = 0;
+    info.fallbackStatus = static_cast<int32_t>(FwbwGpuStatus::Ok);
+}
+
+FwbwGpuExecutionMode normalizeExecutionMode(const FwbwGpuExecutionConfig& config, bool& ok) {
+    ok = true;
+    const FwbwGpuExecutionMode mode = static_cast<FwbwGpuExecutionMode>(config.mode);
+    switch (mode) {
+        case FwbwGpuExecutionMode::Serial:
+        case FwbwGpuExecutionMode::Auto:
+        case FwbwGpuExecutionMode::TinySmallExperimental:
+        case FwbwGpuExecutionMode::MediumExperimental:
+            return mode;
+    }
+    ok = false;
+    return FwbwGpuExecutionMode::Serial;
+}
+
+void markEligibleResultsUnsupported(
+    FwbwGpuResult* outputResults,
+    const FwbwGpuPair* pairs,
+    const FwbwGpuBatchEntry* entries,
+    int numPairs
+) {
+    if (outputResults == nullptr || pairs == nullptr || entries == nullptr) {
+        return;
+    }
+    for (int i = 0; i < numPairs; ++i) {
+        outputResults[i].pairId = pairs[i].pairId;
+        if (entries[i].status == static_cast<int32_t>(FwbwGpuStatus::Ok)) {
+            outputResults[i].status = static_cast<int32_t>(FwbwGpuStatus::UnsupportedMode);
+        }
+        outputResults[i].maxP = 0.0f;
+        outputResults[i].maxZm = 0.0f;
+        outputResults[i].sumExp = 0.0f;
+    }
+}
+
 uint64_t gpuScratchBytesFor(uint64_t requiredScoreCells, uint64_t requiredProbCells, int eligiblePairs, bool& ok) {
     ok = true;
     uint64_t scoreBytes = 0;
@@ -294,6 +339,16 @@ const char* fwbwGpuBucketName(FwbwGpuBucket bucket) {
     return "unknown";
 }
 
+const char* fwbwGpuExecutionModeName(FwbwGpuExecutionMode mode) {
+    switch (mode) {
+        case FwbwGpuExecutionMode::Serial: return "serial";
+        case FwbwGpuExecutionMode::Auto: return "auto";
+        case FwbwGpuExecutionMode::TinySmallExperimental: return "tiny-small-experimental";
+        case FwbwGpuExecutionMode::MediumExperimental: return "medium-experimental";
+    }
+    return "unknown";
+}
+
 FwbwGpuBucket classifyFwbwGpuBucket(uint64_t cells) {
     if (cells <= FWBW_GPU_TINY_CELLS) {
         return FwbwGpuBucket::Tiny;
@@ -318,6 +373,13 @@ FwbwGpuLimits getDefaultFwbwGpuLimits() {
     limits.maxRowsPerPair = FWBW_GPU_MAX_ROWS_V0;
     limits.maxColsPerPair = FWBW_GPU_MAX_COLS_V0;
     return limits;
+}
+
+FwbwGpuExecutionConfig getDefaultFwbwGpuExecutionConfig() {
+    FwbwGpuExecutionConfig config;
+    config.mode = static_cast<int32_t>(FwbwGpuExecutionMode::Serial);
+    config.allowSerialFallback = 1;
+    return config;
 }
 
 FwbwGpuStatus planFwbwGpuBatch(
@@ -638,6 +700,47 @@ FwbwGpuStatus runFwbwGpuBatchWithLimits(
     FwbwGpuBatchEntry* outputEntries,
     FwbwGpuBatchPlan* outputPlan
 ) {
+    const FwbwGpuExecutionConfig config = getDefaultFwbwGpuExecutionConfig();
+    return runFwbwGpuBatchWithConfig(
+        params,
+        pairs,
+        numPairs,
+        limits,
+        config,
+        scaledScoreRowMajor,
+        scoreCellCount,
+        outputProbRowMajor,
+        probCellCount,
+        outputResults,
+        outputEntries,
+        outputPlan,
+        nullptr
+    );
+}
+
+FwbwGpuStatus runFwbwGpuBatchWithConfig(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair* pairs,
+    int numPairs,
+    const FwbwGpuLimits& limits,
+    const FwbwGpuExecutionConfig& config,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResults,
+    FwbwGpuBatchEntry* outputEntries,
+    FwbwGpuBatchPlan* outputPlan,
+    FwbwGpuDispatchInfo* outputDispatch
+) {
+    bool modeOk = false;
+    const FwbwGpuExecutionMode requestedMode = normalizeExecutionMode(config, modeOk);
+    if (outputDispatch != nullptr) {
+        clearDispatchInfo(*outputDispatch, requestedMode);
+    }
+    if (!modeOk) {
+        return FwbwGpuStatus::UnsupportedMode;
+    }
     if (numPairs < 0) {
         return FwbwGpuStatus::InvalidInput;
     }
@@ -681,6 +784,42 @@ FwbwGpuStatus runFwbwGpuBatchWithLimits(
         outputResults[i].maxZm = 0.0f;
         outputResults[i].sumExp = 0.0f;
     }
+
+    FwbwGpuDispatchInfo localDispatch;
+    FwbwGpuDispatchInfo& dispatch = outputDispatch != nullptr ? *outputDispatch : localDispatch;
+    clearDispatchInfo(dispatch, requestedMode);
+    dispatch.eligiblePairs = outputPlan->eligiblePairs;
+    dispatch.fallbackPairs = outputPlan->fallbackPairs;
+    for (int i = 0; i < numPairs; ++i) {
+        if (outputEntries[i].status != static_cast<int32_t>(FwbwGpuStatus::Ok)) {
+            continue;
+        }
+        const FwbwGpuBucket bucket = static_cast<FwbwGpuBucket>(outputEntries[i].bucket);
+        if (bucket == FwbwGpuBucket::Tiny || bucket == FwbwGpuBucket::Small) {
+            dispatch.tinySmallPairs++;
+        } else if (bucket == FwbwGpuBucket::Medium) {
+            dispatch.mediumPairs++;
+        }
+    }
+
+    FwbwGpuExecutionMode resolvedMode = FwbwGpuExecutionMode::Serial;
+    FwbwGpuStatus modeStatus = FwbwGpuStatus::Ok;
+    if (requestedMode == FwbwGpuExecutionMode::TinySmallExperimental ||
+        requestedMode == FwbwGpuExecutionMode::MediumExperimental) {
+        modeStatus = FwbwGpuStatus::UnsupportedMode;
+        if (config.allowSerialFallback == 0) {
+            dispatch.resolvedMode = static_cast<int32_t>(requestedMode);
+            dispatch.fallbackStatus = static_cast<int32_t>(modeStatus);
+            markEligibleResultsUnsupported(outputResults, pairs, outputEntries, numPairs);
+            return modeStatus;
+        }
+        dispatch.usedSerialFallback = 1;
+        dispatch.fallbackStatus = static_cast<int32_t>(modeStatus);
+        resolvedMode = FwbwGpuExecutionMode::Serial;
+    } else if (requestedMode == FwbwGpuExecutionMode::Auto) {
+        resolvedMode = FwbwGpuExecutionMode::Serial;
+    }
+    dispatch.resolvedMode = static_cast<int32_t>(resolvedMode);
 
     if (outputPlan->eligiblePairs == 0) {
         return FwbwGpuStatus::Ok;
