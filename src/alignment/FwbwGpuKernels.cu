@@ -4,6 +4,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 namespace {
 
@@ -61,7 +62,7 @@ __device__ void runOnePairSerial(
     }
     if (rowLen <= 0 || colLen <= 0 || rowLen > MAX_ROWS_V0 || colLen > MAX_COLS_V0 ||
         blockLength <= 0 || blockLength > MAX_BLOCK_V0 || vecSize > MAX_VEC_V0) {
-        setFailure(result, pair, FwbwGpuStatus::PairTooLarge);
+        setFailure(result, pair, FwbwGpuStatus::TooLargeForGpu);
         return;
     }
 
@@ -142,7 +143,7 @@ __device__ void runOnePairSerial(
                 }
             }
             if (!(zmMaxRowBlock > 0.0f) || !finiteFloat(zmMaxRowBlock)) {
-                setFailure(result, pair, FwbwGpuStatus::NumericFailure);
+                setFailure(result, pair, FwbwGpuStatus::NumericError);
                 return;
             }
 
@@ -214,7 +215,7 @@ __device__ void runOnePairSerial(
         }
     }
     if (!(sumExp > 0.0f) || !finiteFloat(sumExp) || !finiteFloat(maxZm)) {
-        setFailure(result, pair, FwbwGpuStatus::NumericFailure);
+        setFailure(result, pair, FwbwGpuStatus::NumericError);
         return;
     }
 
@@ -272,7 +273,7 @@ __device__ void runOnePairSerial(
                 }
             }
             if (!(zmMaxRowBlock > 0.0f) || !finiteFloat(zmMaxRowBlock)) {
-                setFailure(result, pair, FwbwGpuStatus::NumericFailure);
+                setFailure(result, pair, FwbwGpuStatus::NumericError);
                 return;
             }
 
@@ -340,7 +341,7 @@ __device__ void runOnePairSerial(
         for (int j = 0; j < colLen; ++j) {
             const float p = expf(workAt(probs, pair, i, j) - scoreAt(scores, pair, i, j) - logSumExpZm);
             if (!finiteFloat(p)) {
-                setFailure(result, pair, FwbwGpuStatus::NumericFailure);
+                setFailure(result, pair, FwbwGpuStatus::NumericError);
                 return;
             }
             workAt(probs, pair, i, j) = p;
@@ -392,11 +393,14 @@ FwbwGpuStatus launchFwbwGpuBaselineKernel(
     fwbwGpuBaselineSerialKernel<<<blocks, threads>>>(params, d_pairs, numPairs, d_scaledScore, d_outputProb, d_results);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
-        return FwbwGpuStatus::KernelFailed;
+        return FwbwGpuStatus::KernelLaunchFailed;
     }
-    err = cudaDeviceSynchronize();
-    if (err != cudaSuccess) {
-        return FwbwGpuStatus::KernelFailed;
+    const char* debugSync = std::getenv("FWBW_GPU_DEBUG_SYNC");
+    if (debugSync != nullptr && debugSync[0] != '\0' && debugSync[0] != '0') {
+        err = cudaDeviceSynchronize();
+        if (err != cudaSuccess) {
+            return FwbwGpuStatus::KernelLaunchFailed;
+        }
     }
     return FwbwGpuStatus::Ok;
 }

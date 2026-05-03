@@ -32,14 +32,24 @@ struct FwbwGpuResult {
 enum class FwbwGpuStatus : int32_t {
     Ok = 0,
     CudaUnavailable = 1,
-    UnsupportedBacktrace = 2,
-    UnsupportedProfileMode = 3,
-    PairTooLarge = 4,
-    AllocationFailed = 5,
-    KernelFailed = 6,
-    NumericFailure = 7,
-    InvalidInput = 8
+    UnsupportedMode = 2,
+    InvalidInput = 3,
+    TooLargeForGpu = 4,
+    OutOfMemory = 5,
+    NumericError = 6,
+    KernelLaunchFailed = 7,
+    InternalError = 8,
+
+    // Compatibility aliases for the V0 prototype API names.
+    UnsupportedBacktrace = UnsupportedMode,
+    UnsupportedProfileMode = UnsupportedMode,
+    PairTooLarge = TooLargeForGpu,
+    AllocationFailed = OutOfMemory,
+    KernelFailed = KernelLaunchFailed,
+    NumericFailure = NumericError
 };
+
+static const uint64_t FWBW_GPU_UNKNOWN_CELL_COUNT = UINT64_MAX;
 
 // V0 GPU baseline for FwBwAligner parity testing.
 // Supports profile=false and backtrace=0 only.
@@ -48,12 +58,33 @@ enum class FwbwGpuStatus : int32_t {
 // the full dense posterior matrix P and is not intended as a performance path.
 bool isFwbwGpuAvailable();
 
+const char* fwbwGpuStatusMessage(FwbwGpuStatus status);
+
+FwbwGpuStatus getFwbwGpuEligibility(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair* pairs,
+    int numPairs,
+    uint64_t scoreCellCount,
+    uint64_t probCellCount
+);
+
 FwbwGpuStatus runFwbwGpuBaseline(
     const FwbwGpuParams& params,
     const FwbwGpuPair* pairs,
     int numPairs,
     const float* scaledScoreRowMajor,
     float* outputProbRowMajor,
+    FwbwGpuResult* outputResults
+);
+
+FwbwGpuStatus runFwbwGpuBaselineWithLimits(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair* pairs,
+    int numPairs,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
     FwbwGpuResult* outputResults
 );
 
