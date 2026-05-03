@@ -73,6 +73,43 @@ bool isValidMacTraceCode(uint8_t code) {
     return code <= FWBW_GPU_MAC_TRACE_CODE_D;
 }
 
+bool isSupportedStructureCoordLayout(int32_t layout) {
+    return layout == static_cast<int32_t>(FwbwGpuStructureCoordLayout::AosFloat4) ||
+           layout == static_cast<int32_t>(FwbwGpuStructureCoordLayout::SoaFloat);
+}
+
+void clearStructureCaRead(FwbwGpuStructureCaRead& out) {
+    out.ca.x = 0.0f;
+    out.ca.y = 0.0f;
+    out.ca.z = 0.0f;
+    out.ca.w = 0.0f;
+    out.globalOffset = FWBW_GPU_UNKNOWN_CELL_COUNT;
+    out.valid = 0;
+}
+
+bool hasStructureFeatureFlag(const FwbwGpuStructureDb& db, int32_t flag) {
+    return (db.flags & flag) != 0;
+}
+
+FwbwGpuStatus getStructureResidueOffsetUnchecked(
+    const FwbwGpuStructureDb& db,
+    uint32_t structureIndex,
+    uint32_t residueIndex,
+    uint64_t& outputOffset
+) {
+    if (structureIndex >= db.structureCount || db.offsets == nullptr || db.lengths == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (residueIndex >= db.lengths[structureIndex]) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    outputOffset = static_cast<uint64_t>(db.offsets[structureIndex]) + static_cast<uint64_t>(residueIndex);
+    if (outputOffset >= db.totalResidues) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    return FwbwGpuStatus::Ok;
+}
+
 FwbwGpuLimits normalizeLimits(const FwbwGpuLimits& limits) {
     FwbwGpuLimits normalized = limits;
     if (normalized.maxCellsPerPair == 0) {
@@ -716,6 +753,187 @@ FwbwGpuExecutionConfig getDefaultFwbwGpuExecutionConfig() {
     config.mode = static_cast<int32_t>(FwbwGpuExecutionMode::Serial);
     config.allowSerialFallback = 1;
     return config;
+}
+
+FwbwGpuStatus validateFwbwGpuStructureDb(const FwbwGpuStructureDb& db) {
+    if (!isSupportedStructureCoordLayout(db.coordLayout) || db.flags < 0) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (db.structureCount == 0) {
+        return db.totalResidues == 0 ? FwbwGpuStatus::Ok : FwbwGpuStatus::InvalidInput;
+    }
+    if (db.totalResidues == 0 || db.totalResidues > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (db.offsets == nullptr || db.lengths == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (db.coordLayout == static_cast<int32_t>(FwbwGpuStructureCoordLayout::AosFloat4)) {
+        if (db.caAos == nullptr) {
+            return FwbwGpuStatus::InvalidInput;
+        }
+    } else {
+        if (db.caX == nullptr || db.caY == nullptr || db.caZ == nullptr) {
+            return FwbwGpuStatus::InvalidInput;
+        }
+    }
+    if ((hasStructureFeatureFlag(db, FWBW_GPU_STRUCTURE_FLAG_HAS_AA) && db.aa == nullptr) ||
+        (hasStructureFeatureFlag(db, FWBW_GPU_STRUCTURE_FLAG_HAS_THREEDI) && db.threeDi == nullptr) ||
+        (hasStructureFeatureFlag(db, FWBW_GPU_STRUCTURE_FLAG_HAS_COORD_MASK) && db.coordMask == nullptr) ||
+        (hasStructureFeatureFlag(db, FWBW_GPU_STRUCTURE_FLAG_HAS_CHAIN_IDS) && db.chainIds == nullptr)) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    uint64_t expectedOffset = 0;
+    for (uint32_t i = 0; i < db.structureCount; ++i) {
+        const uint64_t offset = static_cast<uint64_t>(db.offsets[i]);
+        const uint64_t length = static_cast<uint64_t>(db.lengths[i]);
+        if (length == 0 || offset != expectedOffset) {
+            return FwbwGpuStatus::InvalidInput;
+        }
+        if (!checkedAdd(offset, length, expectedOffset) || expectedOffset > db.totalResidues) {
+            return FwbwGpuStatus::InvalidInput;
+        }
+    }
+    return expectedOffset == db.totalResidues ? FwbwGpuStatus::Ok : FwbwGpuStatus::InvalidInput;
+}
+
+FwbwGpuStatus getFwbwGpuStructureResidueOffset(
+    const FwbwGpuStructureDb& db,
+    uint32_t structureIndex,
+    uint32_t residueIndex,
+    uint64_t* outputGlobalOffset
+) {
+    if (outputGlobalOffset == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    *outputGlobalOffset = FWBW_GPU_UNKNOWN_CELL_COUNT;
+    const FwbwGpuStatus status = validateFwbwGpuStructureDb(db);
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    return getStructureResidueOffsetUnchecked(db, structureIndex, residueIndex, *outputGlobalOffset);
+}
+
+FwbwGpuStatus readFwbwGpuStructureCa(
+    const FwbwGpuStructureDb& db,
+    uint32_t structureIndex,
+    uint32_t residueIndex,
+    FwbwGpuStructureCaRead* outputCa
+) {
+    if (outputCa == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    clearStructureCaRead(*outputCa);
+    const FwbwGpuStatus status = validateFwbwGpuStructureDb(db);
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    uint64_t offset = 0;
+    FwbwGpuStatus offsetStatus = getStructureResidueOffsetUnchecked(db, structureIndex, residueIndex, offset);
+    if (offsetStatus != FwbwGpuStatus::Ok) {
+        return offsetStatus;
+    }
+
+    outputCa->globalOffset = offset;
+    if (db.coordLayout == static_cast<int32_t>(FwbwGpuStructureCoordLayout::AosFloat4)) {
+        outputCa->ca = db.caAos[offset];
+    } else {
+        outputCa->ca.x = db.caX[offset];
+        outputCa->ca.y = db.caY[offset];
+        outputCa->ca.z = db.caZ[offset];
+        outputCa->ca.w = 0.0f;
+    }
+    const bool finite = std::isfinite(outputCa->ca.x) &&
+                        std::isfinite(outputCa->ca.y) &&
+                        std::isfinite(outputCa->ca.z);
+    const bool present = db.coordMask == nullptr || db.coordMask[offset] != 0;
+    outputCa->valid = (finite && present) ? 1 : 0;
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus readFwbwGpuStructureAa(
+    const FwbwGpuStructureDb& db,
+    uint32_t structureIndex,
+    uint32_t residueIndex,
+    uint8_t* outputAa,
+    int32_t* outputAvailable
+) {
+    if (outputAa == nullptr || outputAvailable == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    *outputAa = 0;
+    *outputAvailable = 0;
+    const FwbwGpuStatus status = validateFwbwGpuStructureDb(db);
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    uint64_t offset = 0;
+    FwbwGpuStatus offsetStatus = getStructureResidueOffsetUnchecked(db, structureIndex, residueIndex, offset);
+    if (offsetStatus != FwbwGpuStatus::Ok) {
+        return offsetStatus;
+    }
+    if (db.aa != nullptr) {
+        *outputAa = db.aa[offset];
+        *outputAvailable = 1;
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus readFwbwGpuStructureThreeDi(
+    const FwbwGpuStructureDb& db,
+    uint32_t structureIndex,
+    uint32_t residueIndex,
+    uint8_t* outputThreeDi,
+    int32_t* outputAvailable
+) {
+    if (outputThreeDi == nullptr || outputAvailable == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    *outputThreeDi = 0;
+    *outputAvailable = 0;
+    const FwbwGpuStatus status = validateFwbwGpuStructureDb(db);
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    uint64_t offset = 0;
+    FwbwGpuStatus offsetStatus = getStructureResidueOffsetUnchecked(db, structureIndex, residueIndex, offset);
+    if (offsetStatus != FwbwGpuStatus::Ok) {
+        return offsetStatus;
+    }
+    if (db.threeDi != nullptr) {
+        *outputThreeDi = db.threeDi[offset];
+        *outputAvailable = 1;
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus readFwbwGpuStructureChainId(
+    const FwbwGpuStructureDb& db,
+    uint32_t structureIndex,
+    uint32_t residueIndex,
+    uint32_t* outputChainId,
+    int32_t* outputAvailable
+) {
+    if (outputChainId == nullptr || outputAvailable == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    *outputChainId = 0;
+    *outputAvailable = 0;
+    const FwbwGpuStatus status = validateFwbwGpuStructureDb(db);
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    uint64_t offset = 0;
+    FwbwGpuStatus offsetStatus = getStructureResidueOffsetUnchecked(db, structureIndex, residueIndex, offset);
+    if (offsetStatus != FwbwGpuStatus::Ok) {
+        return offsetStatus;
+    }
+    if (db.chainIds != nullptr) {
+        *outputChainId = db.chainIds[offset];
+        *outputAvailable = 1;
+    }
+    return FwbwGpuStatus::Ok;
 }
 
 FwbwGpuStatus planFwbwGpuBatch(

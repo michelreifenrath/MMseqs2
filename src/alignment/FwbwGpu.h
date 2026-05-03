@@ -116,6 +116,96 @@ struct FwbwGpuDispatchInfo {
     int32_t fallbackStatus;      // FwbwGpuStatus explaining experimental fallback, or Ok.
 };
 
+// V4.2 structure/feature layout only. These POD descriptors make C-alpha
+// coordinates and optional per-residue features GPU-addressable without
+// defining LoL score semantics. The V4.3 score kernel owns actual score
+// generation, missing-coordinate score values, and numeric tolerances.
+struct FwbwGpuFloat4 {
+    float x;
+    float y;
+    float z;
+    float w;
+};
+
+enum class FwbwGpuStructureCoordLayout : int32_t {
+    AosFloat4 = 0, // caAos[globalResidue].x/y/z, w reserved for caller/debug use.
+    SoaFloat = 1   // caX/Y/Z[globalResidue].
+};
+
+static const int32_t FWBW_GPU_STRUCTURE_FLAG_HAS_AA = 1 << 0;
+static const int32_t FWBW_GPU_STRUCTURE_FLAG_HAS_THREEDI = 1 << 1;
+static const int32_t FWBW_GPU_STRUCTURE_FLAG_HAS_COORD_MASK = 1 << 2;
+static const int32_t FWBW_GPU_STRUCTURE_FLAG_HAS_CHAIN_IDS = 1 << 3;
+
+struct FwbwGpuStructureDb {
+    int32_t coordLayout;          // FwbwGpuStructureCoordLayout as int32_t.
+    int32_t flags;                // FWBW_GPU_STRUCTURE_FLAG_* availability hints.
+    uint32_t structureCount;
+    uint64_t totalResidues;
+
+    const FwbwGpuFloat4* caAos;   // Required when coordLayout == AosFloat4.
+    const float* caX;             // Required when coordLayout == SoaFloat.
+    const float* caY;             // Required when coordLayout == SoaFloat.
+    const float* caZ;             // Required when coordLayout == SoaFloat.
+
+    const uint32_t* offsets;      // structureCount entries; sorted, non-overlapping.
+    const uint32_t* lengths;      // structureCount entries; each > 0 for non-empty DBs.
+
+    const uint8_t* aa;            // Optional totalResidues entries; null means unavailable.
+    const uint8_t* threeDi;       // Optional totalResidues entries; null means unavailable.
+    const uint8_t* coordMask;     // Optional totalResidues entries; 0 missing, non-zero present.
+    const uint32_t* chainIds;     // Optional totalResidues entries; null means unavailable.
+};
+
+struct FwbwGpuStructureCaRead {
+    FwbwGpuFloat4 ca;
+    uint64_t globalOffset;
+    int32_t valid;                // 0 when masked missing or coordinate values are non-finite.
+};
+
+// These helpers are deterministic host-side accessors for tests and setup
+// validation. They expect host-accessible pointer fields; CUDA kernels may use
+// the same POD descriptor shape with device pointers in V4.3.
+FwbwGpuStatus validateFwbwGpuStructureDb(const FwbwGpuStructureDb& db);
+
+FwbwGpuStatus getFwbwGpuStructureResidueOffset(
+    const FwbwGpuStructureDb& db,
+    uint32_t structureIndex,
+    uint32_t residueIndex,
+    uint64_t* outputGlobalOffset
+);
+
+FwbwGpuStatus readFwbwGpuStructureCa(
+    const FwbwGpuStructureDb& db,
+    uint32_t structureIndex,
+    uint32_t residueIndex,
+    FwbwGpuStructureCaRead* outputCa
+);
+
+FwbwGpuStatus readFwbwGpuStructureAa(
+    const FwbwGpuStructureDb& db,
+    uint32_t structureIndex,
+    uint32_t residueIndex,
+    uint8_t* outputAa,
+    int32_t* outputAvailable
+);
+
+FwbwGpuStatus readFwbwGpuStructureThreeDi(
+    const FwbwGpuStructureDb& db,
+    uint32_t structureIndex,
+    uint32_t residueIndex,
+    uint8_t* outputThreeDi,
+    int32_t* outputAvailable
+);
+
+FwbwGpuStatus readFwbwGpuStructureChainId(
+    const FwbwGpuStructureDb& db,
+    uint32_t structureIndex,
+    uint32_t residueIndex,
+    uint32_t* outputChainId,
+    int32_t* outputAvailable
+);
+
 static const int32_t FWBW_GPU_MAC_PROTOTYPE_MAX_ROWS = 512;
 static const int32_t FWBW_GPU_MAC_PROTOTYPE_MAX_COLS = 512;
 static const uint64_t FWBW_GPU_MAC_PROTOTYPE_MAX_CELLS = 256ULL * 1024ULL;
