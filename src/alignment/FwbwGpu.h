@@ -127,8 +127,14 @@ struct FwbwGpuDispatchInfo {
 // outside the band use outsideScore as a finite sentinel in the same units as
 // the caller-provided score matrix. For runFwbwGpuForwardBackwardBandedPrototype
 // the score matrix is already temperature-scaled, so outsideScore must be
-// scaled too. This V5.1 prototype validates and accounts active cells but still
-// uses the serial dense FwBw kernel internally; it does not reduce loop work.
+// scaled too. The V5.1 masked-source prototype validates and accounts active
+// cells but still uses the serial dense FwBw kernel internally; it does not
+// reduce loop work.
+//
+// The V5.1b skipped-cell prototype is a separate opt-in path for Single bands
+// only. It treats outside-band cells as excluded/impossible and writes a
+// deterministic zero posterior for them. It keeps dense output shape for tests
+// and callers, but the DP loops only visit each row's active band interval.
 enum class FwbwGpuDiagonalBandMode : int32_t {
     Disabled = 0,
     Single = 1
@@ -344,12 +350,42 @@ FwbwGpuStatus prepareFwbwGpuDiagonalBandMaskedScoresCpu(
     FwbwGpuDiagonalBandInfo* outputInfo
 );
 
+// V5.1b CPU reference for the skipped-cell Single-band prototype. Scores and
+// gap parameters are interpreted exactly like the CUDA prototype: scores are
+// already temperature-scaled, while gap parameters come from FwbwGpuParams.
+FwbwGpuStatus computeFwbwGpuDiagonalBandSkippedReferenceCpu(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair& pair,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    const FwbwGpuDiagonalBand& band,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResult,
+    FwbwGpuDiagonalBandInfo* outputBandInfo
+);
+
 // V5.1 explicit dense-score banded prototype. This is opt-in per call and
 // disable-able by passing Disabled mode. It reuses the serial dense FwBw GPU
 // prototype with a masked score source, so it validates diagonal-band semantics
 // and active-cell accounting but does not yet skip DP cells or alter batch/Auto
 // dispatch. Full-matrix dense FwBw remains the reference/debug path.
 FwbwGpuStatus runFwbwGpuForwardBackwardBandedPrototype(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair& pair,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    const FwbwGpuDiagonalBand& band,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResult,
+    FwbwGpuDiagonalBandInfo* outputBandInfo
+);
+
+// V5.1b explicit skipped-cell prototype. This is opt-in per call, supports
+// only Single diagonal bands, and is intentionally not wired into batch/Auto
+// dispatch.
+FwbwGpuStatus runFwbwGpuForwardBackwardBandedSkippedPrototype(
     const FwbwGpuParams& params,
     const FwbwGpuPair& pair,
     const float* scaledScoreRowMajor,

@@ -265,9 +265,60 @@ bool runDiagonalBandCpuTest() {
     ok = expectFloat("diagonal-band-row2-active", masked[14], 15.0f) && ok;
     ok = expectFloat("diagonal-band-row2-outside", masked[11], -80.0f) && ok;
 
+    FwbwGpuParams fwbwParams;
+    fwbwParams.gapOpen = -10.0f;
+    fwbwParams.gapExtend = -1.0f;
+    fwbwParams.temperature = 1.0f;
+    fwbwParams.mact = 0.0f;
+    fwbwParams.blockLength = 16;
+    fwbwParams.backtraceMode = 0;
+    fwbwParams.simdFloatWidth = 8;
+    FwbwGpuPair pair;
+    pair.pairId = 3;
+    pair.rowLen = 3;
+    pair.colLen = 5;
+    pair.scoreOffset = 0;
+    pair.probOffset = 0;
+    std::vector<float> skipped(input.size(), -1.0f);
+    FwbwGpuResult skippedResult;
+    ok = expectStatus(
+        "diagonal-band-skipped-cpu-ref",
+        computeFwbwGpuDiagonalBandSkippedReferenceCpu(
+            fwbwParams,
+            pair,
+            input.data(),
+            input.size(),
+            band,
+            skipped.data(),
+            skipped.size(),
+            &skippedResult,
+            &info
+        ),
+        FwbwGpuStatus::Ok
+    ) && ok;
+    ok = (skippedResult.status == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+          skipped[4] == 0.0f &&
+          skipped[11] == 0.0f &&
+          skippedResult.maxP > 0.0f) && ok;
+
     FwbwGpuDiagonalBand disabled = makeBand(FwbwGpuDiagonalBandMode::Disabled, 100, -1, -1.0f);
     ok = expectStatus("diagonal-band-disabled", validateFwbwGpuDiagonalBand(3, 5, disabled, &info), FwbwGpuStatus::Ok) && ok;
     ok = (info.activeCells == info.fullCells && info.activeCellRatio == 1.0) && ok;
+    ok = expectStatus(
+        "diagonal-band-skipped-disabled",
+        computeFwbwGpuDiagonalBandSkippedReferenceCpu(
+            fwbwParams,
+            pair,
+            input.data(),
+            input.size(),
+            disabled,
+            skipped.data(),
+            skipped.size(),
+            &skippedResult,
+            nullptr
+        ),
+        FwbwGpuStatus::UnsupportedMode
+    ) && ok;
 
     FwbwGpuDiagonalBand invalid = makeBand(FwbwGpuDiagonalBandMode::Single, 100, 0, -80.0f);
     ok = expectStatus("diagonal-band-empty", validateFwbwGpuDiagonalBand(3, 5, invalid, &info), FwbwGpuStatus::InvalidInput) && ok;
@@ -277,7 +328,7 @@ bool runDiagonalBandCpuTest() {
     ok = expectStatus("diagonal-band-nan-outside", validateFwbwGpuDiagonalBand(3, 5, invalid, &info), FwbwGpuStatus::InvalidInput) && ok;
     invalid = makeBand(static_cast<FwbwGpuDiagonalBandMode>(9), 0, 1, -80.0f);
     ok = expectStatus("diagonal-band-unsupported-mode", validateFwbwGpuDiagonalBand(3, 5, invalid, &info), FwbwGpuStatus::UnsupportedMode) && ok;
-    std::printf("diagonal-band-cpu note=V5.1 semantics/accounting only; no anchors/adaptive/production dispatch %s\n", ok ? "PASS" : "FAIL");
+    std::printf("diagonal-band-cpu note=V5.1 masked-score semantics plus V5.1b skipped-cell CPU reference; no anchors/adaptive/production dispatch %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 

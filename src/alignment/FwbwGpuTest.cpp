@@ -362,6 +362,66 @@ static GpuOutput runGpuBanded(
     return out;
 }
 
+static GpuOutput runCpuBandedSkippedReference(
+    const std::vector<float>& scaledScore,
+    int rows,
+    int cols,
+    const FwbwGpuParams& params,
+    const FwbwGpuDiagonalBand& band,
+    FwbwGpuDiagonalBandInfo* info
+) {
+    GpuOutput out;
+    out.prob.assign(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0.0f);
+    out.result.pairId = -1;
+    out.result.status = -1;
+    out.result.maxP = 0.0f;
+    out.result.maxZm = 0.0f;
+    out.result.sumExp = 0.0f;
+    const FwbwGpuPair pair = makePair(0, rows, cols, 0, 0);
+    out.status = computeFwbwGpuDiagonalBandSkippedReferenceCpu(
+        params,
+        pair,
+        scaledScore.empty() ? nullptr : scaledScore.data(),
+        static_cast<uint64_t>(scaledScore.size()),
+        band,
+        out.prob.empty() ? nullptr : out.prob.data(),
+        static_cast<uint64_t>(out.prob.size()),
+        &out.result,
+        info
+    );
+    return out;
+}
+
+static GpuOutput runGpuBandedSkipped(
+    const std::vector<float>& scaledScore,
+    int rows,
+    int cols,
+    const FwbwGpuParams& params,
+    const FwbwGpuDiagonalBand& band,
+    FwbwGpuDiagonalBandInfo* info
+) {
+    GpuOutput out;
+    out.prob.assign(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0.0f);
+    out.result.pairId = -1;
+    out.result.status = -1;
+    out.result.maxP = 0.0f;
+    out.result.maxZm = 0.0f;
+    out.result.sumExp = 0.0f;
+    const FwbwGpuPair pair = makePair(0, rows, cols, 0, 0);
+    out.status = runFwbwGpuForwardBackwardBandedSkippedPrototype(
+        params,
+        pair,
+        scaledScore.empty() ? nullptr : scaledScore.data(),
+        static_cast<uint64_t>(scaledScore.size()),
+        band,
+        out.prob.empty() ? nullptr : out.prob.data(),
+        static_cast<uint64_t>(out.prob.size()),
+        &out.result,
+        info
+    );
+    return out;
+}
+
 #ifdef HAVE_CUDA
 static GpuOutput runGpuStructureOnTheFly(
     const FwbwGpuStructureDb& targetDeviceDb,
@@ -1783,10 +1843,85 @@ static bool compareBandedCase(
     return pass;
 }
 
+static bool compareSkippedBandedCase(
+    const char* name,
+    int rows,
+    int cols,
+    const char* scoreKind,
+    uint32_t seed,
+    const FwbwGpuDiagonalBand& rawBand
+) {
+    ParamsCase pc = makeParams("C");
+    FwbwGpuDiagonalBand scaledBand = rawBand;
+    scaledBand.outsideScore = rawBand.outsideScore / pc.params.temperature;
+
+    std::vector<float> raw = makeScores(rows, cols, scoreKind, seed);
+    std::vector<float> scaled(raw.size(), 0.0f);
+    for (size_t i = 0; i < raw.size(); ++i) {
+        scaled[i] = raw[i] / pc.params.temperature;
+    }
+
+    FwbwGpuDiagonalBandInfo cpuInfo;
+    GpuOutput cpu = runCpuBandedSkippedReference(scaled, rows, cols, pc.params, scaledBand, &cpuInfo);
+    FwbwGpuDiagonalBandInfo gpuInfo;
+    GpuOutput gpu = runGpuBandedSkipped(scaled, rows, cols, pc.params, scaledBand, &gpuInfo);
+    DiffStats diff = compareMatrices(cpu.prob, gpu.prob, rows, cols);
+    MatrixStats gpuStats = matrixStats(gpu.prob, rows, cols);
+    CpuOutput denseCpu = runCpuReference(raw, rows, cols, pc.params);
+    DiffStats qualityDiff = compareMatrices(denseCpu.prob, cpu.prob, rows, cols);
+    const double maxPDiff = std::abs(static_cast<double>(cpu.result.maxP) - static_cast<double>(gpu.result.maxP));
+    int outsideNonzero = 0;
+    for (int row = 0; row < rows; ++row) {
+        FwbwGpuDiagonalBandRowRange range;
+        if (getFwbwGpuDiagonalBandRowRange(rows, cols, scaledBand, row, &range) != FwbwGpuStatus::Ok) {
+            outsideNonzero = -1;
+            break;
+        }
+        for (int col = 0; col < cols; ++col) {
+            if ((col < range.colBegin || col >= range.colEnd) &&
+                gpu.prob[static_cast<size_t>(row) * static_cast<size_t>(cols) + static_cast<size_t>(col)] != 0.0f) {
+                ++outsideNonzero;
+            }
+        }
+    }
+    const bool pass = cpu.status == FwbwGpuStatus::Ok &&
+                      gpu.status == FwbwGpuStatus::Ok &&
+                      cpu.result.status == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+                      gpu.result.status == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+                      cpuInfo.activeCells == gpuInfo.activeCells &&
+                      cpuInfo.fullCells == gpuInfo.fullCells &&
+                      diff.nanCount == 0 && diff.infCount == 0 &&
+                      gpuStats.nanCount == 0 && gpuStats.infCount == 0 &&
+                      outsideNonzero == 0 &&
+                      diff.maxAbs <= kAbsTolerance &&
+                      diff.maxRel <= kRelTolerance &&
+                      maxPDiff <= kMaxPDiffTolerance;
+    std::printf("diagonal-band-v51b %s rows=%d cols=%d diag=%d radius=%d fullCells=%llu activeBandCells=%llu activeRatio=%.6f loopWorkCells=%llu skippedCellLoop=1 outsidePosterior=zero maxAbs=%.9g maxRel=%.9g maxPDiff=%.9g denseLossMaxAbs=%.9g denseLossMeanAbs=%.9g note=V5.1b-single-band-skipped-cell-reference-no-production-speedup-claim %s\n",
+                name,
+                rows,
+                cols,
+                rawBand.diagonalOffset,
+                rawBand.radius,
+                static_cast<unsigned long long>(gpuInfo.fullCells),
+                static_cast<unsigned long long>(gpuInfo.activeCells),
+                gpuInfo.activeCellRatio,
+                static_cast<unsigned long long>(gpuInfo.activeCells),
+                diff.maxAbs,
+                diff.maxRel,
+                maxPDiff,
+                qualityDiff.maxAbs,
+                qualityDiff.meanAbs,
+                pass ? "PASS" : "FAIL");
+    if (!pass) {
+        printLimitedCellDiffs(cpu.prob, gpu.prob, rows, cols);
+    }
+    return pass;
+}
+
 static bool runDiagonalBandTests() {
     std::printf("diagonal-band note=V5.1 optional diagonal banding preparation only; dense/full-matrix remains reference/debug; no anchors, no adaptive expansion, no production or batch dispatch\n");
     std::printf("diagonal-band supported-subset=dense-score FwBw probability prototype with backtraceMode=0; MAC Local/SemiGlobal/Global dispatch is outside this V5.1 wrapper\n");
-    std::printf("diagonal-band loop-work=serial prototype still traverses the full matrix; activeBandCells are accounting/semantics only in V5.1\n");
+    std::printf("diagonal-band loop-work=V5.1 masked-source prototype still traverses the full matrix; V5.1b skipped-cell prototype loops active single-band ranges only\n");
     bool ok = true;
 
     const FwbwGpuDiagonalBand bandDiag0 = makeDiagonalBand(FwbwGpuDiagonalBandMode::Single, 0, 1, -80.0f);
@@ -1814,6 +1949,9 @@ static bool runDiagonalBandTests() {
     ok = compareBandedCase("nonsquare-positive-offset", 6, 10, "anchors", 903, makeDiagonalBand(FwbwGpuDiagonalBandMode::Single, 2, 2, -75.0f)) && ok;
     ok = compareBandedCase("nonsquare-negative-offset", 9, 5, "mostly_bad", 904, makeDiagonalBand(FwbwGpuDiagonalBandMode::Single, -2, 1, -70.0f)) && ok;
     ok = compareBandedCase("wide-band", 7, 7, "random_uniform", 905, makeDiagonalBand(FwbwGpuDiagonalBandMode::Single, 0, 5, -65.0f)) && ok;
+    ok = compareSkippedBandedCase("skipped-nonsquare-diag0-r1", 5, 8, "diagonal", 912, bandDiag0) && ok;
+    ok = compareSkippedBandedCase("skipped-positive-offset", 6, 10, "anchors", 913, makeDiagonalBand(FwbwGpuDiagonalBandMode::Single, 2, 2, -75.0f)) && ok;
+    ok = compareSkippedBandedCase("skipped-negative-offset", 9, 5, "mostly_bad", 914, makeDiagonalBand(FwbwGpuDiagonalBandMode::Single, -2, 1, -70.0f)) && ok;
 
     ParamsCase pc = makeParams("A");
     std::vector<float> fullRaw = makeScores(6, 6, "normal", 906);
@@ -1838,6 +1976,8 @@ static bool runDiagonalBandTests() {
                 disabledDiff.maxRel,
                 disabledPass ? "PASS" : "FAIL");
     ok = disabledPass && ok;
+    GpuOutput disabledSkipped = runGpuBandedSkipped(fullScaled, 6, 6, pc.params, disabled, nullptr);
+    ok = expectStatus("diagonal-band-v51b-disabled-unsupported", disabledSkipped.status, FwbwGpuStatus::UnsupportedMode) && ok;
 
     FwbwGpuDiagonalBand invalid = makeDiagonalBand(FwbwGpuDiagonalBandMode::Single, 0, -1, -80.0f);
     ok = expectStatus("diagonal-band-negative-radius", validateFwbwGpuDiagonalBand(4, 4, invalid, &info), FwbwGpuStatus::InvalidInput) && ok;

@@ -484,6 +484,166 @@ FwbwGpuStatus validatePairs(
     return FwbwGpuStatus::Ok;
 }
 
+void clearFwbwResult(FwbwGpuResult& result, FwbwGpuStatus status);
+
+double fwbwLogZero() {
+    return -std::numeric_limits<double>::infinity();
+}
+
+double logAdd(double a, double b) {
+    if (a == fwbwLogZero()) {
+        return b;
+    }
+    if (b == fwbwLogZero()) {
+        return a;
+    }
+    const double hi = std::max(a, b);
+    const double lo = std::min(a, b);
+    return hi + std::log1p(std::exp(lo - hi));
+}
+
+double logAdd4(double a, double b, double c, double d) {
+    return logAdd(logAdd(a, b), logAdd(c, d));
+}
+
+float scoreAtHost(const float* scores, const FwbwGpuPair& pair, int32_t row, int32_t col) {
+    return scores[pair.scoreOffset + static_cast<uint64_t>(row) * static_cast<uint64_t>(pair.colLen) + static_cast<uint64_t>(col)];
+}
+
+FwbwGpuStatus runSkippedBandReferenceBody(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair& pair,
+    const float* scaledScoreRowMajor,
+    const FwbwGpuDiagonalBand& band,
+    float* outputProbRowMajor,
+    FwbwGpuResult& outputResult
+) {
+    const int32_t rows = pair.rowLen;
+    const int32_t cols = pair.colLen;
+    const double logZero = fwbwLogZero();
+    const double gapOpen = static_cast<double>(params.gapOpen) / static_cast<double>(params.temperature);
+    const double gapExtend = static_cast<double>(params.gapExtend) / static_cast<double>(params.temperature);
+    const uint64_t probBase = pair.probOffset;
+    const uint64_t cells = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols);
+
+    std::fill(outputProbRowMajor + probBase, outputProbRowMajor + probBase + cells, 0.0f);
+
+    std::vector<double> prevM(cols, logZero);
+    std::vector<double> prevE(cols, logZero);
+    std::vector<double> prevF(cols, logZero);
+    std::vector<double> currM(cols, logZero);
+    std::vector<double> currE(cols, logZero);
+    std::vector<double> currF(cols, logZero);
+
+    int32_t prevBegin = 0;
+    int32_t prevEnd = 0;
+    double maxZm = logZero;
+    double logZ = logZero;
+
+    for (int32_t row = 0; row < rows; ++row) {
+        FwbwGpuDiagonalBandRowRange range;
+        FwbwGpuStatus status = getDiagonalBandRowRangeUnchecked(rows, cols, band, row, range);
+        if (status != FwbwGpuStatus::Ok) {
+            clearFwbwResult(outputResult, status);
+            outputResult.pairId = pair.pairId;
+            return status;
+        }
+        for (int32_t col = range.colBegin; col < range.colEnd; ++col) {
+            const float score = scoreAtHost(scaledScoreRowMajor, pair, row, col);
+            if (!std::isfinite(score)) {
+                clearFwbwResult(outputResult, FwbwGpuStatus::NumericError);
+                outputResult.pairId = pair.pairId;
+                return FwbwGpuStatus::NumericError;
+            }
+            const bool hasDiag = col > 0 && (col - 1) >= prevBegin && (col - 1) < prevEnd;
+            const bool hasUp = col >= prevBegin && col < prevEnd;
+            const bool hasLeft = col > range.colBegin;
+            const double diagM = hasDiag ? prevM[col - 1] : logZero;
+            const double diagE = hasDiag ? prevE[col - 1] : logZero;
+            const double diagF = hasDiag ? prevF[col - 1] : logZero;
+            const double lm = logAdd4(0.0, diagM, diagE, diagF) + static_cast<double>(score);
+            currM[col] = lm;
+            currF[col] = hasUp ? logAdd(prevM[col] + gapOpen, prevF[col] + gapExtend) : logZero;
+            currE[col] = hasLeft ? logAdd(currM[col - 1] + gapOpen, currE[col - 1] + gapExtend) : logZero;
+            outputProbRowMajor[probBase + static_cast<uint64_t>(row) * static_cast<uint64_t>(cols) + static_cast<uint64_t>(col)] =
+                static_cast<float>(lm);
+            maxZm = std::max(maxZm, lm);
+            logZ = logAdd(logZ, lm);
+        }
+        std::swap(prevM, currM);
+        std::swap(prevE, currE);
+        std::swap(prevF, currF);
+        prevBegin = range.colBegin;
+        prevEnd = range.colEnd;
+    }
+
+    if (!std::isfinite(maxZm) || !std::isfinite(logZ)) {
+        clearFwbwResult(outputResult, FwbwGpuStatus::NumericError);
+        outputResult.pairId = pair.pairId;
+        return FwbwGpuStatus::NumericError;
+    }
+
+    std::fill(prevM.begin(), prevM.end(), logZero);
+    std::fill(prevE.begin(), prevE.end(), logZero);
+    std::fill(prevF.begin(), prevF.end(), logZero);
+    std::fill(currM.begin(), currM.end(), logZero);
+    std::fill(currE.begin(), currE.end(), logZero);
+    std::fill(currF.begin(), currF.end(), logZero);
+    prevBegin = 0;
+    prevEnd = 0;
+
+    double maxP = 0.0;
+    for (int32_t reverseRow = 0; reverseRow < rows; ++reverseRow) {
+        const int32_t row = rows - 1 - reverseRow;
+        FwbwGpuDiagonalBandRowRange originalRange;
+        FwbwGpuStatus status = getDiagonalBandRowRangeUnchecked(rows, cols, band, row, originalRange);
+        if (status != FwbwGpuStatus::Ok) {
+            clearFwbwResult(outputResult, status);
+            outputResult.pairId = pair.pairId;
+            return status;
+        }
+        const int32_t rangeBegin = cols - originalRange.colEnd;
+        const int32_t rangeEnd = cols - originalRange.colBegin;
+        for (int32_t reverseCol = rangeBegin; reverseCol < rangeEnd; ++reverseCol) {
+            const int32_t col = cols - 1 - reverseCol;
+            const float score = scoreAtHost(scaledScoreRowMajor, pair, row, col);
+            const bool hasDiag = reverseCol > 0 && (reverseCol - 1) >= prevBegin && (reverseCol - 1) < prevEnd;
+            const bool hasUp = reverseCol >= prevBegin && reverseCol < prevEnd;
+            const bool hasLeft = reverseCol > rangeBegin;
+            const double diagM = hasDiag ? prevM[reverseCol - 1] : logZero;
+            const double diagE = hasDiag ? prevE[reverseCol - 1] : logZero;
+            const double diagF = hasDiag ? prevF[reverseCol - 1] : logZero;
+            const double lm = logAdd4(0.0, diagM, diagE, diagF) + static_cast<double>(score);
+            currM[reverseCol] = lm;
+            currF[reverseCol] = hasUp ? logAdd(prevM[reverseCol] + gapOpen, prevF[reverseCol] + gapExtend) : logZero;
+            currE[reverseCol] = hasLeft ? logAdd(currM[reverseCol - 1] + gapOpen, currE[reverseCol - 1] + gapExtend) : logZero;
+
+            const uint64_t idx = probBase + static_cast<uint64_t>(row) * static_cast<uint64_t>(cols) + static_cast<uint64_t>(col);
+            const double logForward = static_cast<double>(outputProbRowMajor[idx]);
+            const double p = std::exp(logForward + lm - static_cast<double>(score) - logZ);
+            if (!std::isfinite(p)) {
+                clearFwbwResult(outputResult, FwbwGpuStatus::NumericError);
+                outputResult.pairId = pair.pairId;
+                return FwbwGpuStatus::NumericError;
+            }
+            outputProbRowMajor[idx] = static_cast<float>(p);
+            maxP = std::max(maxP, p);
+        }
+        std::swap(prevM, currM);
+        std::swap(prevE, currE);
+        std::swap(prevF, currF);
+        prevBegin = rangeBegin;
+        prevEnd = rangeEnd;
+    }
+
+    outputResult.pairId = pair.pairId;
+    outputResult.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    outputResult.maxP = static_cast<float>(maxP);
+    outputResult.maxZm = static_cast<float>(maxZm);
+    outputResult.sumExp = static_cast<float>(std::exp(logZ - maxZm));
+    return FwbwGpuStatus::Ok;
+}
+
 void markResults(FwbwGpuResult* outputResults, const FwbwGpuPair* pairs, int numPairs, FwbwGpuStatus status) {
     if (outputResults == nullptr || pairs == nullptr || numPairs <= 0) {
         return;
@@ -1126,6 +1286,67 @@ FwbwGpuStatus prepareFwbwGpuDiagonalBandMaskedScoresCpu(
     return FwbwGpuStatus::Ok;
 }
 
+FwbwGpuStatus computeFwbwGpuDiagonalBandSkippedReferenceCpu(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair& pair,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    const FwbwGpuDiagonalBand& band,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResult,
+    FwbwGpuDiagonalBandInfo* outputBandInfo
+) {
+    if (outputResult == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    clearFwbwResult(*outputResult, FwbwGpuStatus::InvalidInput);
+    outputResult->pairId = pair.pairId;
+    if (outputBandInfo != nullptr) {
+        clearDiagonalBandInfo(*outputBandInfo, pair.rowLen, pair.colLen, band);
+    }
+
+    FwbwGpuStatus status = validateParams(params);
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+
+    uint64_t requiredScoreCells = 0;
+    uint64_t requiredProbCells = 0;
+    status = validatePairs(&pair, 1, scoreCellCount, probCellCount, &requiredScoreCells, &requiredProbCells);
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+
+    FwbwGpuDiagonalBandInfo bandInfo;
+    status = validateDiagonalBandAndFillInfo(pair.rowLen, pair.colLen, band, bandInfo);
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+    if (!isDiagonalBandEnabled(band)) {
+        clearFwbwResult(*outputResult, FwbwGpuStatus::UnsupportedMode);
+        outputResult->pairId = pair.pairId;
+        return FwbwGpuStatus::UnsupportedMode;
+    }
+    if (outputBandInfo != nullptr) {
+        *outputBandInfo = bandInfo;
+    }
+    if (scaledScoreRowMajor == nullptr || outputProbRowMajor == nullptr ||
+        requiredScoreCells == 0 || requiredProbCells == 0) {
+        clearFwbwResult(*outputResult, FwbwGpuStatus::InvalidInput);
+        outputResult->pairId = pair.pairId;
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    return runSkippedBandReferenceBody(params, pair, scaledScoreRowMajor, band, outputProbRowMajor, *outputResult);
+}
+
 FwbwGpuStatus validateFwbwGpuStructureDb(const FwbwGpuStructureDb& db) {
     if (!isSupportedStructureCoordLayout(db.coordLayout) || db.flags < 0) {
         return FwbwGpuStatus::InvalidInput;
@@ -1665,6 +1886,135 @@ FwbwGpuStatus runFwbwGpuForwardBackwardBandedPrototype(
     }
 
     status = launchFwbwGpuBandedPrototypeKernel(
+        params,
+        pair,
+        dScores.data(),
+        band,
+        dProbs.data(),
+        dResult.data()
+    );
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+
+    err = cudaMemcpy(outputProbRowMajor, dProbs.data(), static_cast<size_t>(requiredProbCells) * sizeof(float), cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) {
+        status = mapCudaError(err);
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+    err = cudaMemcpy(outputResult, dResult.data(), sizeof(FwbwGpuResult), cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) {
+        status = mapCudaError(err);
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+    return static_cast<FwbwGpuStatus>(outputResult->status);
+#endif
+}
+
+FwbwGpuStatus runFwbwGpuForwardBackwardBandedSkippedPrototype(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair& pair,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    const FwbwGpuDiagonalBand& band,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResult,
+    FwbwGpuDiagonalBandInfo* outputBandInfo
+) {
+    if (outputResult == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    clearFwbwResult(*outputResult, FwbwGpuStatus::InvalidInput);
+    outputResult->pairId = pair.pairId;
+    if (outputBandInfo != nullptr) {
+        clearDiagonalBandInfo(*outputBandInfo, pair.rowLen, pair.colLen, band);
+    }
+
+    FwbwGpuStatus status = validateParams(params);
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+
+    uint64_t requiredScoreCells = 0;
+    uint64_t requiredProbCells = 0;
+    status = validatePairs(&pair, 1, scoreCellCount, probCellCount, &requiredScoreCells, &requiredProbCells);
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+
+    FwbwGpuDiagonalBandInfo bandInfo;
+    status = validateDiagonalBandAndFillInfo(pair.rowLen, pair.colLen, band, bandInfo);
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+    if (!isDiagonalBandEnabled(band)) {
+        clearFwbwResult(*outputResult, FwbwGpuStatus::UnsupportedMode);
+        outputResult->pairId = pair.pairId;
+        return FwbwGpuStatus::UnsupportedMode;
+    }
+    if (outputBandInfo != nullptr) {
+        *outputBandInfo = bandInfo;
+    }
+    if (scaledScoreRowMajor == nullptr || outputProbRowMajor == nullptr ||
+        requiredScoreCells == 0 || requiredProbCells == 0) {
+        clearFwbwResult(*outputResult, FwbwGpuStatus::InvalidInput);
+        outputResult->pairId = pair.pairId;
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+#ifndef HAVE_CUDA
+    clearFwbwResult(*outputResult, FwbwGpuStatus::CudaUnavailable);
+    outputResult->pairId = pair.pairId;
+    return FwbwGpuStatus::CudaUnavailable;
+#else
+    if (!isFwbwGpuAvailable()) {
+        clearFwbwResult(*outputResult, FwbwGpuStatus::CudaUnavailable);
+        outputResult->pairId = pair.pairId;
+        return FwbwGpuStatus::CudaUnavailable;
+    }
+
+    DeviceBuffer<float> dScores;
+    DeviceBuffer<float> dProbs;
+    DeviceBuffer<FwbwGpuResult> dResult;
+    status = dScores.allocate(requiredScoreCells);
+    if (status == FwbwGpuStatus::Ok) { status = dProbs.allocate(requiredProbCells); }
+    if (status == FwbwGpuStatus::Ok) { status = dResult.allocate(1); }
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+
+    cudaError_t err = cudaMemcpy(
+        dScores.data(),
+        scaledScoreRowMajor,
+        static_cast<size_t>(requiredScoreCells) * sizeof(float),
+        cudaMemcpyHostToDevice
+    );
+    if (err == cudaSuccess) {
+        err = cudaMemset(dProbs.data(), 0, static_cast<size_t>(requiredProbCells) * sizeof(float));
+    }
+    if (err != cudaSuccess) {
+        status = mapCudaError(err);
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+
+    status = launchFwbwGpuBandedSkippedPrototypeKernel(
         params,
         pair,
         dScores.data(),
