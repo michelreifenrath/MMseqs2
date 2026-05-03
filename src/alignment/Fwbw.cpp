@@ -1,5 +1,6 @@
 #include "Fwbw.h"
 #include "FwbwMac.h"
+#include "FwbwScore.h"
 #include "Debug.h"
 #include "DBReader.h"
 #include "DBWriter.h"
@@ -358,26 +359,23 @@ void FwBwAligner::initScoreMatrix(float** inputScoreMatrix, int* gaps) {
     rowSeqLen = gaps[1]-gaps[0]; colSeqLen = gaps[3]-gaps[2]; //row=tlen, col=qlen
     colSeqLen_padding = ((colSeqLen + VECSIZE_FLOAT - 1) / VECSIZE_FLOAT) * VECSIZE_FLOAT; //colpadding
     blocks = (colSeqLen / length) + (colSeqLen % length != 0);
-    simd_float vTemp = simdf32_set(temperature);
     if (colSeqLen > colsCapacity) {
         size_t newColsCapacity = ((colSeqLen + length-1)/length)* length;
         free(scoreForward); scoreForward = malloc_matrix<float>(rowsCapacity, newColsCapacity);
     }
-    size_t colLoopCount = colSeqLen/VECSIZE_FLOAT;
-    size_t colEndPos = colLoopCount*VECSIZE_FLOAT;
-    for (size_t i = 0; i < rowSeqLen; ++i){
-        for (size_t j = 0; j < colEndPos; j+=VECSIZE_FLOAT) {
-            simd_float vScoreForward = simdf32_loadu(&inputScoreMatrix[i+gaps[0]][j+gaps[2]]);
-            vScoreForward = simdf32_div(vScoreForward, vTemp);
-            simdf32_store(&scoreForward[i][j], vScoreForward);
-        }
-        for(size_t j = colEndPos; j < colSeqLen; ++j){
-            scoreForward[i][j] = inputScoreMatrix[i+gaps[0]][j+gaps[2]] / temperature;
-
-        }
-        for (size_t j = colSeqLen; j < colSeqLen_padding; ++j){
-            scoreForward[i][j] = FLT_MIN_EXP;
-        } 
+    const float* const* inputRows = const_cast<const float* const*>(inputScoreMatrix);
+    for (size_t i = 0; i < rowSeqLen; ++i) {
+        const bool prepared = prepareFwbwScoreMatrixRowMajor(
+            inputRows,
+            1,
+            colSeqLen,
+            static_cast<size_t>(gaps[0]) + i,
+            static_cast<size_t>(gaps[2]),
+            temperature,
+            scoreForward[i],
+            colSeqLen_padding
+        );
+        (void)prepared;
     }
 }
 

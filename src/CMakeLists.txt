@@ -80,6 +80,9 @@ if (ENABLE_WERROR)
     append_target_property(mmseqs-framework LINK_FLAGS -Werror -Wno-unused-command-line-argument)
 endif()
 
+add_executable(fwbw_score_test alignment/FwbwScoreTest.cpp alignment/FwbwScore.cpp)
+target_include_directories(fwbw_score_test PRIVATE alignment)
+
 # needed for concat.h
 include(CheckCXXSourceCompiles)
 check_cxx_source_compiles("

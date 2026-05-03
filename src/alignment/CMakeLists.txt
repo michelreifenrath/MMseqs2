@@ -12,6 +12,7 @@ set(alignment_header_files
         alignment/DistanceCalculator.h
         alignment/Fwbw.h
         alignment/FwbwMac.h
+        alignment/FwbwScore.h
         alignment/FwbwGpu.h
         PARENT_SCOPE
         )
@@ -32,6 +33,7 @@ set(alignment_source_files
         alignment/rescorediagonal.cpp
         alignment/Fwbw.cpp
         alignment/FwbwMac.cpp
+        alignment/FwbwScore.cpp
         alignment/FwbwGpu.cpp
         PARENT_SCOPE
         )
