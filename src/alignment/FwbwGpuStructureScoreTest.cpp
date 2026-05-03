@@ -1,0 +1,185 @@
+#include "FwbwGpu.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+namespace {
+
+bool expectStatus(const char* name, FwbwGpuStatus got, FwbwGpuStatus expected) {
+    const bool pass = got == expected;
+    std::printf("structure-score-cpu %s status=%d(%s) expected=%d(%s) %s\n",
+                name,
+                static_cast<int>(got), fwbwGpuStatusMessage(got),
+                static_cast<int>(expected), fwbwGpuStatusMessage(expected),
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+bool expectFloat(const char* name, float got, float expected) {
+    const bool pass = std::fabs(static_cast<double>(got) - static_cast<double>(expected)) <= 1e-6;
+    std::printf("structure-score-cpu %s got=%.9g expected=%.9g %s\n",
+                name, got, expected, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+FwbwGpuStructureDb makeAosDb(
+    const std::vector<FwbwGpuFloat4>& ca,
+    const std::vector<uint32_t>& offsets,
+    const std::vector<uint32_t>& lengths,
+    const std::vector<uint8_t>* mask
+) {
+    FwbwGpuStructureDb db;
+    db.coordLayout = static_cast<int32_t>(FwbwGpuStructureCoordLayout::AosFloat4);
+    db.flags = mask == nullptr ? 0 : FWBW_GPU_STRUCTURE_FLAG_HAS_COORD_MASK;
+    db.structureCount = static_cast<uint32_t>(lengths.size());
+    db.totalResidues = static_cast<uint64_t>(ca.size());
+    db.caAos = ca.empty() ? nullptr : ca.data();
+    db.caX = nullptr;
+    db.caY = nullptr;
+    db.caZ = nullptr;
+    db.offsets = offsets.empty() ? nullptr : offsets.data();
+    db.lengths = lengths.empty() ? nullptr : lengths.data();
+    db.aa = nullptr;
+    db.threeDi = nullptr;
+    db.coordMask = mask == nullptr || mask->empty() ? nullptr : mask->data();
+    db.chainIds = nullptr;
+    return db;
+}
+
+FwbwGpuStructureDb makeSoaDb(
+    const std::vector<float>& x,
+    const std::vector<float>& y,
+    const std::vector<float>& z,
+    const std::vector<uint32_t>& offsets,
+    const std::vector<uint32_t>& lengths,
+    const std::vector<uint8_t>* mask
+) {
+    FwbwGpuStructureDb db;
+    db.coordLayout = static_cast<int32_t>(FwbwGpuStructureCoordLayout::SoaFloat);
+    db.flags = mask == nullptr ? 0 : FWBW_GPU_STRUCTURE_FLAG_HAS_COORD_MASK;
+    db.structureCount = static_cast<uint32_t>(lengths.size());
+    db.totalResidues = static_cast<uint64_t>(x.size());
+    db.caAos = nullptr;
+    db.caX = x.empty() ? nullptr : x.data();
+    db.caY = y.empty() ? nullptr : y.data();
+    db.caZ = z.empty() ? nullptr : z.data();
+    db.offsets = offsets.empty() ? nullptr : offsets.data();
+    db.lengths = lengths.empty() ? nullptr : lengths.data();
+    db.aa = nullptr;
+    db.threeDi = nullptr;
+    db.coordMask = mask == nullptr || mask->empty() ? nullptr : mask->data();
+    db.chainIds = nullptr;
+    return db;
+}
+
+bool runFormulaAndMissingTest() {
+    const std::vector<FwbwGpuFloat4> targetCa = {
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {1.0f, 2.0f, 2.0f, 0.0f},
+        {3.0f, 3.0f, 3.0f, 0.0f}
+    };
+    const std::vector<uint32_t> targetOffsets = {0};
+    const std::vector<uint32_t> targetLengths = {3};
+    const std::vector<uint8_t> targetMask = {1, 1, 0};
+    const FwbwGpuStructureDb target = makeAosDb(targetCa, targetOffsets, targetLengths, &targetMask);
+
+    const std::vector<float> queryX = {0.0f, 2.0f};
+    const std::vector<float> queryY = {0.0f, 0.0f};
+    const std::vector<float> queryZ = {0.0f, 0.0f};
+    const std::vector<uint32_t> queryOffsets = {0};
+    const std::vector<uint32_t> queryLengths = {2};
+    const FwbwGpuStructureDb query = makeSoaDb(queryX, queryY, queryZ, queryOffsets, queryLengths, nullptr);
+
+    FwbwGpuStructureScoreParams params;
+    params.bias = 2.0f;
+    params.distanceScale = 0.5f;
+    params.missingScore = -99.0f;
+
+    std::vector<float> out(3U * 4U, 1234.0f);
+    bool ok = expectStatus(
+        "formula-status",
+        computeFwbwGpuStructureScoreMatrixCpu(target, query, 0, 0, params, out.data(), 4),
+        FwbwGpuStatus::Ok
+    );
+    ok = expectFloat("r0c0", out[0], 2.0f) && ok;
+    ok = expectFloat("r0c1", out[1], 0.0f) && ok;
+    ok = expectFloat("r1c0", out[4], -2.5f) && ok;
+    ok = expectFloat("r1c1", out[5], -2.5f) && ok;
+    ok = expectFloat("masked-r2c0", out[8], -99.0f) && ok;
+    ok = expectFloat("masked-r2c1", out[9], -99.0f) && ok;
+    ok = expectFloat("stride-padding-preserved", out[2], 1234.0f) && ok;
+    return ok;
+}
+
+bool runNonFiniteCoordinateTest() {
+    const std::vector<FwbwGpuFloat4> targetCa = {
+        {0.0f, 0.0f, 0.0f, 0.0f}
+    };
+    const std::vector<uint32_t> targetOffsets = {0};
+    const std::vector<uint32_t> targetLengths = {1};
+    const FwbwGpuStructureDb target = makeAosDb(targetCa, targetOffsets, targetLengths, nullptr);
+
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<float> queryX = {nan};
+    const std::vector<float> queryY = {0.0f};
+    const std::vector<float> queryZ = {0.0f};
+    const std::vector<uint32_t> queryOffsets = {0};
+    const std::vector<uint32_t> queryLengths = {1};
+    const FwbwGpuStructureDb query = makeSoaDb(queryX, queryY, queryZ, queryOffsets, queryLengths, nullptr);
+
+    FwbwGpuStructureScoreParams params;
+    params.bias = 2.0f;
+    params.distanceScale = 0.5f;
+    params.missingScore = -7.0f;
+
+    float out = 0.0f;
+    bool ok = expectStatus(
+        "nonfinite-status",
+        computeFwbwGpuStructureScoreMatrixCpu(target, query, 0, 0, params, &out, 1),
+        FwbwGpuStatus::Ok
+    );
+    ok = expectFloat("nonfinite-missing-score", out, -7.0f) && ok;
+    return ok;
+}
+
+bool runInvalidInputTest() {
+    const std::vector<FwbwGpuFloat4> ca = {
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {1.0f, 0.0f, 0.0f, 0.0f}
+    };
+    const std::vector<uint32_t> offsets = {0};
+    const std::vector<uint32_t> lengths = {2};
+    FwbwGpuStructureDb db = makeAosDb(ca, offsets, lengths, nullptr);
+    FwbwGpuStructureScoreParams params;
+    params.bias = 1.0f;
+    params.distanceScale = 1.0f;
+    params.missingScore = -1.0f;
+    std::vector<float> out(4, 0.0f);
+
+    bool ok = true;
+    ok = expectStatus("null-output", computeFwbwGpuStructureScoreMatrixCpu(db, db, 0, 0, params, nullptr, 2), FwbwGpuStatus::InvalidInput) && ok;
+    ok = expectStatus("small-stride", computeFwbwGpuStructureScoreMatrixCpu(db, db, 0, 0, params, out.data(), 1), FwbwGpuStatus::InvalidInput) && ok;
+    ok = expectStatus("bad-target-index", computeFwbwGpuStructureScoreMatrixCpu(db, db, 1, 0, params, out.data(), 2), FwbwGpuStatus::InvalidInput) && ok;
+
+    params.bias = std::numeric_limits<float>::infinity();
+    ok = expectStatus("nonfinite-param", computeFwbwGpuStructureScoreMatrixCpu(db, db, 0, 0, params, out.data(), 2), FwbwGpuStatus::InvalidInput) && ok;
+
+    params.bias = 1.0f;
+    db.caAos = nullptr;
+    ok = expectStatus("invalid-db", computeFwbwGpuStructureScoreMatrixCpu(db, db, 0, 0, params, out.data(), 2), FwbwGpuStatus::InvalidInput) && ok;
+    return ok;
+}
+
+} // namespace
+
+int main() {
+    bool ok = true;
+    ok = runFormulaAndMissingTest() && ok;
+    ok = runNonFiniteCoordinateTest() && ok;
+    ok = runInvalidInputTest() && ok;
+    std::printf("structure-score-cpu tests %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}

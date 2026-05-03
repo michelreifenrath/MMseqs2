@@ -21,4 +21,16 @@ FwbwGpuStatus launchFwbwGpuMacPrototypeKernel(
     FwbwGpuMacResult* d_result
 );
 
+FwbwGpuStatus launchFwbwGpuStructureScoreMatrixKernel(
+    const FwbwGpuStructureDb& targetDb,
+    const FwbwGpuStructureDb& queryDb,
+    uint64_t targetResidueOffset,
+    uint64_t queryResidueOffset,
+    uint32_t targetLength,
+    uint32_t queryLength,
+    const FwbwGpuStructureScoreParams& params,
+    float* d_outputScoreRowMajor,
+    uint64_t outputStride
+);
+
 #endif // FWBW_GPU_KERNELS_CUH

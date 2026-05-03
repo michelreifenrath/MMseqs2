@@ -18,6 +18,10 @@
 #include <string>
 #include <vector>
 
+#ifdef HAVE_CUDA
+#include <cuda_runtime.h>
+#endif
+
 const char* binary_name = "fwbw_gpu_baseline_test";
 const char* index_version_compatible = "16";
 DEFAULT_PARAMETER_SINGLETON_INIT
@@ -81,6 +85,51 @@ struct MatrixStats {
     int argmaxI = 0;
     int argmaxJ = 0;
 };
+
+#ifdef HAVE_CUDA
+template <typename T>
+struct TestDeviceBuffer {
+    T* ptr = nullptr;
+    size_t count = 0;
+
+    ~TestDeviceBuffer() {
+        if (ptr != nullptr) {
+            cudaFree(ptr);
+        }
+    }
+
+    bool assign(const std::vector<T>& host) {
+        count = host.size();
+        if (count == 0) {
+            return true;
+        }
+        if (cudaMalloc(reinterpret_cast<void**>(&ptr), count * sizeof(T)) != cudaSuccess) {
+            return false;
+        }
+        return cudaMemcpy(ptr, host.data(), count * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+
+    bool allocate(size_t newCount, const T& fillValue) {
+        count = newCount;
+        if (count == 0) {
+            return true;
+        }
+        std::vector<T> host(count, fillValue);
+        if (cudaMalloc(reinterpret_cast<void**>(&ptr), count * sizeof(T)) != cudaSuccess) {
+            return false;
+        }
+        return cudaMemcpy(ptr, host.data(), count * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+
+    bool copyTo(std::vector<T>& host) const {
+        host.assign(count, T());
+        if (count == 0) {
+            return true;
+        }
+        return cudaMemcpy(host.data(), ptr, count * sizeof(T), cudaMemcpyDeviceToHost) == cudaSuccess;
+    }
+};
+#endif
 
 static ParamsCase makeParams(const std::string& name) {
     FwbwGpuParams p;
@@ -505,6 +554,92 @@ static bool expectTracePackStatus(const char* name, FwbwGpuStatus got, FwbwGpuSt
     return pass;
 }
 
+static FwbwGpuStructureDb makeHostAosStructureDb(
+    const std::vector<FwbwGpuFloat4>& ca,
+    const std::vector<uint32_t>& offsets,
+    const std::vector<uint32_t>& lengths,
+    const std::vector<uint8_t>* mask
+) {
+    FwbwGpuStructureDb db;
+    db.coordLayout = static_cast<int32_t>(FwbwGpuStructureCoordLayout::AosFloat4);
+    db.flags = mask == nullptr ? 0 : FWBW_GPU_STRUCTURE_FLAG_HAS_COORD_MASK;
+    db.structureCount = static_cast<uint32_t>(lengths.size());
+    db.totalResidues = static_cast<uint64_t>(ca.size());
+    db.caAos = ca.empty() ? nullptr : ca.data();
+    db.caX = nullptr;
+    db.caY = nullptr;
+    db.caZ = nullptr;
+    db.offsets = offsets.empty() ? nullptr : offsets.data();
+    db.lengths = lengths.empty() ? nullptr : lengths.data();
+    db.aa = nullptr;
+    db.threeDi = nullptr;
+    db.coordMask = mask == nullptr || mask->empty() ? nullptr : mask->data();
+    db.chainIds = nullptr;
+    return db;
+}
+
+static FwbwGpuStructureDb makeHostSoaStructureDb(
+    const std::vector<float>& x,
+    const std::vector<float>& y,
+    const std::vector<float>& z,
+    const std::vector<uint32_t>& offsets,
+    const std::vector<uint32_t>& lengths,
+    const std::vector<uint8_t>* mask
+) {
+    FwbwGpuStructureDb db;
+    db.coordLayout = static_cast<int32_t>(FwbwGpuStructureCoordLayout::SoaFloat);
+    db.flags = mask == nullptr ? 0 : FWBW_GPU_STRUCTURE_FLAG_HAS_COORD_MASK;
+    db.structureCount = static_cast<uint32_t>(lengths.size());
+    db.totalResidues = static_cast<uint64_t>(x.size());
+    db.caAos = nullptr;
+    db.caX = x.empty() ? nullptr : x.data();
+    db.caY = y.empty() ? nullptr : y.data();
+    db.caZ = z.empty() ? nullptr : z.data();
+    db.offsets = offsets.empty() ? nullptr : offsets.data();
+    db.lengths = lengths.empty() ? nullptr : lengths.data();
+    db.aa = nullptr;
+    db.threeDi = nullptr;
+    db.coordMask = mask == nullptr || mask->empty() ? nullptr : mask->data();
+    db.chainIds = nullptr;
+    return db;
+}
+
+#ifdef HAVE_CUDA
+static FwbwGpuStructureDb makeDeviceAosStructureDb(
+    const FwbwGpuStructureDb& hostDb,
+    const TestDeviceBuffer<FwbwGpuFloat4>& ca,
+    const TestDeviceBuffer<uint32_t>& offsets,
+    const TestDeviceBuffer<uint32_t>& lengths,
+    const TestDeviceBuffer<uint8_t>* mask
+) {
+    FwbwGpuStructureDb db = hostDb;
+    db.caAos = ca.ptr;
+    db.offsets = offsets.ptr;
+    db.lengths = lengths.ptr;
+    db.coordMask = mask == nullptr ? nullptr : mask->ptr;
+    return db;
+}
+
+static FwbwGpuStructureDb makeDeviceSoaStructureDb(
+    const FwbwGpuStructureDb& hostDb,
+    const TestDeviceBuffer<float>& x,
+    const TestDeviceBuffer<float>& y,
+    const TestDeviceBuffer<float>& z,
+    const TestDeviceBuffer<uint32_t>& offsets,
+    const TestDeviceBuffer<uint32_t>& lengths,
+    const TestDeviceBuffer<uint8_t>* mask
+) {
+    FwbwGpuStructureDb db = hostDb;
+    db.caX = x.ptr;
+    db.caY = y.ptr;
+    db.caZ = z.ptr;
+    db.offsets = offsets.ptr;
+    db.lengths = lengths.ptr;
+    db.coordMask = mask == nullptr ? nullptr : mask->ptr;
+    return db;
+}
+#endif
+
 static FwbwMacInput makeMacInput(
     const std::vector<float>& posterior,
     int rows,
@@ -788,6 +923,332 @@ static bool runTracePackTests() {
 
     std::printf("trace-pack tests %s\n", ok ? "PASS" : "FAIL");
     return ok;
+}
+
+static bool compareStructureScoreDense(
+    const char* name,
+    const std::vector<float>& cpu,
+    const std::vector<float>& gpu,
+    int rows,
+    int cols,
+    uint64_t stride
+) {
+    double maxAbs = 0.0;
+    double maxRel = 0.0;
+    int bad = 0;
+    for (int row = 0; row < rows; ++row) {
+        for (int col = 0; col < cols; ++col) {
+            const size_t idx = static_cast<size_t>(static_cast<uint64_t>(row) * stride + static_cast<uint64_t>(col));
+            const double absDiff = std::abs(static_cast<double>(cpu[idx]) - static_cast<double>(gpu[idx]));
+            const double relDiff = std::abs(cpu[idx]) > kRelEps ? absDiff / std::abs(static_cast<double>(cpu[idx])) : 0.0;
+            maxAbs = std::max(maxAbs, absDiff);
+            maxRel = std::max(maxRel, relDiff);
+            if (absDiff > 1e-6 || relDiff > 1e-6) {
+                bad++;
+            }
+        }
+    }
+    const bool pass = bad == 0;
+    std::printf("structure-score %s rows=%d cols=%d stride=%llu maxAbs=%.9g maxRel=%.9g bad=%d %s\n",
+                name,
+                rows,
+                cols,
+                static_cast<unsigned long long>(stride),
+                maxAbs,
+                maxRel,
+                bad,
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+static bool runStructureScoreTests() {
+    std::printf("structure-score note=V4.3 C-alpha distance primitive only; not final LoL scoring; not score-on-the-fly\n");
+    bool ok = true;
+
+    const std::vector<FwbwGpuFloat4> targetAos = {
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {1.0f, 2.0f, 2.0f, 0.0f},
+        {3.0f, 3.0f, 3.0f, 0.0f}
+    };
+    const std::vector<uint32_t> targetOffsets = {0};
+    const std::vector<uint32_t> targetLengths = {3};
+    const std::vector<uint8_t> targetMask = {1, 1, 0};
+    const FwbwGpuStructureDb targetHostAos = makeHostAosStructureDb(targetAos, targetOffsets, targetLengths, &targetMask);
+
+    const std::vector<float> queryX = {0.0f, 2.0f};
+    const std::vector<float> queryY = {0.0f, 0.0f};
+    const std::vector<float> queryZ = {0.0f, 0.0f};
+    const std::vector<uint32_t> queryOffsets = {0};
+    const std::vector<uint32_t> queryLengths = {2};
+    const FwbwGpuStructureDb queryHostSoa = makeHostSoaStructureDb(queryX, queryY, queryZ, queryOffsets, queryLengths, nullptr);
+
+    FwbwGpuStructureScoreParams params;
+    params.bias = 2.0f;
+    params.distanceScale = 0.5f;
+    params.missingScore = -99.0f;
+
+    const int rows = 3;
+    const int cols = 2;
+    const uint64_t stride = 4;
+    std::vector<float> cpuScore(static_cast<size_t>(rows) * static_cast<size_t>(stride), 1234.0f);
+    FwbwGpuStatus status = computeFwbwGpuStructureScoreMatrixCpu(
+        targetHostAos,
+        queryHostSoa,
+        0,
+        0,
+        params,
+        cpuScore.data(),
+        stride
+    );
+    ok = expectStatus("structure-score-cpu-reference", status, FwbwGpuStatus::Ok) && ok;
+
+#ifndef HAVE_CUDA
+    std::vector<float> unavailable(1, 0.0f);
+    status = runFwbwGpuStructureScoreMatrix(targetHostAos, queryHostSoa, 0, 0, params, unavailable.data(), 1);
+    ok = expectStatus("structure-score-cuda-unavailable", status, FwbwGpuStatus::CudaUnavailable) && ok;
+    return ok;
+#else
+    TestDeviceBuffer<FwbwGpuFloat4> dTargetAos;
+    TestDeviceBuffer<uint32_t> dTargetOffsets;
+    TestDeviceBuffer<uint32_t> dTargetLengths;
+    TestDeviceBuffer<uint8_t> dTargetMask;
+    TestDeviceBuffer<float> dQueryX;
+    TestDeviceBuffer<float> dQueryY;
+    TestDeviceBuffer<float> dQueryZ;
+    TestDeviceBuffer<uint32_t> dQueryOffsets;
+    TestDeviceBuffer<uint32_t> dQueryLengths;
+    TestDeviceBuffer<float> dOut;
+
+    bool deviceOk = dTargetAos.assign(targetAos) &&
+                    dTargetOffsets.assign(targetOffsets) &&
+                    dTargetLengths.assign(targetLengths) &&
+                    dTargetMask.assign(targetMask) &&
+                    dQueryX.assign(queryX) &&
+                    dQueryY.assign(queryY) &&
+                    dQueryZ.assign(queryZ) &&
+                    dQueryOffsets.assign(queryOffsets) &&
+                    dQueryLengths.assign(queryLengths) &&
+                    dOut.allocate(cpuScore.size(), 1234.0f);
+    if (!deviceOk) {
+        std::printf("structure-score device-setup FAIL\n");
+        return false;
+    }
+
+    const FwbwGpuStructureDb targetDeviceAos = makeDeviceAosStructureDb(
+        targetHostAos,
+        dTargetAos,
+        dTargetOffsets,
+        dTargetLengths,
+        &dTargetMask
+    );
+    const FwbwGpuStructureDb queryDeviceSoa = makeDeviceSoaStructureDb(
+        queryHostSoa,
+        dQueryX,
+        dQueryY,
+        dQueryZ,
+        dQueryOffsets,
+        dQueryLengths,
+        nullptr
+    );
+
+    status = runFwbwGpuStructureScoreMatrix(
+        targetDeviceAos,
+        queryDeviceSoa,
+        0,
+        0,
+        params,
+        dOut.ptr,
+        stride
+    );
+    ok = expectStatus("structure-score-gpu-aos-soa", status, FwbwGpuStatus::Ok) && ok;
+    std::vector<float> gpuScore;
+    ok = dOut.copyTo(gpuScore) && ok;
+    ok = compareStructureScoreDense("aos-target-soa-query", cpuScore, gpuScore, rows, cols, stride) && ok;
+    ok = (gpuScore[2] == 1234.0f) && ok;
+
+    const std::vector<float> targetX = {0.0f, 1.0f, 3.0f};
+    const std::vector<float> targetY = {0.0f, 2.0f, 3.0f};
+    const std::vector<float> targetZ = {0.0f, 2.0f, std::numeric_limits<float>::quiet_NaN()};
+    const FwbwGpuStructureDb targetHostSoa = makeHostSoaStructureDb(targetX, targetY, targetZ, targetOffsets, targetLengths, nullptr);
+    const std::vector<FwbwGpuFloat4> queryAos = {
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {2.0f, 0.0f, 0.0f, 0.0f}
+    };
+    const FwbwGpuStructureDb queryHostAos = makeHostAosStructureDb(queryAos, queryOffsets, queryLengths, nullptr);
+
+    std::vector<float> cpuScoreSoa(static_cast<size_t>(rows) * static_cast<size_t>(stride), 1234.0f);
+    status = computeFwbwGpuStructureScoreMatrixCpu(targetHostSoa, queryHostAos, 0, 0, params, cpuScoreSoa.data(), stride);
+    ok = expectStatus("structure-score-cpu-soa-aos", status, FwbwGpuStatus::Ok) && ok;
+
+    TestDeviceBuffer<float> dTargetX;
+    TestDeviceBuffer<float> dTargetY;
+    TestDeviceBuffer<float> dTargetZ;
+    TestDeviceBuffer<FwbwGpuFloat4> dQueryAos;
+    TestDeviceBuffer<float> dOutSoa;
+    deviceOk = dTargetX.assign(targetX) &&
+               dTargetY.assign(targetY) &&
+               dTargetZ.assign(targetZ) &&
+               dQueryAos.assign(queryAos) &&
+               dOutSoa.allocate(cpuScoreSoa.size(), 1234.0f);
+    if (!deviceOk) {
+        std::printf("structure-score device-setup-soa FAIL\n");
+        return false;
+    }
+    const FwbwGpuStructureDb targetDeviceSoa = makeDeviceSoaStructureDb(
+        targetHostSoa,
+        dTargetX,
+        dTargetY,
+        dTargetZ,
+        dTargetOffsets,
+        dTargetLengths,
+        nullptr
+    );
+    const FwbwGpuStructureDb queryDeviceAos = makeDeviceAosStructureDb(
+        queryHostAos,
+        dQueryAos,
+        dQueryOffsets,
+        dQueryLengths,
+        nullptr
+    );
+    status = runFwbwGpuStructureScoreMatrix(targetDeviceSoa, queryDeviceAos, 0, 0, params, dOutSoa.ptr, stride);
+    ok = expectStatus("structure-score-gpu-soa-aos", status, FwbwGpuStatus::Ok) && ok;
+    std::vector<float> gpuScoreSoa;
+    ok = dOutSoa.copyTo(gpuScoreSoa) && ok;
+    ok = compareStructureScoreDense("soa-target-aos-query", cpuScoreSoa, gpuScoreSoa, rows, cols, stride) && ok;
+
+    status = runFwbwGpuStructureScoreMatrix(targetDeviceAos, queryDeviceSoa, 0, 0, params, dOut.ptr, 1);
+    ok = expectStatus("structure-score-small-stride", status, FwbwGpuStatus::InvalidInput) && ok;
+    status = runFwbwGpuStructureScoreMatrix(targetDeviceAos, queryDeviceSoa, 99, 0, params, dOut.ptr, stride);
+    ok = expectStatus("structure-score-bad-index", status, FwbwGpuStatus::InvalidInput) && ok;
+    FwbwGpuStructureScoreParams badParams = params;
+    badParams.distanceScale = std::numeric_limits<float>::infinity();
+    status = runFwbwGpuStructureScoreMatrix(targetDeviceAos, queryDeviceSoa, 0, 0, badParams, dOut.ptr, stride);
+    ok = expectStatus("structure-score-bad-params", status, FwbwGpuStatus::InvalidInput) && ok;
+    FwbwGpuStructureDb badDeviceDb = targetDeviceAos;
+    badDeviceDb.caAos = nullptr;
+    status = runFwbwGpuStructureScoreMatrix(badDeviceDb, queryDeviceSoa, 0, 0, params, dOut.ptr, stride);
+    ok = expectStatus("structure-score-bad-device-db", status, FwbwGpuStatus::InvalidInput) && ok;
+
+    const std::vector<FwbwGpuFloat4> integrationTargetAos = {
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {1.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 1.0f, 0.0f}
+    };
+    const std::vector<uint32_t> integrationOffsets = {0};
+    const std::vector<uint32_t> integrationLengths = {4};
+    const FwbwGpuStructureDb integrationTargetHost = makeHostAosStructureDb(
+        integrationTargetAos,
+        integrationOffsets,
+        integrationLengths,
+        nullptr
+    );
+    const std::vector<float> integrationQueryX = {0.0f, 1.0f, 0.0f, 0.0f};
+    const std::vector<float> integrationQueryY = {0.0f, 0.0f, 1.0f, 0.0f};
+    const std::vector<float> integrationQueryZ = {0.0f, 0.0f, 0.0f, 1.0f};
+    const FwbwGpuStructureDb integrationQueryHost = makeHostSoaStructureDb(
+        integrationQueryX,
+        integrationQueryY,
+        integrationQueryZ,
+        integrationOffsets,
+        integrationLengths,
+        nullptr
+    );
+    FwbwGpuStructureScoreParams integrationParams;
+    integrationParams.bias = 1.0f;
+    integrationParams.distanceScale = 0.25f;
+    integrationParams.missingScore = -2.0f;
+    const int integrationRows = 4;
+    const int integrationCols = 4;
+    std::vector<float> integrationCpuScore(static_cast<size_t>(integrationRows) * integrationCols, 0.0f);
+    status = computeFwbwGpuStructureScoreMatrixCpu(
+        integrationTargetHost,
+        integrationQueryHost,
+        0,
+        0,
+        integrationParams,
+        integrationCpuScore.data(),
+        integrationCols
+    );
+    ok = expectStatus("structure-score-integration-cpu-score", status, FwbwGpuStatus::Ok) && ok;
+
+    TestDeviceBuffer<FwbwGpuFloat4> dIntegrationTargetAos;
+    TestDeviceBuffer<float> dIntegrationQueryX;
+    TestDeviceBuffer<float> dIntegrationQueryY;
+    TestDeviceBuffer<float> dIntegrationQueryZ;
+    TestDeviceBuffer<uint32_t> dIntegrationOffsets;
+    TestDeviceBuffer<uint32_t> dIntegrationLengths;
+    TestDeviceBuffer<float> dIntegrationScore;
+    deviceOk = dIntegrationTargetAos.assign(integrationTargetAos) &&
+               dIntegrationQueryX.assign(integrationQueryX) &&
+               dIntegrationQueryY.assign(integrationQueryY) &&
+               dIntegrationQueryZ.assign(integrationQueryZ) &&
+               dIntegrationOffsets.assign(integrationOffsets) &&
+               dIntegrationLengths.assign(integrationLengths) &&
+               dIntegrationScore.allocate(integrationCpuScore.size(), 0.0f);
+    if (!deviceOk) {
+        std::printf("structure-score integration-device-setup FAIL\n");
+        return false;
+    }
+    const FwbwGpuStructureDb integrationTargetDevice = makeDeviceAosStructureDb(
+        integrationTargetHost,
+        dIntegrationTargetAos,
+        dIntegrationOffsets,
+        dIntegrationLengths,
+        nullptr
+    );
+    const FwbwGpuStructureDb integrationQueryDevice = makeDeviceSoaStructureDb(
+        integrationQueryHost,
+        dIntegrationQueryX,
+        dIntegrationQueryY,
+        dIntegrationQueryZ,
+        dIntegrationOffsets,
+        dIntegrationLengths,
+        nullptr
+    );
+    status = runFwbwGpuStructureScoreMatrix(
+        integrationTargetDevice,
+        integrationQueryDevice,
+        0,
+        0,
+        integrationParams,
+        dIntegrationScore.ptr,
+        integrationCols
+    );
+    ok = expectStatus("structure-score-integration-gpu-score", status, FwbwGpuStatus::Ok) && ok;
+    std::vector<float> integrationGpuScore;
+    ok = dIntegrationScore.copyTo(integrationGpuScore) && ok;
+    ok = compareStructureScoreDense(
+        "integration-score-matrix",
+        integrationCpuScore,
+        integrationGpuScore,
+        integrationRows,
+        integrationCols,
+        integrationCols
+    ) && ok;
+
+    ParamsCase pc = makeParams("A");
+    CpuOutput cpuFwBw = runCpuReference(integrationCpuScore, integrationRows, integrationCols, pc.params);
+    GpuOutput gpuFwBw = runGpuBaseline(integrationGpuScore, integrationRows, integrationCols, pc.params);
+    DiffStats diff = compareMatrices(cpuFwBw.prob, gpuFwBw.prob, integrationRows, integrationCols);
+    const double maxPDiff = std::abs(static_cast<double>(cpuFwBw.maxP) - static_cast<double>(gpuFwBw.result.maxP));
+    const bool integrationPass = gpuFwBw.status == FwbwGpuStatus::Ok &&
+                                 gpuFwBw.result.status == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+                                 diff.maxAbs <= kAbsTolerance &&
+                                 diff.maxRel <= kRelTolerance &&
+                                 maxPDiff <= kMaxPDiffTolerance;
+    std::printf("structure-score integration-fwbw rows=%d cols=%d maxAbs=%.9g maxRel=%.9g maxPDiff=%.9g %s\n",
+                integrationRows,
+                integrationCols,
+                diff.maxAbs,
+                diff.maxRel,
+                maxPDiff,
+                integrationPass ? "PASS" : "FAIL");
+    ok = integrationPass && ok;
+
+    std::printf("structure-score tests %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+#endif
 }
 
 static bool runMacReferenceTests() {
@@ -1544,6 +2005,7 @@ int main(int argc, char** argv) {
     bool modeOnly = false;
     bool macReferenceOnly = false;
     bool tracePackOnly = false;
+    bool structureScoreOnly = false;
     bool gpuMacOnly = false;
     bool gpuMacTraceOnly = false;
     bool benchmarkOnly = false;
@@ -1556,6 +2018,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--modes") == 0) { modeOnly = true; }
         else if (std::strcmp(argv[i], "--mac-reference") == 0) { macReferenceOnly = true; }
         else if (std::strcmp(argv[i], "--trace-pack") == 0) { tracePackOnly = true; }
+        else if (std::strcmp(argv[i], "--structure-score") == 0) { structureScoreOnly = true; }
         else if (std::strcmp(argv[i], "--gpu-mac") == 0) { gpuMacOnly = true; }
         else if (std::strcmp(argv[i], "--gpu-mac-trace") == 0) { gpuMacTraceOnly = true; }
         else if (std::strcmp(argv[i], "--benchmark") == 0) { benchmarkOnly = true; }
@@ -1570,7 +2033,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--seed") == 0) { seed = static_cast<uint32_t>(std::strtoul(argValue(i, argc, argv), nullptr, 10)); }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--structure-score|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -1603,6 +2066,13 @@ int main(int argc, char** argv) {
     if (!isFwbwGpuAvailable()) {
         std::fprintf(stderr, "CUDA GPU unavailable\n");
         return 3;
+    }
+
+    if (all || structureScoreOnly) {
+        ok = runStructureScoreTests() && ok;
+        if (structureScoreOnly) {
+            return ok ? 0 : 1;
+        }
     }
 
     if (all || gpuMacOnly) {

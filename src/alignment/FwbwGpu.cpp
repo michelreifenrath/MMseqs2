@@ -91,6 +91,59 @@ bool hasStructureFeatureFlag(const FwbwGpuStructureDb& db, int32_t flag) {
     return (db.flags & flag) != 0;
 }
 
+FwbwGpuStatus validateStructureScoreParams(const FwbwGpuStructureScoreParams& params) {
+    if (!std::isfinite(params.bias) ||
+        !std::isfinite(params.distanceScale) ||
+        !std::isfinite(params.missingScore)) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus validateStructureScoreExtent(
+    uint64_t rows,
+    uint64_t cols,
+    uint64_t outputStride
+) {
+    if (rows == 0 || cols == 0 || outputStride < cols) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    uint64_t denseCells = 0;
+    if (!checkedMul(rows, cols, denseCells)) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    uint64_t rowOffset = 0;
+    uint64_t extent = 0;
+    if (!checkedMul(rows - 1ULL, outputStride, rowOffset) ||
+        !checkedAdd(rowOffset, cols, extent)) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus validateStructureDbDeviceDescriptor(const FwbwGpuStructureDb& db) {
+    if (!isSupportedStructureCoordLayout(db.coordLayout) || db.flags < 0 ||
+        db.structureCount == 0 || db.totalResidues == 0 ||
+        db.totalResidues > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) ||
+        db.offsets == nullptr || db.lengths == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (db.coordLayout == static_cast<int32_t>(FwbwGpuStructureCoordLayout::AosFloat4)) {
+        if (db.caAos == nullptr) {
+            return FwbwGpuStatus::InvalidInput;
+        }
+    } else if (db.caX == nullptr || db.caY == nullptr || db.caZ == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if ((hasStructureFeatureFlag(db, FWBW_GPU_STRUCTURE_FLAG_HAS_AA) && db.aa == nullptr) ||
+        (hasStructureFeatureFlag(db, FWBW_GPU_STRUCTURE_FLAG_HAS_THREEDI) && db.threeDi == nullptr) ||
+        (hasStructureFeatureFlag(db, FWBW_GPU_STRUCTURE_FLAG_HAS_COORD_MASK) && db.coordMask == nullptr) ||
+        (hasStructureFeatureFlag(db, FWBW_GPU_STRUCTURE_FLAG_HAS_CHAIN_IDS) && db.chainIds == nullptr)) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    return FwbwGpuStatus::Ok;
+}
+
 FwbwGpuStatus getStructureResidueOffsetUnchecked(
     const FwbwGpuStructureDb& db,
     uint32_t structureIndex,
@@ -108,6 +161,47 @@ FwbwGpuStatus getStructureResidueOffsetUnchecked(
         return FwbwGpuStatus::InvalidInput;
     }
     return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus readStructureCaAtGlobalOffsetUnchecked(
+    const FwbwGpuStructureDb& db,
+    uint64_t offset,
+    FwbwGpuStructureCaRead& outputCa
+) {
+    clearStructureCaRead(outputCa);
+    if (offset >= db.totalResidues) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    outputCa.globalOffset = offset;
+    if (db.coordLayout == static_cast<int32_t>(FwbwGpuStructureCoordLayout::AosFloat4)) {
+        outputCa.ca = db.caAos[offset];
+    } else {
+        outputCa.ca.x = db.caX[offset];
+        outputCa.ca.y = db.caY[offset];
+        outputCa.ca.z = db.caZ[offset];
+        outputCa.ca.w = 0.0f;
+    }
+    const bool finite = std::isfinite(outputCa.ca.x) &&
+                        std::isfinite(outputCa.ca.y) &&
+                        std::isfinite(outputCa.ca.z);
+    const bool present = db.coordMask == nullptr || db.coordMask[offset] != 0;
+    outputCa.valid = (finite && present) ? 1 : 0;
+    return FwbwGpuStatus::Ok;
+}
+
+float structureCaDistanceScore(
+    const FwbwGpuStructureCaRead& target,
+    const FwbwGpuStructureCaRead& query,
+    const FwbwGpuStructureScoreParams& params
+) {
+    if (target.valid == 0 || query.valid == 0) {
+        return params.missingScore;
+    }
+    const float dx = target.ca.x - query.ca.x;
+    const float dy = target.ca.y - query.ca.y;
+    const float dz = target.ca.z - query.ca.z;
+    const float dist2 = dx * dx + dy * dy + dz * dz;
+    return params.bias - params.distanceScale * dist2;
 }
 
 FwbwGpuLimits normalizeLimits(const FwbwGpuLimits& limits) {
@@ -584,6 +678,45 @@ FwbwGpuStatus runMacPrototypeOnCuda(
     }
     return FwbwGpuStatus::Ok;
 }
+
+FwbwGpuStatus copySelectedStructureRangeFromDevice(
+    const FwbwGpuStructureDb& db,
+    uint32_t structureIndex,
+    uint32_t& outputOffset,
+    uint32_t& outputLength
+) {
+    outputOffset = 0;
+    outputLength = 0;
+    if (structureIndex >= db.structureCount) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    cudaError_t err = cudaMemcpy(
+        &outputOffset,
+        db.offsets + structureIndex,
+        sizeof(uint32_t),
+        cudaMemcpyDeviceToHost
+    );
+    if (err == cudaSuccess) {
+        err = cudaMemcpy(
+            &outputLength,
+            db.lengths + structureIndex,
+            sizeof(uint32_t),
+            cudaMemcpyDeviceToHost
+        );
+    }
+    if (err != cudaSuccess) {
+        return mapCudaError(err);
+    }
+    if (outputLength == 0) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    uint64_t end = 0;
+    if (!checkedAdd(static_cast<uint64_t>(outputOffset), static_cast<uint64_t>(outputLength), end) ||
+        end > db.totalResidues) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    return FwbwGpuStatus::Ok;
+}
 #endif
 
 } // namespace
@@ -934,6 +1067,128 @@ FwbwGpuStatus readFwbwGpuStructureChainId(
         *outputAvailable = 1;
     }
     return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus computeFwbwGpuStructureScoreMatrixCpu(
+    const FwbwGpuStructureDb& targetDb,
+    const FwbwGpuStructureDb& queryDb,
+    uint32_t targetStructureIndex,
+    uint32_t queryStructureIndex,
+    const FwbwGpuStructureScoreParams& params,
+    float* outputScoreRowMajor,
+    uint64_t outputStride
+) {
+    if (outputScoreRowMajor == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    FwbwGpuStatus status = validateStructureScoreParams(params);
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    status = validateFwbwGpuStructureDb(targetDb);
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    status = validateFwbwGpuStructureDb(queryDb);
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    if (targetStructureIndex >= targetDb.structureCount ||
+        queryStructureIndex >= queryDb.structureCount) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    const uint64_t targetOffset = static_cast<uint64_t>(targetDb.offsets[targetStructureIndex]);
+    const uint64_t queryOffset = static_cast<uint64_t>(queryDb.offsets[queryStructureIndex]);
+    const uint32_t targetLength = targetDb.lengths[targetStructureIndex];
+    const uint32_t queryLength = queryDb.lengths[queryStructureIndex];
+    status = validateStructureScoreExtent(targetLength, queryLength, outputStride);
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+
+    for (uint32_t row = 0; row < targetLength; ++row) {
+        FwbwGpuStructureCaRead targetCa;
+        status = readStructureCaAtGlobalOffsetUnchecked(targetDb, targetOffset + row, targetCa);
+        if (status != FwbwGpuStatus::Ok) {
+            return status;
+        }
+        for (uint32_t col = 0; col < queryLength; ++col) {
+            FwbwGpuStructureCaRead queryCa;
+            status = readStructureCaAtGlobalOffsetUnchecked(queryDb, queryOffset + col, queryCa);
+            if (status != FwbwGpuStatus::Ok) {
+                return status;
+            }
+            outputScoreRowMajor[static_cast<uint64_t>(row) * outputStride + static_cast<uint64_t>(col)] =
+                structureCaDistanceScore(targetCa, queryCa, params);
+        }
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus runFwbwGpuStructureScoreMatrix(
+    const FwbwGpuStructureDb& targetDeviceDb,
+    const FwbwGpuStructureDb& queryDeviceDb,
+    uint32_t targetStructureIndex,
+    uint32_t queryStructureIndex,
+    const FwbwGpuStructureScoreParams& params,
+    float* outputScoreRowMajorDevice,
+    uint64_t outputStride
+) {
+    if (outputScoreRowMajorDevice == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    FwbwGpuStatus status = validateStructureScoreParams(params);
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    status = validateStructureDbDeviceDescriptor(targetDeviceDb);
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    status = validateStructureDbDeviceDescriptor(queryDeviceDb);
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    if (targetStructureIndex >= targetDeviceDb.structureCount ||
+        queryStructureIndex >= queryDeviceDb.structureCount) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+#ifndef HAVE_CUDA
+    return FwbwGpuStatus::CudaUnavailable;
+#else
+    if (!isFwbwGpuAvailable()) {
+        return FwbwGpuStatus::CudaUnavailable;
+    }
+
+    uint32_t targetOffset = 0;
+    uint32_t targetLength = 0;
+    uint32_t queryOffset = 0;
+    uint32_t queryLength = 0;
+    status = copySelectedStructureRangeFromDevice(targetDeviceDb, targetStructureIndex, targetOffset, targetLength);
+    if (status == FwbwGpuStatus::Ok) {
+        status = copySelectedStructureRangeFromDevice(queryDeviceDb, queryStructureIndex, queryOffset, queryLength);
+    }
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    status = validateStructureScoreExtent(targetLength, queryLength, outputStride);
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    return launchFwbwGpuStructureScoreMatrixKernel(
+        targetDeviceDb,
+        queryDeviceDb,
+        static_cast<uint64_t>(targetOffset),
+        static_cast<uint64_t>(queryOffset),
+        targetLength,
+        queryLength,
+        params,
+        outputScoreRowMajorDevice,
+        outputStride
+    );
+#endif
 }
 
 FwbwGpuStatus planFwbwGpuBatch(

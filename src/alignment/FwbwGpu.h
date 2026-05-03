@@ -163,6 +163,21 @@ struct FwbwGpuStructureCaRead {
     int32_t valid;                // 0 when masked missing or coordinate values are non-finite.
 };
 
+// V4.3 minimal dense structure-score primitive. This is deliberately only a
+// C-alpha distance scaffolding score:
+//
+//   missingScore                         when either C-alpha coordinate is invalid
+//   bias - distanceScale * squared_dist  otherwise
+//
+// It is not final LoL scoring and it is not wired into production dispatch.
+// Callers own all memory and remain responsible for any later
+// scaling/temperature decisions before using the dense matrix with FwBw.
+struct FwbwGpuStructureScoreParams {
+    float bias;
+    float distanceScale;
+    float missingScore;
+};
+
 // These helpers are deterministic host-side accessors for tests and setup
 // validation. They expect host-accessible pointer fields; CUDA kernels may use
 // the same POD descriptor shape with device pointers in V4.3.
@@ -204,6 +219,31 @@ FwbwGpuStatus readFwbwGpuStructureChainId(
     uint32_t residueIndex,
     uint32_t* outputChainId,
     int32_t* outputAvailable
+);
+
+FwbwGpuStatus computeFwbwGpuStructureScoreMatrixCpu(
+    const FwbwGpuStructureDb& targetDb,
+    const FwbwGpuStructureDb& queryDb,
+    uint32_t targetStructureIndex,
+    uint32_t queryStructureIndex,
+    const FwbwGpuStructureScoreParams& params,
+    float* outputScoreRowMajor,
+    uint64_t outputStride
+);
+
+// CUDA launch wrapper for the same V4.3 C-alpha distance primitive. With
+// HAVE_CUDA enabled, the descriptor pointer fields must be device-accessible.
+// The wrapper copies only the selected offset/length metadata from device to
+// host for launch validation; coordinate arrays are otherwise assumed to match
+// the descriptor and are read by the kernel on device.
+FwbwGpuStatus runFwbwGpuStructureScoreMatrix(
+    const FwbwGpuStructureDb& targetDeviceDb,
+    const FwbwGpuStructureDb& queryDeviceDb,
+    uint32_t targetStructureIndex,
+    uint32_t queryStructureIndex,
+    const FwbwGpuStructureScoreParams& params,
+    float* outputScoreRowMajorDevice,
+    uint64_t outputStride
 );
 
 static const int32_t FWBW_GPU_MAC_PROTOTYPE_MAX_ROWS = 512;

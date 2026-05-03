@@ -86,6 +86,9 @@ target_include_directories(fwbw_score_test PRIVATE alignment)
 add_executable(fwbw_gpu_structure_layout_test alignment/FwbwGpuStructureLayoutTest.cpp alignment/FwbwGpu.cpp)
 target_include_directories(fwbw_gpu_structure_layout_test PRIVATE alignment)
 
+add_executable(fwbw_gpu_structure_score_test alignment/FwbwGpuStructureScoreTest.cpp alignment/FwbwGpu.cpp)
+target_include_directories(fwbw_gpu_structure_score_test PRIVATE alignment)
+
 # needed for concat.h
 include(CheckCXXSourceCompiles)
 check_cxx_source_compiles("
