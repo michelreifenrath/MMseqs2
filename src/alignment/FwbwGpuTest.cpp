@@ -486,6 +486,158 @@ static GpuOutput runGpuAnchorMultiBand(
     return out;
 }
 
+static GpuOutput runCpuAdaptiveDiagonalBandReference(
+    const std::vector<float>& scaledScore,
+    int rows,
+    int cols,
+    const FwbwGpuParams& params,
+    const FwbwGpuDiagonalBand& band,
+    const FwbwGpuAdaptiveBandConfig& config,
+    FwbwGpuDiagonalBand* finalBand,
+    FwbwGpuDiagonalBandInfo* info,
+    FwbwGpuAdaptiveBandObservation* observation
+) {
+    GpuOutput out;
+    out.prob.assign(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0.0f);
+    out.result.pairId = -1;
+    out.result.status = -1;
+    out.result.maxP = 0.0f;
+    out.result.maxZm = 0.0f;
+    out.result.sumExp = 0.0f;
+    const FwbwGpuPair pair = makePair(0, rows, cols, 0, 0);
+    out.status = computeFwbwGpuAdaptiveDiagonalBandReferenceCpu(
+        params,
+        pair,
+        scaledScore.empty() ? nullptr : scaledScore.data(),
+        static_cast<uint64_t>(scaledScore.size()),
+        band,
+        config,
+        out.prob.empty() ? nullptr : out.prob.data(),
+        static_cast<uint64_t>(out.prob.size()),
+        &out.result,
+        finalBand,
+        info,
+        observation
+    );
+    return out;
+}
+
+static GpuOutput runGpuAdaptiveDiagonalBand(
+    const std::vector<float>& scaledScore,
+    int rows,
+    int cols,
+    const FwbwGpuParams& params,
+    const FwbwGpuDiagonalBand& band,
+    const FwbwGpuAdaptiveBandConfig& config,
+    FwbwGpuDiagonalBand* finalBand,
+    FwbwGpuDiagonalBandInfo* info,
+    FwbwGpuAdaptiveBandObservation* observation
+) {
+    GpuOutput out;
+    out.prob.assign(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0.0f);
+    out.result.pairId = -1;
+    out.result.status = -1;
+    out.result.maxP = 0.0f;
+    out.result.maxZm = 0.0f;
+    out.result.sumExp = 0.0f;
+    const FwbwGpuPair pair = makePair(0, rows, cols, 0, 0);
+    out.status = runFwbwGpuForwardBackwardAdaptiveDiagonalBandPrototype(
+        params,
+        pair,
+        scaledScore.empty() ? nullptr : scaledScore.data(),
+        static_cast<uint64_t>(scaledScore.size()),
+        band,
+        config,
+        out.prob.empty() ? nullptr : out.prob.data(),
+        static_cast<uint64_t>(out.prob.size()),
+        &out.result,
+        finalBand,
+        info,
+        observation
+    );
+    return out;
+}
+
+static GpuOutput runCpuAdaptiveAnchorMultiBandReference(
+    const std::vector<float>& scaledScore,
+    int rows,
+    int cols,
+    const FwbwGpuParams& params,
+    const FwbwGpuAnchorMultiBandRange* ranges,
+    int32_t rangeCount,
+    const FwbwGpuAdaptiveBandConfig& config,
+    FwbwGpuAnchorMultiBandRange* finalRanges,
+    int32_t finalRangeCapacity,
+    FwbwGpuAnchorMultiBandInfo* info,
+    FwbwGpuAdaptiveBandObservation* observation
+) {
+    GpuOutput out;
+    out.prob.assign(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0.0f);
+    out.result.pairId = -1;
+    out.result.status = -1;
+    out.result.maxP = 0.0f;
+    out.result.maxZm = 0.0f;
+    out.result.sumExp = 0.0f;
+    const FwbwGpuPair pair = makePair(0, rows, cols, 0, 0);
+    out.status = computeFwbwGpuAdaptiveAnchorMultiBandReferenceCpu(
+        params,
+        pair,
+        scaledScore.empty() ? nullptr : scaledScore.data(),
+        static_cast<uint64_t>(scaledScore.size()),
+        ranges,
+        rangeCount,
+        config,
+        finalRanges,
+        finalRangeCapacity,
+        out.prob.empty() ? nullptr : out.prob.data(),
+        static_cast<uint64_t>(out.prob.size()),
+        &out.result,
+        info,
+        observation
+    );
+    return out;
+}
+
+static GpuOutput runGpuAdaptiveAnchorMultiBand(
+    const std::vector<float>& scaledScore,
+    int rows,
+    int cols,
+    const FwbwGpuParams& params,
+    const FwbwGpuAnchorMultiBandRange* ranges,
+    int32_t rangeCount,
+    const FwbwGpuAdaptiveBandConfig& config,
+    FwbwGpuAnchorMultiBandRange* finalRanges,
+    int32_t finalRangeCapacity,
+    FwbwGpuAnchorMultiBandInfo* info,
+    FwbwGpuAdaptiveBandObservation* observation
+) {
+    GpuOutput out;
+    out.prob.assign(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0.0f);
+    out.result.pairId = -1;
+    out.result.status = -1;
+    out.result.maxP = 0.0f;
+    out.result.maxZm = 0.0f;
+    out.result.sumExp = 0.0f;
+    const FwbwGpuPair pair = makePair(0, rows, cols, 0, 0);
+    out.status = runFwbwGpuForwardBackwardAdaptiveAnchorMultiBandPrototype(
+        params,
+        pair,
+        scaledScore.empty() ? nullptr : scaledScore.data(),
+        static_cast<uint64_t>(scaledScore.size()),
+        ranges,
+        rangeCount,
+        config,
+        finalRanges,
+        finalRangeCapacity,
+        out.prob.empty() ? nullptr : out.prob.data(),
+        static_cast<uint64_t>(out.prob.size()),
+        &out.result,
+        info,
+        observation
+    );
+    return out;
+}
+
 #ifdef HAVE_CUDA
 static GpuOutput runGpuStructureOnTheFly(
     const FwbwGpuStructureDb& targetDeviceDb,
@@ -2001,6 +2153,19 @@ static const char* anchorFallbackReasonName(int32_t reason) {
     }
 }
 
+static const char* adaptiveFallbackReasonName(int32_t reason) {
+    switch (static_cast<FwbwGpuAdaptiveBandFallbackReason>(reason)) {
+        case FwbwGpuAdaptiveBandFallbackReason::None: return "none";
+        case FwbwGpuAdaptiveBandFallbackReason::MaxExpansionsReached: return "max-expansions-reached";
+        case FwbwGpuAdaptiveBandFallbackReason::MaxActiveRatioExceeded: return "max-active-ratio-exceeded";
+        case FwbwGpuAdaptiveBandFallbackReason::TooManyRanges: return "too-many-ranges";
+        case FwbwGpuAdaptiveBandFallbackReason::BufferTooSmall: return "buffer-too-small";
+        case FwbwGpuAdaptiveBandFallbackReason::InvalidConfig: return "invalid-config";
+        case FwbwGpuAdaptiveBandFallbackReason::UnsupportedSubset: return "unsupported-subset";
+        default: return "unknown";
+    }
+}
+
 static bool compareAnchorMultiBandCase(
     const char* name,
     int rows,
@@ -2194,6 +2359,246 @@ static bool runAnchorMultiBandTests() {
     ok = fallbackPass && ok;
 
     std::printf("anchor-multiband-v52 tests %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static std::vector<float> makeAdaptiveBandScores(int rows, int cols) {
+    std::vector<float> score(static_cast<size_t>(rows) * static_cast<size_t>(cols), -4.0f);
+    for (int row = 0; row < rows; ++row) {
+        for (int delta = -1; delta <= 1; ++delta) {
+            const int col = row + delta;
+            if (col >= 0 && col < cols) {
+                score[static_cast<size_t>(row) * static_cast<size_t>(cols) + static_cast<size_t>(col)] =
+                    delta == 0 ? 5.0f : 4.0f;
+            }
+        }
+    }
+    return score;
+}
+
+static FwbwGpuAdaptiveBandConfig makeAdaptiveConfig(float posteriorMass, float posteriorMax, float scoreThreshold, int32_t maxExpansions) {
+    FwbwGpuAdaptiveBandConfig config = defaultFwbwGpuAdaptiveBandConfig();
+    config.edgePosteriorMassThreshold = posteriorMass;
+    config.edgePosteriorMaxThreshold = posteriorMax;
+    config.edgeScoreThreshold = scoreThreshold;
+    config.radiusIncrement = 1;
+    config.rowRadiusIncrement = 0;
+    config.maxExpansions = maxExpansions;
+    config.maxActiveRatio = 0.95f;
+    config.maxRanges = FWBW_GPU_ANCHOR_MULTIBAND_DEFAULT_MAX_RANGES;
+    config.traceTouchesEdge = 0;
+    return config;
+}
+
+static bool compareAdaptiveDiagonalCase(
+    const char* name,
+    const std::vector<float>& scaled,
+    int rows,
+    int cols,
+    const FwbwGpuParams& params,
+    const FwbwGpuAdaptiveBandConfig& config,
+    bool expectExpanded
+) {
+    const FwbwGpuDiagonalBand initialBand = makeDiagonalBand(FwbwGpuDiagonalBandMode::Single, 0, 0, -80.0f);
+    FwbwGpuDiagonalBand cpuFinalBand;
+    FwbwGpuDiagonalBandInfo cpuInfo;
+    FwbwGpuAdaptiveBandObservation cpuObs;
+    GpuOutput cpu = runCpuAdaptiveDiagonalBandReference(scaled, rows, cols, params, initialBand, config, &cpuFinalBand, &cpuInfo, &cpuObs);
+    FwbwGpuDiagonalBand gpuFinalBand;
+    FwbwGpuDiagonalBandInfo gpuInfo;
+    FwbwGpuAdaptiveBandObservation gpuObs;
+    GpuOutput gpu = runGpuAdaptiveDiagonalBand(scaled, rows, cols, params, initialBand, config, &gpuFinalBand, &gpuInfo, &gpuObs);
+    DiffStats diff = compareMatrices(cpu.prob, gpu.prob, rows, cols);
+    MatrixStats gpuStats = matrixStats(gpu.prob, rows, cols);
+    const double maxPDiff = std::abs(static_cast<double>(cpu.result.maxP) - static_cast<double>(gpu.result.maxP));
+    const bool pass = cpu.status == FwbwGpuStatus::Ok &&
+                      gpu.status == FwbwGpuStatus::Ok &&
+                      cpuFinalBand.radius == gpuFinalBand.radius &&
+                      cpuObs.expansionCount == gpuObs.expansionCount &&
+                      cpuInfo.activeCells == gpuInfo.activeCells &&
+                      (gpuObs.expanded != 0) == expectExpanded &&
+                      diff.nanCount == 0 && diff.infCount == 0 &&
+                      gpuStats.nanCount == 0 && gpuStats.infCount == 0 &&
+                      diff.maxAbs <= kAbsTolerance &&
+                      diff.maxRel <= kRelTolerance &&
+                      maxPDiff <= kMaxPDiffTolerance;
+    std::printf("adaptive-band-v53 %s kind=diagonal fullCells=%llu activeBandCellsBefore=%llu activeBandCellsAfter=%llu activeRatioBefore=%.6f activeRatioAfter=%.6f edgePosteriorMass=%.9g edgePosteriorMax=%.9g edgeScoreMax=%.9g traceTouchesEdge=%d expansions=%d fallback=%s maxAbs=%.9g maxRel=%.9g maxPDiff=%.9g note=V5.3-explicit-adaptive-diagonal-prototype-no-production-dispatch %s\n",
+                name,
+                static_cast<unsigned long long>(gpuObs.fullCells),
+                static_cast<unsigned long long>(gpuObs.activeBandCellsBefore),
+                static_cast<unsigned long long>(gpuObs.activeBandCellsAfter),
+                gpuObs.activeRatioBefore,
+                gpuObs.activeRatioAfter,
+                gpuObs.edgePosteriorMass,
+                gpuObs.edgePosteriorMax,
+                gpuObs.edgeScoreMax,
+                gpuObs.traceTouchesEdge,
+                gpuObs.expansionCount,
+                adaptiveFallbackReasonName(gpuObs.fallbackReason),
+                diff.maxAbs,
+                diff.maxRel,
+                maxPDiff,
+                pass ? "PASS" : "FAIL");
+    if (!pass) {
+        printLimitedCellDiffs(cpu.prob, gpu.prob, rows, cols);
+    }
+    return pass;
+}
+
+static bool compareAdaptiveAnchorCase(
+    const char* name,
+    const std::vector<float>& scaled,
+    int rows,
+    int cols,
+    const FwbwGpuParams& params,
+    const FwbwGpuAdaptiveBandConfig& config
+) {
+    std::vector<FwbwGpuAnchorMultiBandRange> ranges(64);
+    FwbwGpuAnchorMultiBandInfo preparedInfo;
+    const FwbwGpuAnchor anchor = makeAnchor(rows / 2, rows / 2, rows, 0);
+    FwbwGpuStatus prepareStatus = prepareFwbwGpuAnchorMultiBandRangesCpu(rows, cols, &anchor, 1, 64, ranges.data(), static_cast<int32_t>(ranges.size()), &preparedInfo);
+    if (prepareStatus != FwbwGpuStatus::Ok) {
+        std::printf("adaptive-band-v53 %s kind=anchor prepareStatus=%d FAIL\n", name, static_cast<int>(prepareStatus));
+        return false;
+    }
+    ranges.resize(static_cast<size_t>(preparedInfo.rangeCount));
+    std::vector<FwbwGpuAnchorMultiBandRange> cpuFinal(64);
+    FwbwGpuAnchorMultiBandInfo cpuInfo;
+    FwbwGpuAdaptiveBandObservation cpuObs;
+    GpuOutput cpu = runCpuAdaptiveAnchorMultiBandReference(scaled, rows, cols, params, ranges.data(), static_cast<int32_t>(ranges.size()), config, cpuFinal.data(), static_cast<int32_t>(cpuFinal.size()), &cpuInfo, &cpuObs);
+    std::vector<FwbwGpuAnchorMultiBandRange> gpuFinal(64);
+    FwbwGpuAnchorMultiBandInfo gpuInfo;
+    FwbwGpuAdaptiveBandObservation gpuObs;
+    GpuOutput gpu = runGpuAdaptiveAnchorMultiBand(scaled, rows, cols, params, ranges.data(), static_cast<int32_t>(ranges.size()), config, gpuFinal.data(), static_cast<int32_t>(gpuFinal.size()), &gpuInfo, &gpuObs);
+    DiffStats diff = compareMatrices(cpu.prob, gpu.prob, rows, cols);
+    MatrixStats gpuStats = matrixStats(gpu.prob, rows, cols);
+    const double maxPDiff = std::abs(static_cast<double>(cpu.result.maxP) - static_cast<double>(gpu.result.maxP));
+    const bool pass = cpu.status == FwbwGpuStatus::Ok &&
+                      gpu.status == FwbwGpuStatus::Ok &&
+                      cpuInfo.rangeCount == gpuInfo.rangeCount &&
+                      cpuObs.expansionCount == gpuObs.expansionCount &&
+                      gpuObs.expanded == 1 &&
+                      diff.nanCount == 0 && diff.infCount == 0 &&
+                      gpuStats.nanCount == 0 && gpuStats.infCount == 0 &&
+                      diff.maxAbs <= kAbsTolerance &&
+                      diff.maxRel <= kRelTolerance &&
+                      maxPDiff <= kMaxPDiffTolerance;
+    std::printf("adaptive-band-v53 %s kind=anchor fullCells=%llu activeBandCellsBefore=%llu activeBandCellsAfter=%llu activeRatioBefore=%.6f activeRatioAfter=%.6f edgePosteriorMass=%.9g edgePosteriorMax=%.9g edgeScoreMax=%.9g traceTouchesEdge=%d expansions=%d fallback=%s rangesBefore=%d rangesAfter=%d maxAbs=%.9g maxRel=%.9g maxPDiff=%.9g note=V5.3-explicit-adaptive-anchor-multiband-prototype-no-production-dispatch %s\n",
+                name,
+                static_cast<unsigned long long>(gpuObs.fullCells),
+                static_cast<unsigned long long>(gpuObs.activeBandCellsBefore),
+                static_cast<unsigned long long>(gpuObs.activeBandCellsAfter),
+                gpuObs.activeRatioBefore,
+                gpuObs.activeRatioAfter,
+                gpuObs.edgePosteriorMass,
+                gpuObs.edgePosteriorMax,
+                gpuObs.edgeScoreMax,
+                gpuObs.traceTouchesEdge,
+                gpuObs.expansionCount,
+                adaptiveFallbackReasonName(gpuObs.fallbackReason),
+                preparedInfo.rangeCount,
+                gpuInfo.rangeCount,
+                diff.maxAbs,
+                diff.maxRel,
+                maxPDiff,
+                pass ? "PASS" : "FAIL");
+    if (!pass) {
+        printLimitedCellDiffs(cpu.prob, gpu.prob, rows, cols);
+    }
+    return pass;
+}
+
+static bool runAdaptiveBandTests() {
+    std::printf("adaptive-band-v53 note=V5.3 explicit adaptive band expansion for skipped diagonal and anchor multi-band prototypes only; dense/full-matrix remains default/reference; no production dispatch\n");
+    std::printf("adaptive-band-v53 supported-subset=dense-score single-pair backtraceMode=0 finite-params bounded-recompute maxExpansions enforced; outside posterior remains zero\n");
+    bool ok = true;
+    const int rows = 6;
+    const int cols = 6;
+    ParamsCase pc = makeParams("A");
+    const std::vector<float> scaled = makeAdaptiveBandScores(rows, cols);
+
+    FwbwGpuAdaptiveBandConfig noExpand = makeAdaptiveConfig(100.0f, 100.0f, 100.0f, 2);
+    ok = compareAdaptiveDiagonalCase("low-edge-no-expansion", scaled, rows, cols, pc.params, noExpand, false) && ok;
+
+    FwbwGpuAdaptiveBandConfig highScore = makeAdaptiveConfig(100.0f, 100.0f, 4.5f, 2);
+    ok = compareAdaptiveDiagonalCase("high-edge-score-expands", scaled, rows, cols, pc.params, highScore, true) && ok;
+
+    FwbwGpuAdaptiveBandConfig traceTouch = makeAdaptiveConfig(100.0f, 100.0f, 100.0f, 2);
+    traceTouch.traceTouchesEdge = 1;
+    ok = compareAdaptiveDiagonalCase("trace-touch-expands", scaled, rows, cols, pc.params, traceTouch, true) && ok;
+
+    const FwbwGpuDiagonalBand initialBand = makeDiagonalBand(FwbwGpuDiagonalBandMode::Single, 0, 0, -80.0f);
+    FwbwGpuDiagonalBandInfo baseInfo;
+    GpuOutput base = runCpuBandedSkippedReference(scaled, rows, cols, pc.params, initialBand, &baseInfo);
+    FwbwGpuDiagonalBand finalBand;
+    FwbwGpuDiagonalBandInfo adaptiveInfo;
+    FwbwGpuAdaptiveBandObservation adaptiveObs;
+    GpuOutput adaptive = runCpuAdaptiveDiagonalBandReference(scaled, rows, cols, pc.params, initialBand, highScore, &finalBand, &adaptiveInfo, &adaptiveObs);
+    CpuOutput dense = runCpuReference(scaled, rows, cols, pc.params);
+    DiffStats baseQuality = compareMatrices(dense.prob, base.prob, rows, cols);
+    DiffStats adaptiveQuality = compareMatrices(dense.prob, adaptive.prob, rows, cols);
+    const bool qualityPass = base.status == FwbwGpuStatus::Ok &&
+                             adaptive.status == FwbwGpuStatus::Ok &&
+                             adaptiveObs.expanded == 1 &&
+                             adaptiveQuality.maxAbs <= baseQuality.maxAbs;
+    std::printf("adaptive-band-v53 dense-quality kind=diagonal fullCells=%llu activeBandCellsBefore=%llu activeBandCellsAfter=%llu activeRatioBefore=%.6f activeRatioAfter=%.6f denseLossBeforeMaxAbs=%.9g denseLossAfterMaxAbs=%.9g denseLossBeforeMeanAbs=%.9g denseLossAfterMeanAbs=%.9g expansions=%d fallback=%s note=quality-documented-against-full-dense-reference %s\n",
+                static_cast<unsigned long long>(adaptiveObs.fullCells),
+                static_cast<unsigned long long>(adaptiveObs.activeBandCellsBefore),
+                static_cast<unsigned long long>(adaptiveObs.activeBandCellsAfter),
+                adaptiveObs.activeRatioBefore,
+                adaptiveObs.activeRatioAfter,
+                baseQuality.maxAbs,
+                adaptiveQuality.maxAbs,
+                baseQuality.meanAbs,
+                adaptiveQuality.meanAbs,
+                adaptiveObs.expansionCount,
+                adaptiveFallbackReasonName(adaptiveObs.fallbackReason),
+                qualityPass ? "PASS" : "FAIL");
+    ok = qualityPass && ok;
+
+    FwbwGpuAdaptiveBandConfig posteriorConfig = makeAdaptiveConfig(1.0e-7f, 100.0f, 100.0f, 1);
+    FwbwGpuAdaptiveBandObservation posteriorObs;
+    FwbwGpuStatus posteriorStatus = measureFwbwGpuAdaptiveDiagonalBandEdgeCpu(base.prob.data(), cols, scaled.data(), cols, rows, cols, initialBand, posteriorConfig, &posteriorObs);
+    const bool posteriorPass = posteriorStatus == FwbwGpuStatus::Ok && posteriorObs.edgePosteriorMass >= posteriorConfig.edgePosteriorMassThreshold && posteriorObs.expanded == 1;
+    std::printf("adaptive-band-v53 high-edge-posterior-measure kind=diagonal fullCells=%llu activeBandCellsBefore=%llu activeBandCellsAfter=%llu activeRatioBefore=%.6f activeRatioAfter=%.6f edgePosteriorMass=%.9g edgePosteriorMax=%.9g edgeScoreMax=%.9g traceTouchesEdge=%d expansions=%d fallback=%s %s\n",
+                static_cast<unsigned long long>(posteriorObs.fullCells),
+                static_cast<unsigned long long>(posteriorObs.activeBandCellsBefore),
+                static_cast<unsigned long long>(posteriorObs.activeBandCellsAfter),
+                posteriorObs.activeRatioBefore,
+                posteriorObs.activeRatioAfter,
+                posteriorObs.edgePosteriorMass,
+                posteriorObs.edgePosteriorMax,
+                posteriorObs.edgeScoreMax,
+                posteriorObs.traceTouchesEdge,
+                posteriorObs.expansionCount,
+                adaptiveFallbackReasonName(posteriorObs.fallbackReason),
+                posteriorPass ? "PASS" : "FAIL");
+    ok = posteriorPass && ok;
+
+    FwbwGpuAdaptiveBandConfig maxLimit = makeAdaptiveConfig(0.0f, 0.0f, -100.0f, 0);
+    FwbwGpuDiagonalBand fallbackBand;
+    FwbwGpuDiagonalBandInfo fallbackInfo;
+    FwbwGpuAdaptiveBandObservation fallbackObs;
+    GpuOutput fallback = runGpuAdaptiveDiagonalBand(scaled, rows, cols, pc.params, initialBand, maxLimit, &fallbackBand, &fallbackInfo, &fallbackObs);
+    const bool fallbackPass = fallback.status == FwbwGpuStatus::UnsupportedMode &&
+                              fallbackObs.fallbackReason == static_cast<int32_t>(FwbwGpuAdaptiveBandFallbackReason::MaxExpansionsReached);
+    std::printf("adaptive-band-v53 max-expansion-limit kind=diagonal fullCells=%llu activeBandCellsBefore=%llu activeBandCellsAfter=%llu activeRatioBefore=%.6f activeRatioAfter=%.6f edgePosteriorMass=%.9g edgeScoreMax=%.9g traceTouchesEdge=%d expansions=%d fallback=%s status=%d %s\n",
+                static_cast<unsigned long long>(fallbackObs.fullCells),
+                static_cast<unsigned long long>(fallbackObs.activeBandCellsBefore),
+                static_cast<unsigned long long>(fallbackObs.activeBandCellsAfter),
+                fallbackObs.activeRatioBefore,
+                fallbackObs.activeRatioAfter,
+                fallbackObs.edgePosteriorMass,
+                fallbackObs.edgeScoreMax,
+                fallbackObs.traceTouchesEdge,
+                fallbackObs.expansionCount,
+                adaptiveFallbackReasonName(fallbackObs.fallbackReason),
+                static_cast<int>(fallback.status),
+                fallbackPass ? "PASS" : "FAIL");
+    ok = fallbackPass && ok;
+
+    ok = compareAdaptiveAnchorCase("anchor-high-edge-score-expands", scaled, rows, cols, pc.params, highScore) && ok;
+    std::printf("adaptive-band-v53 tests %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -3440,6 +3845,7 @@ int main(int argc, char** argv) {
     bool structureOnTheFlyOnly = false;
     bool diagonalBandOnly = false;
     bool anchorMultiBandOnly = false;
+    bool adaptiveBandOnly = false;
     bool realDataSmokeOnly = false;
     bool gpuMacOnly = false;
     bool gpuMacTraceOnly = false;
@@ -3460,6 +3866,8 @@ int main(int argc, char** argv) {
                  std::strcmp(argv[i], "--banding") == 0) { diagonalBandOnly = true; }
         else if (std::strcmp(argv[i], "--anchor-multiband") == 0 ||
                  std::strcmp(argv[i], "--anchor-bands") == 0) { anchorMultiBandOnly = true; }
+        else if (std::strcmp(argv[i], "--adaptive-band") == 0 ||
+                 std::strcmp(argv[i], "--adaptive-banding") == 0) { adaptiveBandOnly = true; }
         else if (std::strcmp(argv[i], "--real-data-smoke") == 0 ||
                  std::strcmp(argv[i], "--real-smoke") == 0) { realDataSmokeOnly = true; }
         else if (std::strcmp(argv[i], "--gpu-mac") == 0) { gpuMacOnly = true; }
@@ -3476,7 +3884,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--seed") == 0) { seed = static_cast<uint32_t>(std::strtoul(argValue(i, argc, argv), nullptr, 10)); }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--structure-score|--structure-on-the-fly|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--structure-score|--structure-on-the-fly|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -3540,6 +3948,13 @@ int main(int argc, char** argv) {
     if (all || anchorMultiBandOnly) {
         ok = runAnchorMultiBandTests() && ok;
         if (anchorMultiBandOnly) {
+            return ok ? 0 : 1;
+        }
+    }
+
+    if (all || adaptiveBandOnly) {
+        ok = runAdaptiveBandTests() && ok;
+        if (adaptiveBandOnly) {
             return ok ? 0 : 1;
         }
     }

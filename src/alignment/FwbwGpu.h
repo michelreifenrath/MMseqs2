@@ -211,6 +211,52 @@ struct FwbwGpuAnchorMultiBandInfo {
     int32_t lastActiveRow; // Inclusive; -1 when no active row exists.
 };
 
+// V5.3 explicit adaptive expansion for the V5.1b/V5.2 skipped-cell
+// prototypes. This is a bounded host-side preparation/prototype path only:
+// dense/full-matrix remains the default/reference, and no production dispatch
+// is changed. Edge metrics are measured from dense row-major probability and
+// score buffers after each prototype compute. A triggered band is widened and
+// recomputed until edge activity is below threshold or maxExpansions is hit.
+enum class FwbwGpuAdaptiveBandFallbackReason : int32_t {
+    None = 0,
+    MaxExpansionsReached = 1,
+    MaxActiveRatioExceeded = 2,
+    TooManyRanges = 3,
+    BufferTooSmall = 4,
+    InvalidConfig = 5,
+    UnsupportedSubset = 6
+};
+
+struct FwbwGpuAdaptiveBandConfig {
+    float edgePosteriorMassThreshold;
+    float edgePosteriorMaxThreshold;
+    float edgeScoreThreshold;
+    int32_t radiusIncrement;
+    int32_t rowRadiusIncrement;
+    int32_t maxExpansions;
+    float maxActiveRatio;
+    int32_t maxRanges;
+    int32_t traceTouchesEdge; // Explicit V5.3 signal for tests/prototype callers.
+    int32_t fallbackPolicy;   // 0 returns UnsupportedMode on exhausted unsafe expansion.
+};
+
+struct FwbwGpuAdaptiveBandObservation {
+    int32_t rows;
+    int32_t cols;
+    uint64_t fullCells;
+    uint64_t activeBandCellsBefore;
+    uint64_t activeBandCellsAfter;
+    double activeRatioBefore;
+    double activeRatioAfter;
+    double edgePosteriorMass;
+    double edgePosteriorMax;
+    double edgeScoreMax;
+    int32_t traceTouchesEdge;
+    int32_t expansionCount;
+    int32_t expanded;
+    int32_t fallbackReason; // FwbwGpuAdaptiveBandFallbackReason as int32_t.
+};
+
 // V4.2 structure/feature layout only. These POD descriptors make C-alpha
 // coordinates and optional per-residue features GPU-addressable without
 // defining LoL score semantics. The V4.3 score kernel owns actual score
@@ -474,6 +520,61 @@ int32_t isFwbwGpuAnchorMultiBandCellActive(
     int32_t col
 );
 
+FwbwGpuAdaptiveBandConfig defaultFwbwGpuAdaptiveBandConfig();
+
+FwbwGpuStatus validateFwbwGpuAdaptiveBandConfig(
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuAdaptiveBandConfig& config
+);
+
+FwbwGpuStatus measureFwbwGpuAdaptiveDiagonalBandEdgeCpu(
+    const float* probRowMajor,
+    uint64_t probStride,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreStride,
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuDiagonalBand& band,
+    const FwbwGpuAdaptiveBandConfig& config,
+    FwbwGpuAdaptiveBandObservation* outputObservation
+);
+
+FwbwGpuStatus expandFwbwGpuAdaptiveDiagonalBandCpu(
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuDiagonalBand& inputBand,
+    const FwbwGpuAdaptiveBandConfig& config,
+    FwbwGpuDiagonalBand* outputBand,
+    FwbwGpuDiagonalBandInfo* outputInfo,
+    FwbwGpuAdaptiveBandObservation* observation
+);
+
+FwbwGpuStatus measureFwbwGpuAdaptiveAnchorMultiBandEdgeCpu(
+    const float* probRowMajor,
+    uint64_t probStride,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreStride,
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuAnchorMultiBandRange* ranges,
+    int32_t rangeCount,
+    const FwbwGpuAdaptiveBandConfig& config,
+    FwbwGpuAdaptiveBandObservation* outputObservation
+);
+
+FwbwGpuStatus expandFwbwGpuAdaptiveAnchorMultiBandRangesCpu(
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuAnchorMultiBandRange* inputRanges,
+    int32_t inputRangeCount,
+    const FwbwGpuAdaptiveBandConfig& config,
+    FwbwGpuAnchorMultiBandRange* outputRanges,
+    int32_t outputRangeCapacity,
+    FwbwGpuAnchorMultiBandInfo* outputInfo,
+    FwbwGpuAdaptiveBandObservation* observation
+);
+
 // V5.2 CPU reference for the anchor-derived skipped-cell prototype. Scores and
 // gap parameters use the same convention as V5.1b: scores are already
 // temperature-scaled, gap parameters come from FwbwGpuParams.
@@ -488,6 +589,38 @@ FwbwGpuStatus computeFwbwGpuAnchorMultiBandReferenceCpu(
     uint64_t probCellCount,
     FwbwGpuResult* outputResult,
     FwbwGpuAnchorMultiBandInfo* outputBandInfo
+);
+
+FwbwGpuStatus computeFwbwGpuAdaptiveDiagonalBandReferenceCpu(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair& pair,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    const FwbwGpuDiagonalBand& initialBand,
+    const FwbwGpuAdaptiveBandConfig& config,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResult,
+    FwbwGpuDiagonalBand* outputFinalBand,
+    FwbwGpuDiagonalBandInfo* outputBandInfo,
+    FwbwGpuAdaptiveBandObservation* outputObservation
+);
+
+FwbwGpuStatus computeFwbwGpuAdaptiveAnchorMultiBandReferenceCpu(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair& pair,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    const FwbwGpuAnchorMultiBandRange* initialRanges,
+    int32_t initialRangeCount,
+    const FwbwGpuAdaptiveBandConfig& config,
+    FwbwGpuAnchorMultiBandRange* outputFinalRanges,
+    int32_t outputRangeCapacity,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResult,
+    FwbwGpuAnchorMultiBandInfo* outputBandInfo,
+    FwbwGpuAdaptiveBandObservation* outputObservation
 );
 
 // V5.2 explicit dense-score anchor multi-band prototype. Supports one prepared
@@ -505,6 +638,38 @@ FwbwGpuStatus runFwbwGpuForwardBackwardAnchorMultiBandPrototype(
     uint64_t probCellCount,
     FwbwGpuResult* outputResult,
     FwbwGpuAnchorMultiBandInfo* outputBandInfo
+);
+
+FwbwGpuStatus runFwbwGpuForwardBackwardAdaptiveDiagonalBandPrototype(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair& pair,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    const FwbwGpuDiagonalBand& initialBand,
+    const FwbwGpuAdaptiveBandConfig& config,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResult,
+    FwbwGpuDiagonalBand* outputFinalBand,
+    FwbwGpuDiagonalBandInfo* outputBandInfo,
+    FwbwGpuAdaptiveBandObservation* outputObservation
+);
+
+FwbwGpuStatus runFwbwGpuForwardBackwardAdaptiveAnchorMultiBandPrototype(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair& pair,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    const FwbwGpuAnchorMultiBandRange* initialRanges,
+    int32_t initialRangeCount,
+    const FwbwGpuAdaptiveBandConfig& config,
+    FwbwGpuAnchorMultiBandRange* outputFinalRanges,
+    int32_t outputRangeCapacity,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResult,
+    FwbwGpuAnchorMultiBandInfo* outputBandInfo,
+    FwbwGpuAdaptiveBandObservation* outputObservation
 );
 
 static const int32_t FWBW_GPU_MAC_PROTOTYPE_MAX_ROWS = 512;

@@ -464,6 +464,101 @@ bool runAnchorMultiBandCpuTest() {
     return ok;
 }
 
+bool runAdaptiveBandCpuTest() {
+    bool ok = true;
+    FwbwGpuAdaptiveBandConfig config = defaultFwbwGpuAdaptiveBandConfig();
+    config.edgePosteriorMassThreshold = 0.20f;
+    config.edgePosteriorMaxThreshold = 0.15f;
+    config.edgeScoreThreshold = 3.0f;
+    config.radiusIncrement = 1;
+    config.rowRadiusIncrement = 1;
+    config.maxExpansions = 2;
+    config.maxActiveRatio = 0.95f;
+    config.maxRanges = 16;
+    ok = expectStatus("adaptive-band-v53-config", validateFwbwGpuAdaptiveBandConfig(3, 5, config), FwbwGpuStatus::Ok) && ok;
+
+    FwbwGpuAdaptiveBandConfig invalid = config;
+    invalid.edgePosteriorMassThreshold = std::numeric_limits<float>::quiet_NaN();
+    ok = expectStatus("adaptive-band-v53-invalid-threshold", validateFwbwGpuAdaptiveBandConfig(3, 5, invalid), FwbwGpuStatus::InvalidInput) && ok;
+    invalid = config;
+    invalid.radiusIncrement = 0;
+    invalid.rowRadiusIncrement = 0;
+    ok = expectStatus("adaptive-band-v53-zero-increment", validateFwbwGpuAdaptiveBandConfig(3, 5, invalid), FwbwGpuStatus::InvalidInput) && ok;
+
+    const FwbwGpuDiagonalBand band = makeBand(FwbwGpuDiagonalBandMode::Single, 1, 0, -80.0f);
+    const std::vector<float> prob = {
+        0.00f, 0.12f, 0.00f, 0.00f, 0.00f,
+        0.00f, 0.00f, 0.18f, 0.00f, 0.00f,
+        0.00f, 0.00f, 0.00f, 0.05f, 0.00f
+    };
+    const std::vector<float> score = {
+        0.0f, 4.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f, 0.0f
+    };
+    FwbwGpuAdaptiveBandObservation obs;
+    ok = expectStatus(
+        "adaptive-band-v53-diag-measure",
+        measureFwbwGpuAdaptiveDiagonalBandEdgeCpu(prob.data(), 5, score.data(), 5, 3, 5, band, config, &obs),
+        FwbwGpuStatus::Ok
+    ) && ok;
+    ok = (obs.edgePosteriorMass > 0.30 && obs.edgePosteriorMax >= 0.18 && obs.edgeScoreMax >= 4.0 && obs.expanded == 1) && ok;
+
+    FwbwGpuDiagonalBand expandedBand;
+    FwbwGpuDiagonalBandInfo expandedInfo;
+    ok = expectStatus(
+        "adaptive-band-v53-diag-expand",
+        expandFwbwGpuAdaptiveDiagonalBandCpu(3, 5, band, config, &expandedBand, &expandedInfo, &obs),
+        FwbwGpuStatus::Ok
+    ) && ok;
+    ok = (expandedBand.diagonalOffset == band.diagonalOffset &&
+          expandedBand.radius == band.radius + 1 &&
+          expandedInfo.activeCells > obs.activeBandCellsBefore &&
+          obs.fallbackReason == static_cast<int32_t>(FwbwGpuAdaptiveBandFallbackReason::None)) && ok;
+
+    FwbwGpuAdaptiveBandConfig tight = config;
+    tight.maxActiveRatio = 0.10f;
+    ok = expectStatus(
+        "adaptive-band-v53-diag-max-active-ratio",
+        expandFwbwGpuAdaptiveDiagonalBandCpu(3, 5, band, tight, &expandedBand, &expandedInfo, &obs),
+        FwbwGpuStatus::UnsupportedMode
+    ) && ok;
+    ok = (obs.fallbackReason == static_cast<int32_t>(FwbwGpuAdaptiveBandFallbackReason::MaxActiveRatioExceeded)) && ok;
+
+    const FwbwGpuAnchorMultiBandRange inputRanges[2] = {
+        {1, 1, 2},
+        {1, 4, 5}
+    };
+    FwbwGpuAnchorMultiBandRange outputRanges[16];
+    FwbwGpuAnchorMultiBandInfo anchorInfo;
+    FwbwGpuAdaptiveBandConfig anchorConfig = config;
+    anchorConfig.maxActiveRatio = 1.0f;
+    ok = expectStatus(
+        "adaptive-band-v53-anchor-expand",
+        expandFwbwGpuAdaptiveAnchorMultiBandRangesCpu(3, 6, inputRanges, 2, anchorConfig, outputRanges, 16, &anchorInfo, &obs),
+        FwbwGpuStatus::Ok
+    ) && ok;
+    ok = (anchorInfo.rangeCount == 3 &&
+          outputRanges[0].row == 0 &&
+          outputRanges[0].colBegin == 0 &&
+          outputRanges[0].colEnd == 6 &&
+          outputRanges[2].row == 2 &&
+          obs.activeBandCellsAfter > obs.activeBandCellsBefore) && ok;
+
+    FwbwGpuAdaptiveBandConfig fragmented = config;
+    fragmented.maxRanges = 2;
+    fragmented.maxActiveRatio = 1.0f;
+    ok = expectStatus(
+        "adaptive-band-v53-anchor-too-many-ranges",
+        expandFwbwGpuAdaptiveAnchorMultiBandRangesCpu(4, 10, inputRanges, 2, fragmented, outputRanges, 2, &anchorInfo, &obs),
+        FwbwGpuStatus::UnsupportedMode
+    ) && ok;
+    ok = (obs.fallbackReason == static_cast<int32_t>(FwbwGpuAdaptiveBandFallbackReason::TooManyRanges)) && ok;
+
+    std::printf("adaptive-band-v53-cpu note=bounded adaptive edge measurement and expansion helpers; explicit prototype only %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -473,6 +568,7 @@ int main() {
     ok = runInvalidInputTest() && ok;
     ok = runDiagonalBandCpuTest() && ok;
     ok = runAnchorMultiBandCpuTest() && ok;
+    ok = runAdaptiveBandCpuTest() && ok;
     std::printf("structure-score-cpu tests %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
