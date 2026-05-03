@@ -1,4 +1,5 @@
 #include "Fwbw.h"
+#include "FwbwMac.h"
 #include "Debug.h"
 #include "DBReader.h"
 #include "DBWriter.h"
@@ -946,122 +947,38 @@ void FwBwAligner::computeProbabilityMatrix() {
 
 template<int backtrace>
 void FwBwAligner::computeBacktrace() {
-    // MAC algorithm from HH-suite
-    uint8_t val;
-    size_t max_i = 0;
-    size_t max_j = 0;
-    float term1, term2, term3, term4 = 0.0f;
-    float score_MAC = -std::numeric_limits<float>::max();
-
-    memset(S_curr, 0, (colSeqLen + 1) * sizeof(float));
-
-    switch (backtrace) {
-        case 1: // local
-            memset(S_prev, 0, (colSeqLen + 1) * sizeof(float));
-            break;
-        case 2: // semiglobal
-            memset(S_prev, 0, (colSeqLen + 1) * sizeof(float));
-            break;
-        case 3: // global
-            std::fill(S_prev, S_prev + colSeqLen + 1, -std::numeric_limits<float>::max());
-            S_prev[0] = 0.0;
-            S_curr[0] = -std::numeric_limits<float>::max();
-            break;
-    }
-
-
-    for (size_t i = 0; i <= rowSeqLen; ++i) {
-        btMatrix[i][0] = States::STOP;
-    }
-    for (size_t j = 0; j <= colSeqLen; ++j) {
-        btMatrix[0][j] = States::STOP;
-    }
-
-    for (size_t i = 1; i <= rowSeqLen; ++i) {
-        for (size_t j = 1; j <= colSeqLen; ++j) {
-            term1 = P[i - 1][j - 1] - mact; // STOP
-            term2 = S_prev[j - 1] + P[i - 1][j - 1] - mact; // M
-            term4 = S_prev[j] - 0.5 * mact; // D
-            term3 = S_curr[j - 1] - 0.5 * mact; // I
-            calculate_max4(S_curr[j], term1, term2, term3, term4, val);
-            btMatrix[i][j] = val;
-            
-            switch (backtrace) {
-                case 1: // local
-                    if (S_curr[j] > score_MAC) {
-                        max_i = i;
-                        max_j = j;
-                        score_MAC = S_curr[j];
-                    }
-                    break;
-                case 2: // semiglobal
-                    if ((i == rowSeqLen || j == colSeqLen) && S_curr[j] > score_MAC) { // only calculate for last column if j is last column
-                        max_i = i;
-                        max_j = j;
-                        score_MAC = S_curr[j];
-                    }
-                    break;
-                case 3: // global
-                    break;
-            }
-        }
-        std::swap(S_prev, S_curr);
-        if (backtrace == 3 && i==1) {
-            S_prev[0] = -std::numeric_limits<float>::max();
+    std::vector<float> posterior(static_cast<size_t>(rowSeqLen) * static_cast<size_t>(colSeqLen), 0.0f);
+    for (size_t i = 0; i < rowSeqLen; ++i) {
+        for (size_t j = 0; j < colSeqLen; ++j) {
+            posterior[i * colSeqLen + j] = P[i][j];
         }
     }
-    // Set max_i and max_j for global alignment
-    if (backtrace == 3) {
-        max_i = rowSeqLen;
-        max_j = colSeqLen;
-        score_MAC = S_curr[colSeqLen];
-    }
-    // traceback 
+
+    FwbwMacInput input;
+    input.posterior = posterior.empty() ? nullptr : posterior.data();
+    input.rows = static_cast<int32_t>(rowSeqLen);
+    input.cols = static_cast<int32_t>(colSeqLen);
+    input.stride = static_cast<uint64_t>(colSeqLen);
+    input.mact = mact;
+    input.mode = backtrace;
+    input.rowSeq = rowSeqAANum;
+    input.colSeq = colSeqAANum;
+
+    FwbwMacResult mac;
+    computeFwbwMacAlignmentCpu(input, &mac);
+
     alignResult = {};
-    alignResult.cigar = "";
-    alignResult.cigar.reserve(colSeqLen + rowSeqLen);
-    alignResult.score1 = maxP;
-    alignResult.score2 = score_MAC;
-
-    alignResult.qEndPos1 = max_j - 1;
-    alignResult.dbEndPos1 = max_i - 1;
-    uint32_t aaIds = 0;
-    bool exitLoop = false;
-    while (max_i > 0 && max_j > 0 && !exitLoop) {
-        uint8_t state = btMatrix[max_i][max_j];
-        switch (state) {
-            case States::M:
-                --max_i;
-                --max_j;
-                alignResult.qStartPos1 = max_j;
-                alignResult.dbStartPos1 = max_i;
-                alignResult.cigar.push_back('M');
-                aaIds += (rowSeqAANum[max_i] == colSeqAANum[max_j]);
-                break;
-
-            case States::I:
-                --max_j;
-                alignResult.cigar.push_back('I');
-                break;
-
-            case States::D:
-                --max_i;
-                alignResult.cigar.push_back('D');
-                break;
-
-            default:
-                exitLoop = true; 
-                break;
-        }
-    }
-    while (!alignResult.cigar.empty() && alignResult.cigar.back() != 'M') {
-        alignResult.cigar.pop_back();
-    }
-    alignResult.cigarLen = alignResult.cigar.length();
-    std::reverse(alignResult.cigar.begin(), alignResult.cigar.end());
-    alignResult.identicalAACnt = aaIds;
-    alignResult.qCov = SmithWaterman::computeCov(alignResult.qStartPos1, alignResult.qEndPos1, colSeqLen);
-    alignResult.dbCov = SmithWaterman::computeCov(alignResult.dbStartPos1, alignResult.dbEndPos1, rowSeqLen);
+    alignResult.score1 = mac.posteriorMax;
+    alignResult.score2 = mac.score;
+    alignResult.dbStartPos1 = mac.tStart;
+    alignResult.dbEndPos1 = mac.tEnd;
+    alignResult.qStartPos1 = mac.qStart;
+    alignResult.qEndPos1 = mac.qEnd;
+    alignResult.qCov = mac.qCov;
+    alignResult.dbCov = mac.tCov;
+    alignResult.cigar = mac.cigar;
+    alignResult.identicalAACnt = mac.identicalAACnt;
+    alignResult.cigarLen = mac.cigarLen;
 }
 
 FwBwAligner::s_align FwBwAligner::getFwbwAlnResult() {

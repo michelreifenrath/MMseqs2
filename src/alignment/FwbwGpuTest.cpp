@@ -1,5 +1,6 @@
 #include "Fwbw.h"
 #include "FwbwGpu.h"
+#include "FwbwMac.h"
 #include "Parameters.h"
 #include "simd.h"
 
@@ -413,6 +414,46 @@ static bool expectStatus(const char* name, FwbwGpuStatus got, FwbwGpuStatus expe
     return pass;
 }
 
+static bool expectMacStatus(const char* name, FwbwMacStatus got, FwbwMacStatus expected) {
+    const bool pass = got == expected;
+    std::printf("mac-reference %s status=%d(%s) expected=%d(%s) %s\n",
+                name,
+                static_cast<int>(got), fwbwMacStatusMessage(got),
+                static_cast<int>(expected), fwbwMacStatusMessage(expected),
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+static bool expectMacResult(
+    const char* name,
+    const FwbwMacResult& result,
+    float expectedScore,
+    int qStart,
+    int qEnd,
+    int tStart,
+    int tEnd,
+    const char* cigar
+) {
+    const double scoreDiff = std::abs(static_cast<double>(result.score) - static_cast<double>(expectedScore));
+    const bool pass = result.status == FwbwMacStatus::Ok &&
+                      scoreDiff <= 1e-6 &&
+                      result.qStart == qStart &&
+                      result.qEnd == qEnd &&
+                      result.tStart == tStart &&
+                      result.tEnd == tEnd &&
+                      result.cigar == cigar &&
+                      result.cigarLen == static_cast<int>(std::strlen(cigar));
+    std::printf("mac-reference %s score=%.9g expected=%.9g q=%d-%d expected=%d-%d t=%d-%d expected=%d-%d cigar=%s expected=%s ids=%d %s\n",
+                name,
+                result.score, expectedScore,
+                result.qStart, result.qEnd, qStart, qEnd,
+                result.tStart, result.tEnd, tStart, tEnd,
+                result.cigar.c_str(), cigar,
+                result.identicalAACnt,
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 static bool expectBucket(const char* name, uint64_t cells, FwbwGpuBucket expected) {
     const FwbwGpuBucket got = classifyFwbwGpuBucket(cells);
     const bool pass = got == expected;
@@ -440,6 +481,89 @@ static bool expectEntryStatus(
                 static_cast<int>(expected), fwbwGpuStatusMessage(expected),
                 pass ? "PASS" : "FAIL");
     return pass;
+}
+
+static FwbwMacInput makeMacInput(
+    const std::vector<float>& posterior,
+    int rows,
+    int cols,
+    float mact,
+    FwbwMacMode mode,
+    const unsigned char* rowSeq,
+    const unsigned char* colSeq
+) {
+    FwbwMacInput input;
+    input.posterior = posterior.data();
+    input.rows = rows;
+    input.cols = cols;
+    input.stride = cols;
+    input.mact = mact;
+    input.mode = static_cast<int32_t>(mode);
+    input.rowSeq = rowSeq;
+    input.colSeq = colSeq;
+    return input;
+}
+
+static bool runMacReferenceTests() {
+    bool ok = true;
+
+    const unsigned char seq3[] = {1, 2, 3};
+    std::vector<float> diagonal = {
+        0.9f, 0.1f, 0.1f,
+        0.1f, 0.9f, 0.1f,
+        0.1f, 0.1f, 0.9f
+    };
+    FwbwMacResult result;
+    FwbwMacStatus status = computeFwbwMacAlignmentCpu(
+        makeMacInput(diagonal, 3, 3, 0.5f, FwbwMacMode::Local, seq3, seq3),
+        &result
+    );
+    ok = expectMacStatus("diagonal-local-status", status, FwbwMacStatus::Ok) && ok;
+    ok = expectMacResult("diagonal-local", result, 1.2f, 0, 2, 0, 2, "MMM") && ok;
+    ok = (std::abs(static_cast<double>(result.posteriorMax) - 0.9) <= 1e-6 && result.identicalAACnt == 3) && ok;
+
+    const unsigned char row2[] = {7, 8};
+    const unsigned char col3[] = {7, 9, 8};
+    std::vector<float> insertion = {
+        0.9f, 0.1f, 0.1f,
+        0.1f, 0.1f, 0.9f
+    };
+    status = computeFwbwMacAlignmentCpu(
+        makeMacInput(insertion, 2, 3, 0.5f, FwbwMacMode::Local, row2, col3),
+        &result
+    );
+    ok = expectMacStatus("insertion-local-status", status, FwbwMacStatus::Ok) && ok;
+    ok = expectMacResult("insertion-local", result, 0.55f, 0, 2, 0, 1, "MIM") && ok;
+    ok = (result.identicalAACnt == 2) && ok;
+
+    std::vector<float> tie = {0.5f};
+    status = computeFwbwMacAlignmentCpu(
+        makeMacInput(tie, 1, 1, 0.5f, FwbwMacMode::Local, seq3, seq3),
+        &result
+    );
+    ok = expectMacStatus("stop-match-tie-status", status, FwbwMacStatus::Ok) && ok;
+    ok = expectMacResult("stop-match-tie-prefers-match", result, 0.0f, 0, 0, 0, 0, "M") && ok;
+
+    std::vector<float> global = {
+        0.9f, 0.1f,
+        0.1f, 0.9f
+    };
+    status = computeFwbwMacAlignmentCpu(
+        makeMacInput(global, 2, 2, 0.5f, FwbwMacMode::Global, row2, row2),
+        &result
+    );
+    ok = expectMacStatus("global-status", status, FwbwMacStatus::Ok) && ok;
+    ok = expectMacResult("global", result, 0.8f, 0, 1, 0, 1, "MM") && ok;
+
+    FwbwMacInput invalid = makeMacInput(tie, 0, 1, 0.5f, FwbwMacMode::Local, nullptr, nullptr);
+    status = computeFwbwMacAlignmentCpu(invalid, &result);
+    ok = expectMacStatus("invalid-rows", status, FwbwMacStatus::InvalidInput) && ok;
+
+    invalid = makeMacInput(tie, 1, 1, 0.5f, FwbwMacMode::Local, nullptr, nullptr);
+    invalid.mode = 0;
+    status = computeFwbwMacAlignmentCpu(invalid, &result);
+    ok = expectMacStatus("unsupported-mode", status, FwbwMacStatus::UnsupportedMode) && ok;
+    return ok;
 }
 
 static bool runBucketTests() {
@@ -988,6 +1112,7 @@ int main(int argc, char** argv) {
     bool apiNegativeOnly = false;
     bool batchOnly = false;
     bool modeOnly = false;
+    bool macReferenceOnly = false;
     bool benchmarkOnly = false;
     int benchmarkRepeats = 7;
 
@@ -996,6 +1121,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--api-negative") == 0) { apiNegativeOnly = true; }
         else if (std::strcmp(argv[i], "--batch") == 0) { batchOnly = true; }
         else if (std::strcmp(argv[i], "--modes") == 0) { modeOnly = true; }
+        else if (std::strcmp(argv[i], "--mac-reference") == 0) { macReferenceOnly = true; }
         else if (std::strcmp(argv[i], "--benchmark") == 0) { benchmarkOnly = true; }
         else if (std::strcmp(argv[i], "--benchmark-repeat") == 0) { benchmarkRepeats = std::atoi(argValue(i, argc, argv)); }
         else if (std::strcmp(argv[i], "--case") == 0) {
@@ -1008,7 +1134,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--seed") == 0) { seed = static_cast<uint32_t>(std::strtoul(argValue(i, argc, argv), nullptr, 10)); }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -1020,6 +1146,13 @@ int main(int argc, char** argv) {
     if (all || apiNegativeOnly) {
         ok = runApiNegativeTests() && ok;
         if (apiNegativeOnly) {
+            return ok ? 0 : 1;
+        }
+    }
+
+    if (all || macReferenceOnly) {
+        ok = runMacReferenceTests() && ok;
+        if (macReferenceOnly) {
             return ok ? 0 : 1;
         }
     }
