@@ -12,4 +12,13 @@ FwbwGpuStatus launchFwbwGpuBaselineKernel(
     FwbwGpuResult* d_results
 );
 
+FwbwGpuStatus launchFwbwGpuMacPrototypeKernel(
+    const FwbwGpuMacInput& input,
+    const float* d_posterior,
+    float* d_prev,
+    float* d_curr,
+    uint8_t* d_trace,
+    FwbwGpuMacResult* d_result
+);
+
 #endif // FWBW_GPU_KERNELS_CUH

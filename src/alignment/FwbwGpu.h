@@ -115,6 +115,29 @@ struct FwbwGpuDispatchInfo {
     int32_t fallbackStatus;      // FwbwGpuStatus explaining experimental fallback, or Ok.
 };
 
+static const int32_t FWBW_GPU_MAC_PROTOTYPE_MAX_ROWS = 512;
+static const int32_t FWBW_GPU_MAC_PROTOTYPE_MAX_COLS = 512;
+static const uint64_t FWBW_GPU_MAC_PROTOTYPE_MAX_CELLS = 256ULL * 1024ULL;
+
+struct FwbwGpuMacInput {
+    const float* posterior;      // Dense row-major P matrix.
+    int32_t rows;                // Target length / rows.
+    int32_t cols;                // Query length / columns.
+    uint64_t stride;             // Row-major stride in floats; 0 selects cols.
+    float mact;
+    int32_t mode;                // FwbwMacMode as int32_t; Local/SemiGlobal/Global supported.
+};
+
+struct FwbwGpuMacResult {
+    int32_t status;              // FwbwGpuStatus as int32_t.
+    float posteriorMax;
+    float score;
+    int32_t qStart;
+    int32_t qEnd;
+    int32_t tStart;
+    int32_t tEnd;
+};
+
 // V0 GPU baseline for FwBwAligner parity testing.
 // Supports profile=false and backtrace=0 only.
 // Input scores must be row-major and already divided by temperature,
@@ -201,6 +224,14 @@ FwbwGpuStatus runFwbwGpuBatchWithConfig(
     FwbwGpuBatchEntry* outputEntries,
     FwbwGpuBatchPlan* outputPlan,
     FwbwGpuDispatchInfo* outputDispatch
+);
+
+// V3.2 debug/prototype MAC-DP path on an already materialized dense P matrix.
+// This function is intentionally explicit and is not used by runFwbwGpuBatchWithConfig()
+// or Auto dispatch. CIGAR, identity, and coverage remain CPU-reference-only for now.
+FwbwGpuStatus runFwbwGpuMacPrototype(
+    const FwbwGpuMacInput& input,
+    FwbwGpuMacResult* outputResult
 );
 
 #endif // FWBW_GPU_H

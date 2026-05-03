@@ -12,6 +12,13 @@ static const int MAX_ROWS_V0 = 320;
 static const int MAX_COLS_V0 = 320;
 static const int MAX_BLOCK_V0 = 32;
 static const int MAX_VEC_V0 = 16;
+static const uint8_t MAC_STOP = 0;
+static const uint8_t MAC_M = 1;
+static const uint8_t MAC_I = 2;
+static const uint8_t MAC_D = 3;
+static const int MAC_MODE_LOCAL = 1;
+static const int MAC_MODE_SEMIGLOBAL = 2;
+static const int MAC_MODE_GLOBAL = 3;
 
 __device__ int ceilTo(int value, int unit) {
     return ((value + unit - 1) / unit) * unit;
@@ -30,6 +37,31 @@ __device__ float& workAt(float* work, const FwbwGpuPair& pair, int row, int col)
 
 __device__ bool finiteFloat(float v) {
     return isfinite(v) != 0;
+}
+
+__device__ float macPosteriorAt(const float* posterior, const FwbwGpuMacInput& input, int row, int col) {
+    const uint64_t stride = input.stride == 0 ? static_cast<uint64_t>(input.cols) : input.stride;
+    return posterior[static_cast<uint64_t>(row) * stride + static_cast<uint64_t>(col)];
+}
+
+__device__ uint8_t bestMacStateGpu(float& out, float stopTerm, float matchTerm, float insertTerm, float deleteTerm) {
+    uint8_t state;
+    if (stopTerm > matchTerm) {
+        out = stopTerm;
+        state = MAC_STOP;
+    } else {
+        out = matchTerm;
+        state = MAC_M;
+    }
+    if (insertTerm > out) {
+        out = insertTerm;
+        state = MAC_I;
+    }
+    if (deleteTerm > out) {
+        out = deleteTerm;
+        state = MAC_D;
+    }
+    return state;
 }
 
 __device__ void setFailure(FwbwGpuResult& result, const FwbwGpuPair& pair, FwbwGpuStatus status) {
@@ -372,6 +404,147 @@ __global__ void fwbwGpuBaselineSerialKernel(
     runOnePairSerial(params, pairs[idx], scores, probs, results[idx]);
 }
 
+__global__ void fwbwGpuMacPrototypeKernel(
+    FwbwGpuMacInput input,
+    const float* posterior,
+    float* prev,
+    float* curr,
+    uint8_t* trace,
+    FwbwGpuMacResult* result
+) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) {
+        return;
+    }
+
+    result->status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    result->posteriorMax = 0.0f;
+    result->score = -FLT_MAX;
+    result->qStart = 0;
+    result->qEnd = -1;
+    result->tStart = 0;
+    result->tEnd = -1;
+
+    const int rows = input.rows;
+    const int cols = input.cols;
+    const int mode = input.mode;
+    const uint64_t stride = input.stride == 0 ? static_cast<uint64_t>(input.cols) : input.stride;
+    const uint64_t traceStride = static_cast<uint64_t>(cols) + 1ULL;
+
+    if (rows <= 0 || cols <= 0 ||
+        rows > FWBW_GPU_MAC_PROTOTYPE_MAX_ROWS ||
+        cols > FWBW_GPU_MAC_PROTOTYPE_MAX_COLS ||
+        static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols) > FWBW_GPU_MAC_PROTOTYPE_MAX_CELLS ||
+        stride < static_cast<uint64_t>(cols) || !finiteFloat(input.mact)) {
+        result->status = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+        return;
+    }
+    if (mode != MAC_MODE_LOCAL && mode != MAC_MODE_SEMIGLOBAL && mode != MAC_MODE_GLOBAL) {
+        result->status = static_cast<int32_t>(FwbwGpuStatus::UnsupportedMode);
+        return;
+    }
+
+    for (int j = 0; j <= cols; ++j) {
+        prev[j] = 0.0f;
+        curr[j] = 0.0f;
+    }
+    for (uint64_t k = 0; k <= static_cast<uint64_t>(rows) * traceStride + static_cast<uint64_t>(cols); ++k) {
+        trace[k] = MAC_STOP;
+    }
+
+    float posteriorMax = 0.0f;
+    for (int i = 0; i < rows; ++i) {
+        for (int j = 0; j < cols; ++j) {
+            const float p = macPosteriorAt(posterior, input, i, j);
+            if (!finiteFloat(p)) {
+                result->status = static_cast<int32_t>(FwbwGpuStatus::NumericError);
+                return;
+            }
+            if (p > posteriorMax) {
+                posteriorMax = p;
+            }
+        }
+    }
+
+    if (mode == MAC_MODE_GLOBAL) {
+        for (int j = 0; j <= cols; ++j) {
+            prev[j] = -FLT_MAX;
+        }
+        prev[0] = 0.0f;
+        curr[0] = -FLT_MAX;
+    }
+
+    int maxI = 0;
+    int maxJ = 0;
+    float score = -FLT_MAX;
+
+    for (int i = 1; i <= rows; ++i) {
+        curr[0] = mode == MAC_MODE_GLOBAL ? -FLT_MAX : 0.0f;
+        for (int j = 1; j <= cols; ++j) {
+            const float p = macPosteriorAt(posterior, input, i - 1, j - 1);
+            const float stopTerm = p - input.mact;
+            const float matchTerm = prev[j - 1] + p - input.mact;
+            const float deleteTerm = prev[j] - 0.5f * input.mact;
+            const float insertTerm = curr[j - 1] - 0.5f * input.mact;
+            const uint8_t state = bestMacStateGpu(curr[j], stopTerm, matchTerm, insertTerm, deleteTerm);
+            trace[static_cast<uint64_t>(i) * traceStride + static_cast<uint64_t>(j)] = state;
+
+            if (mode == MAC_MODE_LOCAL) {
+                if (curr[j] > score) {
+                    maxI = i;
+                    maxJ = j;
+                    score = curr[j];
+                }
+            } else if (mode == MAC_MODE_SEMIGLOBAL) {
+                if ((i == rows || j == cols) && curr[j] > score) {
+                    maxI = i;
+                    maxJ = j;
+                    score = curr[j];
+                }
+            }
+        }
+        for (int j = 0; j <= cols; ++j) {
+            const float tmp = prev[j];
+            prev[j] = curr[j];
+            curr[j] = tmp;
+        }
+    }
+
+    if (mode == MAC_MODE_GLOBAL) {
+        maxI = rows;
+        maxJ = cols;
+        score = prev[cols];
+    }
+
+    result->posteriorMax = posteriorMax;
+    result->score = score;
+    result->qEnd = maxJ - 1;
+    result->tEnd = maxI - 1;
+    result->qStart = maxJ;
+    result->tStart = maxI;
+
+    bool exitLoop = false;
+    while (maxI > 0 && maxJ > 0 && !exitLoop) {
+        const uint8_t state = trace[static_cast<uint64_t>(maxI) * traceStride + static_cast<uint64_t>(maxJ)];
+        switch (state) {
+            case MAC_M:
+                --maxI;
+                --maxJ;
+                result->qStart = maxJ;
+                result->tStart = maxI;
+                break;
+            case MAC_I:
+                --maxJ;
+                break;
+            case MAC_D:
+                --maxI;
+                break;
+            default:
+                exitLoop = true;
+                break;
+        }
+    }
+}
+
 } // namespace
 
 FwbwGpuStatus launchFwbwGpuBaselineKernel(
@@ -391,6 +564,29 @@ FwbwGpuStatus launchFwbwGpuBaselineKernel(
     const int threads = 32;
     const int blocks = (numPairs + threads - 1) / threads;
     fwbwGpuBaselineSerialKernel<<<blocks, threads>>>(params, d_pairs, numPairs, d_scaledScore, d_outputProb, d_results);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        return FwbwGpuStatus::KernelLaunchFailed;
+    }
+    const char* debugSync = std::getenv("FWBW_GPU_DEBUG_SYNC");
+    if (debugSync != nullptr && debugSync[0] != '\0' && debugSync[0] != '0') {
+        err = cudaDeviceSynchronize();
+        if (err != cudaSuccess) {
+            return FwbwGpuStatus::KernelLaunchFailed;
+        }
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus launchFwbwGpuMacPrototypeKernel(
+    const FwbwGpuMacInput& input,
+    const float* d_posterior,
+    float* d_prev,
+    float* d_curr,
+    uint8_t* d_trace,
+    FwbwGpuMacResult* d_result
+) {
+    fwbwGpuMacPrototypeKernel<<<1, 1>>>(input, d_posterior, d_prev, d_curr, d_trace, d_result);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         return FwbwGpuStatus::KernelLaunchFailed;

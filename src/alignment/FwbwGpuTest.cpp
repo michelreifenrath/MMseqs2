@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -454,6 +455,17 @@ static bool expectMacResult(
     return pass;
 }
 
+static bool expectGpuMacStatus(const char* name, FwbwGpuStatus got, FwbwGpuStatus expected, const FwbwGpuMacResult& result) {
+    const bool pass = got == expected && result.status == static_cast<int32_t>(expected);
+    std::printf("gpu-mac %s status=%d(%s) resultStatus=%d expected=%d(%s) %s\n",
+                name,
+                static_cast<int>(got), fwbwGpuStatusMessage(got),
+                result.status,
+                static_cast<int>(expected), fwbwGpuStatusMessage(expected),
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 static bool expectBucket(const char* name, uint64_t cells, FwbwGpuBucket expected) {
     const FwbwGpuBucket got = classifyFwbwGpuBucket(cells);
     const bool pass = got == expected;
@@ -502,6 +514,75 @@ static FwbwMacInput makeMacInput(
     input.rowSeq = rowSeq;
     input.colSeq = colSeq;
     return input;
+}
+
+static FwbwGpuMacInput makeGpuMacInput(
+    const std::vector<float>& posterior,
+    int rows,
+    int cols,
+    uint64_t stride,
+    float mact,
+    FwbwMacMode mode
+) {
+    FwbwGpuMacInput input;
+    input.posterior = posterior.data();
+    input.rows = rows;
+    input.cols = cols;
+    input.stride = stride;
+    input.mact = mact;
+    input.mode = static_cast<int32_t>(mode);
+    return input;
+}
+
+static bool compareGpuMacWithCpu(
+    const char* name,
+    const std::vector<float>& posterior,
+    int rows,
+    int cols,
+    uint64_t stride,
+    float mact,
+    FwbwMacMode mode
+) {
+    FwbwMacInput cpuInput = makeMacInput(posterior, rows, cols, mact, mode, nullptr, nullptr);
+    cpuInput.stride = stride;
+    FwbwMacResult cpu;
+    const FwbwMacStatus cpuStatus = computeFwbwMacAlignmentCpu(cpuInput, &cpu);
+
+    FwbwGpuMacResult gpu;
+    const FwbwGpuStatus gpuStatus = runFwbwGpuMacPrototype(makeGpuMacInput(posterior, rows, cols, stride, mact, mode), &gpu);
+    const double scoreDiff = std::abs(static_cast<double>(cpu.score) - static_cast<double>(gpu.score));
+    const double maxDiff = std::abs(static_cast<double>(cpu.posteriorMax) - static_cast<double>(gpu.posteriorMax));
+    const bool pass = cpuStatus == FwbwMacStatus::Ok &&
+                      gpuStatus == FwbwGpuStatus::Ok &&
+                      gpu.status == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+                      scoreDiff <= 1e-5 &&
+                      maxDiff <= 1e-6 &&
+                      cpu.qStart == gpu.qStart &&
+                      cpu.qEnd == gpu.qEnd &&
+                      cpu.tStart == gpu.tStart &&
+                      cpu.tEnd == gpu.tEnd;
+    std::printf("gpu-mac %s mode=%d rows=%d cols=%d stride=%llu cpuScore=%.9g gpuScore=%.9g scoreDiff=%.9g cpuMax=%.9g gpuMax=%.9g qCpu=%d-%d qGpu=%d-%d tCpu=%d-%d tGpu=%d-%d cigarCpu=%s %s\n",
+                name,
+                static_cast<int>(mode),
+                rows,
+                cols,
+                static_cast<unsigned long long>(stride),
+                cpu.score,
+                gpu.score,
+                scoreDiff,
+                cpu.posteriorMax,
+                gpu.posteriorMax,
+                cpu.qStart,
+                cpu.qEnd,
+                gpu.qStart,
+                gpu.qEnd,
+                cpu.tStart,
+                cpu.tEnd,
+                gpu.tStart,
+                gpu.tEnd,
+                cpu.cigar.c_str(),
+                pass ? "PASS" : "FAIL");
+    return pass;
 }
 
 static bool runMacReferenceTests() {
@@ -563,6 +644,56 @@ static bool runMacReferenceTests() {
     invalid.mode = 0;
     status = computeFwbwMacAlignmentCpu(invalid, &result);
     ok = expectMacStatus("unsupported-mode", status, FwbwMacStatus::UnsupportedMode) && ok;
+    return ok;
+}
+
+static bool runGpuMacPrototypeTests() {
+    bool ok = true;
+
+    std::vector<float> diagonal = {
+        0.9f, 0.1f, 0.1f,
+        0.1f, 0.9f, 0.1f,
+        0.1f, 0.1f, 0.9f
+    };
+    ok = compareGpuMacWithCpu("diagonal-local", diagonal, 3, 3, 3, 0.5f, FwbwMacMode::Local) && ok;
+    ok = compareGpuMacWithCpu("diagonal-semiglobal", diagonal, 3, 3, 3, 0.5f, FwbwMacMode::SemiGlobal) && ok;
+
+    std::vector<float> insertion = {
+        0.9f, 0.1f, 0.1f,
+        0.1f, 0.1f, 0.9f
+    };
+    ok = compareGpuMacWithCpu("insertion-local", insertion, 2, 3, 3, 0.5f, FwbwMacMode::Local) && ok;
+
+    std::vector<float> global = {
+        0.9f, 0.1f,
+        0.1f, 0.9f
+    };
+    ok = compareGpuMacWithCpu("global", global, 2, 2, 2, 0.5f, FwbwMacMode::Global) && ok;
+
+    std::vector<float> padded = {
+        0.9f, 0.1f, 0.1f, 7.0f, 7.0f,
+        0.1f, 0.1f, 0.9f
+    };
+    ok = compareGpuMacWithCpu("padded-stride-local", padded, 2, 3, 5, 0.5f, FwbwMacMode::Local) && ok;
+
+    std::vector<float> tie = {0.5f};
+    ok = compareGpuMacWithCpu("stop-match-tie", tie, 1, 1, 1, 0.5f, FwbwMacMode::Local) && ok;
+
+    FwbwGpuMacResult result;
+    FwbwGpuMacInput unsupported = makeGpuMacInput(tie, 1, 1, 1, 0.5f, FwbwMacMode::Local);
+    unsupported.mode = 0;
+    FwbwGpuStatus status = runFwbwGpuMacPrototype(unsupported, &result);
+    ok = expectGpuMacStatus("unsupported-mode", status, FwbwGpuStatus::UnsupportedMode, result) && ok;
+
+    FwbwGpuMacInput tooLarge = makeGpuMacInput(tie, FWBW_GPU_MAC_PROTOTYPE_MAX_ROWS + 1, 1, 1, 0.5f, FwbwMacMode::Local);
+    status = runFwbwGpuMacPrototype(tooLarge, &result);
+    ok = expectGpuMacStatus("too-large-rows", status, FwbwGpuStatus::TooLargeForGpu, result) && ok;
+
+    std::vector<float> nonFinite = {std::numeric_limits<float>::quiet_NaN()};
+    status = runFwbwGpuMacPrototype(makeGpuMacInput(nonFinite, 1, 1, 1, 0.5f, FwbwMacMode::Local), &result);
+    ok = expectGpuMacStatus("nonfinite-posterior", status, FwbwGpuStatus::NumericError, result) && ok;
+
+    std::printf("gpu-mac prototype %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -1113,6 +1244,7 @@ int main(int argc, char** argv) {
     bool batchOnly = false;
     bool modeOnly = false;
     bool macReferenceOnly = false;
+    bool gpuMacOnly = false;
     bool benchmarkOnly = false;
     int benchmarkRepeats = 7;
 
@@ -1122,6 +1254,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--batch") == 0) { batchOnly = true; }
         else if (std::strcmp(argv[i], "--modes") == 0) { modeOnly = true; }
         else if (std::strcmp(argv[i], "--mac-reference") == 0) { macReferenceOnly = true; }
+        else if (std::strcmp(argv[i], "--gpu-mac") == 0) { gpuMacOnly = true; }
         else if (std::strcmp(argv[i], "--benchmark") == 0) { benchmarkOnly = true; }
         else if (std::strcmp(argv[i], "--benchmark-repeat") == 0) { benchmarkRepeats = std::atoi(argValue(i, argc, argv)); }
         else if (std::strcmp(argv[i], "--case") == 0) {
@@ -1134,7 +1267,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--seed") == 0) { seed = static_cast<uint32_t>(std::strtoul(argValue(i, argc, argv), nullptr, 10)); }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--gpu-mac|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -1160,6 +1293,13 @@ int main(int argc, char** argv) {
     if (!isFwbwGpuAvailable()) {
         std::fprintf(stderr, "CUDA GPU unavailable\n");
         return 3;
+    }
+
+    if (all || gpuMacOnly) {
+        ok = runGpuMacPrototypeTests() && ok;
+        if (gpuMacOnly) {
+            return ok ? 0 : 1;
+        }
     }
 
     if (all || batchOnly) {
