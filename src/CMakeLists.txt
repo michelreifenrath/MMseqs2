@@ -289,6 +289,11 @@ if (ENABLE_CUDA)
     target_link_libraries(fwbw_gpu_baseline_test mmseqs-framework version)
 endif ()
 
+if (NOT TARGET fwbw_gpu_baseline_test)
+    add_executable(fwbw_gpu_baseline_test alignment/FwbwGpuTest.cpp)
+    target_link_libraries(fwbw_gpu_baseline_test mmseqs-framework version)
+endif ()
+
 if (NOT FRAMEWORK_ONLY)
     include(MMseqsSetupDerivedTarget)
     add_subdirectory(version)

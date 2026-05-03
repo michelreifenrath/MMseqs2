@@ -1,0 +1,10 @@
+# Small fixed real-protein fixture set for fwbw_gpu_baseline_test --real-data-smoke.
+# Sequences are source windows copied from repository-local examples/QUERY.fasta
+# and examples/DB.fasta. They are embedded in the test binary so the smoke gate
+# can run from any build directory; this file records provenance.
+# pair_id	target_source	target_window	target_sequence	query_source	query_window	query_sequence	note	banded_subset
+short_short_fragment	examples/QUERY.fasta:tr|A7TBS3|A7TBS3_NEMVE	1-57	VCIHTENQNQVSFYPFVLHEISVLIELTLGHLRYRLTDVPPQPNSQPDSATNYVWML	examples/DB.fasta:tr|K7IIA2|K7IIA2_CAEJA	1-61	XVCDTRIVGNDNDRHVIREWQLREAKYENLRHVDSEFLLDIDRAWMYLPIIEEQVDRISAE	short-short-real-fragments	yes
+peptide_tiny	examples/QUERY.fasta:sp|P84927|DMS7_PHYTS	1-31	ALWKDVLKKIGTVALHAGKAALGAVADTISQ	examples/DB.fasta:sp|B3A053|PPK1_KARBO	1-7	DGYTPRL	short-asymmetric-peptides	yes
+release_factor_vs_peptide	examples/QUERY.fasta:tr|H6QJ35|H6QJ35_RICMA	1-96	MRFSDNLAKILDKYENLGNKLSSGIMGDEFVKASKEYAELEDVVAKIKEYNKAKSELEEANNFKLEVGLDNATLEMIEDEIHTLENSLPKLERAVK	examples/QUERY.fasta:sp|P84927|DMS7_PHYTS	1-31	ALWKDVLKKIGTVALHAGKAALGAVADTISQ	medium-short-real	yes
+cd6_vs_nemve_fragment	examples/QUERY.fasta:tr|Q8WWJ3|Q8WWJ3_HUMAN	1-128	MWLFFGITGLLTAALSGHPSPAPPDQLNTSSAESELWEPGERLPVRLTNGSSSCSGTVEVRLEASWEPACGALWDSRAAEAVCRALGCGGAEAASQLAPPTPELPPPPAAGNTSVAANATLAGAPALL	examples/QUERY.fasta:tr|A7TBS3|A7TBS3_NEMVE	1-57	VCIHTENQNQVSFYPFVLHEISVLIELTLGHLRYRLTDVPPQPNSQPDSATNYVWML	asymmetric-real	no
+membrane_vs_ribosomal_low_similarity	examples/QUERY.fasta:tr|E3LIQ8|E3LIQ8_CAERE	1-96	MSSRLFVFILICYATADKIEESDSDGYKLFTWKWEEVDQVYLITVWLLIAALAKILFNLMKPISKWLPDSSLLIIIGLALGWVLHQTTLIGTSLDS	examples/QUERY.fasta:tr|M1IM54|M1IM54_9CREN	1-96	MSQAEQNFMITYARRKSARASCYIKPGNGKVFVNDIPIEIIPIEVVRYKIMEPLVLAGDKITSSIEARIYTQGGGIMGQADAARMALARALVKFTN	difficult-low-similarity-real	yes

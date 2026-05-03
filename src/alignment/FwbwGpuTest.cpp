@@ -86,6 +86,18 @@ struct MatrixStats {
     int argmaxJ = 0;
 };
 
+struct RealProteinPair {
+    const char* id;
+    const char* targetSource;
+    const char* targetWindow;
+    const char* targetSeq;
+    const char* querySource;
+    const char* queryWindow;
+    const char* querySeq;
+    const char* note;
+    bool runBanded;
+};
+
 #ifdef HAVE_CUDA
 template <typename T>
 struct TestDeviceBuffer {
@@ -189,6 +201,57 @@ static std::vector<float> makeScores(int rows, int cols, const std::string& kind
                 v = 0.0f;
             }
             scores[static_cast<size_t>(i) * cols + j] = v;
+        }
+    }
+    return scores;
+}
+
+// Test-local BLOSUM62 table copied from data/blosum62.out. Keeping it here
+// makes --real-data-smoke independent of the current working directory.
+static const char* kRealSmokeBlosumAlphabet = "ACDEFGHIKLMNPQRSTVWYX";
+static const float kRealSmokeBlosum62[21][21] = {
+    { 3.9291f, -0.4085f, -1.7534f, -0.8639f, -2.2101f,  0.1596f, -1.6251f, -1.3218f, -0.7340f, -1.4646f, -0.9353f, -1.5307f, -0.8143f, -0.8040f, -1.4135f,  1.1158f, -0.0454f, -0.1894f, -2.5269f, -1.7640f, -1.0000f },
+    {-0.4085f,  8.5821f, -3.4600f, -3.6125f, -2.3755f, -2.5004f, -2.9878f, -1.2277f, -3.0363f, -1.2775f, -1.4198f, -2.6598f, -2.7952f, -2.9019f, -3.3892f, -0.8750f, -0.8667f, -0.8077f, -2.3041f, -2.4071f, -1.0000f },
+    {-1.7534f, -3.4600f,  5.7742f,  1.5103f, -3.4839f, -1.3135f, -1.1189f, -3.1212f, -0.7018f, -3.6057f, -3.0585f,  1.2717f, -1.4801f, -0.3134f, -1.6058f, -0.2610f, -1.0507f, -3.1426f, -4.2143f, -3.0650f, -1.0000f },
+    {-0.8639f, -3.6125f,  1.5103f,  4.9028f, -3.1924f, -2.1102f, -0.1177f, -3.1944f,  0.7753f, -2.8465f, -1.9980f, -0.2680f, -1.1162f,  1.8546f, -0.1154f, -0.1469f, -0.8633f, -2.4423f, -2.8354f, -2.0205f, -1.0000f },
+    {-2.2101f, -2.3755f, -3.4839f, -3.1924f,  6.0461f, -3.1074f, -1.2342f, -0.1609f, -3.0787f,  0.4148f,  0.0126f, -2.9940f, -3.5973f, -3.1644f, -2.7863f, -2.3690f, -2.1076f, -0.8490f,  0.9176f,  2.9391f, -1.0000f },
+    { 0.1596f, -2.5004f, -1.3135f, -2.1102f, -3.1074f,  5.5633f, -2.0409f, -3.7249f, -1.5280f, -3.6270f, -2.6766f, -0.4228f, -2.1335f, -1.7852f, -2.3041f, -0.2925f, -1.5754f, -3.1387f, -2.4915f, -3.0398f, -1.0000f },
+    {-1.6251f, -2.9878f, -1.1189f, -0.1177f, -1.2342f, -2.0409f,  7.5111f, -3.2316f, -0.7210f, -2.7867f, -1.5513f,  0.5785f, -2.1609f,  0.4480f, -0.2499f, -0.8816f, -1.6859f, -3.1175f, -2.3422f,  1.6926f, -1.0000f },
+    {-1.3218f, -1.2277f, -3.1212f, -3.1944f, -0.1609f, -3.7249f, -3.2316f,  3.9985f, -2.6701f,  1.5216f,  1.1268f, -3.2170f, -2.7567f, -2.7696f, -2.9902f, -2.3482f, -0.7176f,  2.5470f, -2.5805f, -1.3314f, -1.0000f },
+    {-0.7340f, -3.0363f, -0.7018f,  0.7753f, -3.0787f, -1.5280f, -0.7210f, -2.6701f,  4.5046f, -2.4468f, -1.3547f, -0.1790f, -1.0136f,  1.2726f,  2.1087f, -0.2034f, -0.6696f, -2.2624f, -2.9564f, -1.8200f, -1.0000f },
+    {-1.4646f, -1.2775f, -3.6057f, -2.8465f,  0.4148f, -3.6270f, -2.7867f,  1.5216f, -2.4468f,  3.8494f,  1.9918f, -3.3789f, -2.8601f, -2.1339f, -2.1546f, -2.4426f, -1.1975f,  0.7884f, -1.6319f, -1.0621f, -1.0000f },
+    {-0.9353f, -1.4198f, -3.0585f, -1.9980f,  0.0126f, -2.6766f, -1.5513f,  1.1268f, -1.3547f,  1.9918f,  5.3926f, -2.1509f, -2.4764f, -0.4210f, -1.3671f, -1.4809f, -0.6663f,  0.6872f, -1.4248f, -0.9949f, -1.0000f },
+    {-1.5307f, -2.6598f,  1.2717f, -0.2680f, -2.9940f, -0.4228f,  0.5785f, -3.2170f, -0.1790f, -3.3789f, -2.1509f,  5.6532f, -2.0004f,  0.0017f, -0.4398f,  0.6009f, -0.0461f, -2.8763f, -3.6959f, -2.0818f, -1.0000f },
+    {-0.8143f, -2.7952f, -1.4801f, -1.1162f, -3.5973f, -2.1335f, -2.1609f, -2.7567f, -1.0136f, -2.8601f, -2.4764f, -2.0004f,  7.3646f, -1.2819f, -2.1086f, -0.8090f, -1.0753f, -2.3487f, -3.6542f, -2.9198f, -1.0000f },
+    {-0.8040f, -2.9019f, -0.3134f,  1.8546f, -3.1644f, -1.7852f,  0.4480f, -2.7696f,  1.2726f, -2.1339f, -0.4210f,  0.0017f, -1.2819f,  5.2851f,  0.9828f, -0.1011f, -0.6753f, -2.1984f, -1.9465f, -1.4211f, -1.0000f },
+    {-1.4135f, -3.3892f, -1.6058f, -0.1154f, -2.7863f, -2.3041f, -0.2499f, -2.9902f,  2.1087f, -2.1546f, -1.3671f, -0.4398f, -2.1086f,  0.9828f,  5.4735f, -0.7648f, -1.1223f, -2.5026f, -2.6794f, -1.6939f, -1.0000f },
+    { 1.1158f, -0.8750f, -0.2610f, -0.1469f, -2.3690f, -0.2925f, -0.8816f, -2.3482f, -0.2034f, -2.4426f, -1.4809f,  0.6009f, -0.8090f, -0.1011f, -0.7648f,  3.8844f,  1.3811f, -1.6462f, -2.7519f, -1.6858f, -1.0000f },
+    {-0.0454f, -0.8667f, -1.0507f, -0.8633f, -2.1076f, -1.5754f, -1.6859f, -0.7176f, -0.6696f, -1.1975f, -0.6663f, -0.0461f, -1.0753f, -0.6753f, -1.1223f,  1.3811f,  4.5453f, -0.0555f, -2.4289f, -1.6060f, -1.0000f },
+    {-0.1894f, -0.8077f, -3.1426f, -2.4423f, -0.8490f, -3.1387f, -3.1175f,  2.5470f, -2.2624f,  0.7884f,  0.6872f, -2.8763f, -2.3487f, -2.1984f, -2.5026f, -1.6462f, -0.0555f,  3.7689f, -2.8343f, -1.2075f, -1.0000f },
+    {-2.5269f, -2.3041f, -4.2143f, -2.8354f,  0.9176f, -2.4915f, -2.3422f, -2.5805f, -2.9564f, -1.6319f, -1.4248f, -3.6959f, -3.6542f, -1.9465f, -2.6794f, -2.7519f, -2.4289f, -2.8343f, 10.5040f,  2.1542f, -1.0000f },
+    {-1.7640f, -2.4071f, -3.0650f, -2.0205f,  2.9391f, -3.0398f,  1.6926f, -1.3314f, -1.8200f, -1.0621f, -0.9949f, -2.0818f, -2.9198f, -1.4211f, -1.6939f, -1.6858f, -1.6060f, -1.2075f,  2.1542f,  6.5950f, -1.0000f },
+    {-1.0000f, -1.0000f, -1.0000f, -1.0000f, -1.0000f, -1.0000f, -1.0000f, -1.0000f, -1.0000f, -1.0000f, -1.0000f, -1.0000f, -1.0000f, -1.0000f, -1.0000f, -1.0000f, -1.0000f, -1.0000f, -1.0000f, -1.0000f, -1.0000f }
+};
+
+static int realSmokeAaIndex(char aa) {
+    for (int i = 0; kRealSmokeBlosumAlphabet[i] != '\0'; ++i) {
+        if (kRealSmokeBlosumAlphabet[i] == aa) {
+            return i;
+        }
+    }
+    return 20;
+}
+
+static float realSmokeBlosumScore(char rowAa, char colAa) {
+    return kRealSmokeBlosum62[realSmokeAaIndex(rowAa)][realSmokeAaIndex(colAa)];
+}
+
+static std::vector<float> makeRealProteinScores(const char* targetSeq, const char* querySeq, int rows, int cols) {
+    std::vector<float> scores(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0.0f);
+    for (int i = 0; i < rows; ++i) {
+        for (int j = 0; j < cols; ++j) {
+            scores[static_cast<size_t>(i) * static_cast<size_t>(cols) + static_cast<size_t>(j)] =
+                realSmokeBlosumScore(targetSeq[i], querySeq[j]);
         }
     }
     return scores;
@@ -1800,6 +1863,198 @@ static bool runDiagonalBandTests() {
     return ok;
 }
 
+static FwbwGpuDiagonalBand makeRealSmokeBand(int rows, int cols) {
+    const int longer = std::max(rows, cols);
+    const int radius = std::max(2, std::min(8, longer / 16));
+    return makeDiagonalBand(FwbwGpuDiagonalBandMode::Single, 0, radius, -80.0f);
+}
+
+static bool runRealDataSmokeTests() {
+    static const RealProteinPair pairs[] = {
+        {
+            "short_short_fragment",
+            "examples/QUERY.fasta:tr|A7TBS3|A7TBS3_NEMVE",
+            "1-57",
+            "VCIHTENQNQVSFYPFVLHEISVLIELTLGHLRYRLTDVPPQPNSQPDSATNYVWML",
+            "examples/DB.fasta:tr|K7IIA2|K7IIA2_CAEJA",
+            "1-61",
+            "XVCDTRIVGNDNDRHVIREWQLREAKYENLRHVDSEFLLDIDRAWMYLPIIEEQVDRISAE",
+            "short-short-real-fragments",
+            true
+        },
+        {
+            "peptide_tiny",
+            "examples/QUERY.fasta:sp|P84927|DMS7_PHYTS",
+            "1-31",
+            "ALWKDVLKKIGTVALHAGKAALGAVADTISQ",
+            "examples/DB.fasta:sp|B3A053|PPK1_KARBO",
+            "1-7",
+            "DGYTPRL",
+            "short-asymmetric-peptides",
+            true
+        },
+        {
+            "release_factor_vs_peptide",
+            "examples/QUERY.fasta:tr|H6QJ35|H6QJ35_RICMA",
+            "1-96",
+            "MRFSDNLAKILDKYENLGNKLSSGIMGDEFVKASKEYAELEDVVAKIKEYNKAKSELEEANNFKLEVGLDNATLEMIEDEIHTLENSLPKLERAVK",
+            "examples/QUERY.fasta:sp|P84927|DMS7_PHYTS",
+            "1-31",
+            "ALWKDVLKKIGTVALHAGKAALGAVADTISQ",
+            "medium-short-real",
+            true
+        },
+        {
+            "cd6_vs_nemve_fragment",
+            "examples/QUERY.fasta:tr|Q8WWJ3|Q8WWJ3_HUMAN",
+            "1-128",
+            "MWLFFGITGLLTAALSGHPSPAPPDQLNTSSAESELWEPGERLPVRLTNGSSSCSGTVEVRLEASWEPACGALWDSRAAEAVCRALGCGGAEAASQLAPPTPELPPPPAAGNTSVAANATLAGAPALL",
+            "examples/QUERY.fasta:tr|A7TBS3|A7TBS3_NEMVE",
+            "1-57",
+            "VCIHTENQNQVSFYPFVLHEISVLIELTLGHLRYRLTDVPPQPNSQPDSATNYVWML",
+            "asymmetric-real",
+            false
+        },
+        {
+            "membrane_vs_ribosomal_low_similarity",
+            "examples/QUERY.fasta:tr|E3LIQ8|E3LIQ8_CAERE",
+            "1-96",
+            "MSSRLFVFILICYATADKIEESDSDGYKLFTWKWEEVDQVYLITVWLLIAALAKILFNLMKPISKWLPDSSLLIIIGLALGWVLHQTTLIGTSLDS",
+            "examples/QUERY.fasta:tr|M1IM54|M1IM54_9CREN",
+            "1-96",
+            "MSQAEQNFMITYARRKSARASCYIKPGNGKVFVNDIPIEIIPIEVVRYKIMEPLVLAGDKITSSIEARIYTQGGGIMGQADAARMALARALVKFTN",
+            "difficult-low-similarity-real",
+            true
+        }
+    };
+
+    std::printf("real-data-smoke fixture=src/alignment/testdata/fwbw_gpu/real_smoke.tsv scoring=data/blosum62.out-copy pairs=%zu note=small-fixed-per-phase-gate-not-v10\n",
+                sizeof(pairs) / sizeof(pairs[0]));
+
+    ParamsCase pc = makeParams("C");
+    bool ok = true;
+    const bool cudaAvailable = isFwbwGpuAvailable();
+
+    for (size_t p = 0; p < sizeof(pairs) / sizeof(pairs[0]); ++p) {
+        const RealProteinPair& pair = pairs[p];
+        const int rows = static_cast<int>(std::strlen(pair.targetSeq));
+        const int cols = static_cast<int>(std::strlen(pair.querySeq));
+        std::vector<float> raw = makeRealProteinScores(pair.targetSeq, pair.querySeq, rows, cols);
+        std::vector<float> scaled(raw.size(), 0.0f);
+        for (size_t i = 0; i < raw.size(); ++i) {
+            scaled[i] = raw[i] / pc.params.temperature;
+        }
+        CpuOutput cpu = runCpuReference(raw, rows, cols, pc.params);
+        GpuOutput gpu = runGpuBaseline(scaled, rows, cols, pc.params);
+
+        if (!cudaAvailable) {
+            const bool denseUnavailable = gpu.status == FwbwGpuStatus::CudaUnavailable &&
+                                          gpu.result.status == static_cast<int32_t>(FwbwGpuStatus::CudaUnavailable);
+            bool bandUnavailable = true;
+            FwbwGpuDiagonalBandInfo bandInfo = {};
+            bandInfo.fullCells = cellsFor(rows, cols);
+            bandInfo.activeCells = bandInfo.fullCells;
+            bandInfo.activeCellRatio = 1.0;
+            if (pair.runBanded) {
+                FwbwGpuDiagonalBand band = makeRealSmokeBand(rows, cols);
+                bandUnavailable = validateFwbwGpuDiagonalBand(rows, cols, band, &bandInfo) == FwbwGpuStatus::Ok;
+                GpuOutput bandGpu = runGpuBanded(scaled, rows, cols, pc.params, band, nullptr);
+                bandUnavailable = bandUnavailable &&
+                                  bandGpu.status == FwbwGpuStatus::CudaUnavailable &&
+                                  bandGpu.result.status == static_cast<int32_t>(FwbwGpuStatus::CudaUnavailable);
+            }
+            const bool pass = denseUnavailable && bandUnavailable &&
+                              std::isfinite(cpu.maxP);
+            std::printf("real-data-smoke %s pair=%s rows=%d cols=%d maxAbs=0 maxRel=0 maxPDiff=0 bandActiveRatio=%.6f bandLossMaxP=0 bandLossMeanAbs=0 note=cpu-only-cuda-unavailable fixtureNote=%s sourceTarget=%s:%s sourceQuery=%s:%s\n",
+                        pass ? "PASS" : "FAIL",
+                        pair.id,
+                        rows,
+                        cols,
+                        bandInfo.activeCellRatio,
+                        pair.note,
+                        pair.targetSource,
+                        pair.targetWindow,
+                        pair.querySource,
+                        pair.queryWindow);
+            ok = pass && ok;
+            continue;
+        }
+
+        DiffStats denseDiff = compareMatrices(cpu.prob, gpu.prob, rows, cols);
+        const double denseMaxPDiff = std::abs(static_cast<double>(cpu.maxP) - static_cast<double>(gpu.result.maxP));
+        bool pass = gpu.status == FwbwGpuStatus::Ok &&
+                    gpu.result.status == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+                    denseDiff.nanCount == 0 && denseDiff.infCount == 0 &&
+                    denseDiff.maxAbs <= kAbsTolerance &&
+                    denseDiff.maxRel <= kRelTolerance &&
+                    denseMaxPDiff <= kMaxPDiffTolerance;
+
+        double bandMaxAbs = 0.0;
+        double bandMaxRel = 0.0;
+        double bandMaxPDiff = 0.0;
+        double bandLossMaxP = 0.0;
+        double bandLossMeanAbs = 0.0;
+        double bandActiveRatio = 1.0;
+        const char* bandNote = pair.runBanded ? "banded-subset" : "dense-only";
+        if (pair.runBanded) {
+            FwbwGpuDiagonalBand rawBand = makeRealSmokeBand(rows, cols);
+            FwbwGpuDiagonalBand scaledBand = rawBand;
+            scaledBand.outsideScore = rawBand.outsideScore / pc.params.temperature;
+            FwbwGpuDiagonalBandInfo cpuBandInfo = {};
+            FwbwGpuDiagonalBandInfo gpuBandInfo = {};
+            CpuOutput cpuBand = runCpuBandedReference(raw, rows, cols, pc.params, rawBand, &cpuBandInfo);
+            GpuOutput gpuBand = runGpuBanded(scaled, rows, cols, pc.params, scaledBand, &gpuBandInfo);
+            DiffStats bandDiff = compareMatrices(cpuBand.prob, gpuBand.prob, rows, cols);
+            DiffStats qualityDiff = compareMatrices(cpu.prob, cpuBand.prob, rows, cols);
+            bandMaxAbs = bandDiff.maxAbs;
+            bandMaxRel = bandDiff.maxRel;
+            bandMaxPDiff = std::abs(static_cast<double>(cpuBand.maxP) - static_cast<double>(gpuBand.result.maxP));
+            bandLossMaxP = std::abs(static_cast<double>(cpu.maxP) - static_cast<double>(cpuBand.maxP));
+            bandLossMeanAbs = qualityDiff.meanAbs;
+            bandActiveRatio = gpuBandInfo.activeCellRatio;
+            const bool bandPass = gpuBand.status == FwbwGpuStatus::Ok &&
+                                  gpuBand.result.status == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+                                  cpuBandInfo.fullCells == gpuBandInfo.fullCells &&
+                                  cpuBandInfo.activeCells == gpuBandInfo.activeCells &&
+                                  bandDiff.nanCount == 0 && bandDiff.infCount == 0 &&
+                                  bandDiff.maxAbs <= kAbsTolerance &&
+                                  bandDiff.maxRel <= kRelTolerance &&
+                                  bandMaxPDiff <= kMaxPDiffTolerance &&
+                                  qualityDiff.nanCount == 0 && qualityDiff.infCount == 0 &&
+                                  std::isfinite(bandLossMaxP) && std::isfinite(bandLossMeanAbs);
+            pass = bandPass && pass;
+        }
+
+        std::printf("real-data-smoke %s pair=%s rows=%d cols=%d maxAbs=%.9g maxRel=%.9g maxPDiff=%.9g bandMaxAbs=%.9g bandMaxRel=%.9g bandMaxPDiff=%.9g bandActiveRatio=%.6f bandLossMaxP=%.9g bandLossMeanAbs=%.9g note=%s fixtureNote=%s sourceTarget=%s:%s sourceQuery=%s:%s\n",
+                    pass ? "PASS" : "FAIL",
+                    pair.id,
+                    rows,
+                    cols,
+                    denseDiff.maxAbs,
+                    denseDiff.maxRel,
+                    denseMaxPDiff,
+                    bandMaxAbs,
+                    bandMaxRel,
+                    bandMaxPDiff,
+                    bandActiveRatio,
+                    bandLossMaxP,
+                    bandLossMeanAbs,
+                    bandNote,
+                    pair.note,
+                    pair.targetSource,
+                    pair.targetWindow,
+                    pair.querySource,
+                    pair.queryWindow);
+        if (!pass) {
+            printLimitedCellDiffs(cpu.prob, gpu.prob, rows, cols);
+        }
+        ok = pass && ok;
+    }
+
+    std::printf("real-data-smoke tests %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool runMacReferenceTests() {
     bool ok = true;
 
@@ -2765,6 +3020,7 @@ int main(int argc, char** argv) {
     bool structureScoreOnly = false;
     bool structureOnTheFlyOnly = false;
     bool diagonalBandOnly = false;
+    bool realDataSmokeOnly = false;
     bool gpuMacOnly = false;
     bool gpuMacTraceOnly = false;
     bool benchmarkOnly = false;
@@ -2782,6 +3038,8 @@ int main(int argc, char** argv) {
                  std::strcmp(argv[i], "--structure-score-onthefly") == 0) { structureOnTheFlyOnly = true; }
         else if (std::strcmp(argv[i], "--diagonal-band") == 0 ||
                  std::strcmp(argv[i], "--banding") == 0) { diagonalBandOnly = true; }
+        else if (std::strcmp(argv[i], "--real-data-smoke") == 0 ||
+                 std::strcmp(argv[i], "--real-smoke") == 0) { realDataSmokeOnly = true; }
         else if (std::strcmp(argv[i], "--gpu-mac") == 0) { gpuMacOnly = true; }
         else if (std::strcmp(argv[i], "--gpu-mac-trace") == 0) { gpuMacTraceOnly = true; }
         else if (std::strcmp(argv[i], "--benchmark") == 0) { benchmarkOnly = true; }
@@ -2796,7 +3054,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--seed") == 0) { seed = static_cast<uint32_t>(std::strtoul(argValue(i, argc, argv), nullptr, 10)); }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--structure-score|--structure-on-the-fly|--diagonal-band|--banding|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--structure-score|--structure-on-the-fly|--diagonal-band|--banding|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -2824,6 +3082,11 @@ int main(int argc, char** argv) {
         if (tracePackOnly) {
             return ok ? 0 : 1;
         }
+    }
+
+    if (realDataSmokeOnly) {
+        ok = runRealDataSmokeTests() && ok;
+        return ok ? 0 : 1;
     }
 
     if (!isFwbwGpuAvailable()) {
