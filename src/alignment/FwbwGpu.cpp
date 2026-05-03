@@ -27,10 +27,10 @@ static const uint64_t FWBW_GPU_DEFAULT_MAX_SCRATCH_BYTES = 512ULL * 1024ULL * 10
 static const int FWBW_GPU_MAC_MODE_LOCAL = 1;
 static const int FWBW_GPU_MAC_MODE_SEMIGLOBAL = 2;
 static const int FWBW_GPU_MAC_MODE_GLOBAL = 3;
-static const uint8_t FWBW_GPU_MAC_STOP = 0;
-static const uint8_t FWBW_GPU_MAC_M = 1;
-static const uint8_t FWBW_GPU_MAC_I = 2;
-static const uint8_t FWBW_GPU_MAC_D = 3;
+static const uint8_t FWBW_GPU_MAC_STOP = FWBW_GPU_MAC_TRACE_CODE_STOP;
+static const uint8_t FWBW_GPU_MAC_M = FWBW_GPU_MAC_TRACE_CODE_M;
+static const uint8_t FWBW_GPU_MAC_I = FWBW_GPU_MAC_TRACE_CODE_I;
+static const uint8_t FWBW_GPU_MAC_D = FWBW_GPU_MAC_TRACE_CODE_D;
 
 bool isSupportedSimdWidth(int width) {
     return width == 0 || width == 4 || width == 8 || width == 16;
@@ -62,6 +62,15 @@ bool checkedMul(uint64_t lhs, uint64_t rhs, uint64_t& out) {
     }
     out = lhs * rhs;
     return true;
+}
+
+uint64_t macTrace2BitByteCount(uint64_t cellCount) {
+    return (cellCount / FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE) +
+           (cellCount % FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE == 0 ? 0ULL : 1ULL);
+}
+
+bool isValidMacTraceCode(uint8_t code) {
+    return code <= FWBW_GPU_MAC_TRACE_CODE_D;
 }
 
 FwbwGpuLimits normalizeLimits(const FwbwGpuLimits& limits) {
@@ -553,8 +562,106 @@ const char* fwbwGpuStatusMessage(FwbwGpuStatus status) {
         case FwbwGpuStatus::NumericError: return "numeric error in FwBw GPU baseline";
         case FwbwGpuStatus::KernelLaunchFailed: return "CUDA kernel or copy failed";
         case FwbwGpuStatus::InternalError: return "internal FwBw GPU error";
+        case FwbwGpuStatus::BufferTooSmall: return "caller output buffer too small";
     }
     return "unknown FwBw GPU status";
+}
+
+FwbwGpuStatus getFwbwGpuMacTrace2BitInfo(
+    uint64_t cellCount,
+    FwbwGpuMacTrace2BitInfo* outputInfo
+) {
+    if (outputInfo == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    outputInfo->cellCount = cellCount;
+    outputInfo->byteCount = macTrace2BitByteCount(cellCount);
+    outputInfo->bitsPerCell = FWBW_GPU_MAC_TRACE_2BIT_BITS_PER_CELL;
+    outputInfo->cellsPerByte = FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE;
+    outputInfo->paddingCode = FWBW_GPU_MAC_TRACE_CODE_STOP;
+    for (size_t i = 0; i < sizeof(outputInfo->reserved); ++i) {
+        outputInfo->reserved[i] = 0;
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus packFwbwGpuMacTrace2Bit(
+    const uint8_t* denseTraceRowMajor,
+    uint64_t cellCount,
+    uint8_t* packedTrace,
+    uint64_t packedCapacity,
+    uint64_t* packedBytesWritten
+) {
+    const uint64_t requiredBytes = macTrace2BitByteCount(cellCount);
+    if (packedBytesWritten != nullptr) {
+        *packedBytesWritten = requiredBytes;
+    }
+    if (cellCount == 0) {
+        return FwbwGpuStatus::Ok;
+    }
+    if (denseTraceRowMajor == nullptr || packedTrace == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (packedCapacity < requiredBytes) {
+        return FwbwGpuStatus::BufferTooSmall;
+    }
+    for (uint64_t i = 0; i < requiredBytes; ++i) {
+        packedTrace[i] = 0;
+    }
+    for (uint64_t cell = 0; cell < cellCount; ++cell) {
+        const uint8_t code = denseTraceRowMajor[cell];
+        if (!isValidMacTraceCode(code)) {
+            return FwbwGpuStatus::UnsupportedMode;
+        }
+        const uint64_t byteIndex = cell / FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE;
+        const uint32_t bitShift = static_cast<uint32_t>((cell % FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE) *
+                                                        FWBW_GPU_MAC_TRACE_2BIT_BITS_PER_CELL);
+        packedTrace[byteIndex] = static_cast<uint8_t>(packedTrace[byteIndex] | static_cast<uint8_t>(code << bitShift));
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus unpackFwbwGpuMacTrace2Bit(
+    const uint8_t* packedTrace,
+    uint64_t packedByteCount,
+    uint64_t cellCount,
+    uint8_t* denseTraceRowMajor,
+    uint64_t denseCapacity,
+    uint64_t* denseBytesWritten
+) {
+    const uint64_t requiredBytes = macTrace2BitByteCount(cellCount);
+    if (denseBytesWritten != nullptr) {
+        *denseBytesWritten = cellCount;
+    }
+    if (cellCount == 0) {
+        return FwbwGpuStatus::Ok;
+    }
+    if (packedTrace == nullptr || denseTraceRowMajor == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (packedByteCount < requiredBytes) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (denseCapacity < cellCount) {
+        return FwbwGpuStatus::BufferTooSmall;
+    }
+
+    const uint64_t remainder = cellCount % FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE;
+    if (remainder != 0) {
+        const uint32_t usedBits = static_cast<uint32_t>(remainder * FWBW_GPU_MAC_TRACE_2BIT_BITS_PER_CELL);
+        const uint8_t paddingMask = static_cast<uint8_t>(0xFFU << usedBits);
+        if ((packedTrace[requiredBytes - 1ULL] & paddingMask) != 0) {
+            return FwbwGpuStatus::InvalidInput;
+        }
+    }
+
+    for (uint64_t cell = 0; cell < cellCount; ++cell) {
+        const uint64_t byteIndex = cell / FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE;
+        const uint32_t bitShift = static_cast<uint32_t>((cell % FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE) *
+                                                        FWBW_GPU_MAC_TRACE_2BIT_BITS_PER_CELL);
+        denseTraceRowMajor[cell] = static_cast<uint8_t>((packedTrace[byteIndex] >> bitShift) & 0x03U);
+    }
+    return FwbwGpuStatus::Ok;
 }
 
 const char* fwbwGpuBucketName(FwbwGpuBucket bucket) {

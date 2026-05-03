@@ -495,6 +495,16 @@ static bool expectEntryStatus(
     return pass;
 }
 
+static bool expectTracePackStatus(const char* name, FwbwGpuStatus got, FwbwGpuStatus expected) {
+    const bool pass = got == expected;
+    std::printf("trace-pack %s status=%d(%s) expected=%d(%s) %s\n",
+                name,
+                static_cast<int>(got), fwbwGpuStatusMessage(got),
+                static_cast<int>(expected), fwbwGpuStatusMessage(expected),
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 static FwbwMacInput makeMacInput(
     const std::vector<float>& posterior,
     int rows,
@@ -636,6 +646,148 @@ static bool compareGpuMacTracebackWithCpu(
                 gpu.cigarOverflow,
                 pass ? "PASS" : "FAIL");
     return pass;
+}
+
+static bool expectTraceRoundtrip(const char* name, const std::vector<uint8_t>& dense) {
+    FwbwGpuMacTrace2BitInfo info;
+    FwbwGpuStatus status = getFwbwGpuMacTrace2BitInfo(dense.size(), &info);
+    bool ok = expectTracePackStatus(name, status, FwbwGpuStatus::Ok);
+    if (status != FwbwGpuStatus::Ok) {
+        return false;
+    }
+
+    std::vector<uint8_t> packed(static_cast<size_t>(info.byteCount), 0xFFU);
+    uint64_t packedWritten = 0;
+    status = packFwbwGpuMacTrace2Bit(
+        dense.empty() ? nullptr : dense.data(),
+        dense.size(),
+        packed.empty() ? nullptr : packed.data(),
+        packed.size(),
+        &packedWritten
+    );
+    ok = expectTracePackStatus(name, status, FwbwGpuStatus::Ok) && ok;
+    ok = (packedWritten == info.byteCount) && ok;
+
+    std::vector<uint8_t> unpacked(dense.size(), 0xFFU);
+    uint64_t denseWritten = 0;
+    status = unpackFwbwGpuMacTrace2Bit(
+        packed.empty() ? nullptr : packed.data(),
+        packed.size(),
+        dense.size(),
+        unpacked.empty() ? nullptr : unpacked.data(),
+        unpacked.size(),
+        &denseWritten
+    );
+    ok = expectTracePackStatus(name, status, FwbwGpuStatus::Ok) && ok;
+    ok = (denseWritten == dense.size()) && ok;
+    ok = (unpacked == dense) && ok;
+    std::printf("trace-pack roundtrip %s cells=%zu bytes=%llu %s\n",
+                name,
+                dense.size(),
+                static_cast<unsigned long long>(info.byteCount),
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static bool runTracePackTests() {
+    bool ok = true;
+
+    FwbwGpuMacTrace2BitInfo info;
+    FwbwGpuStatus status = getFwbwGpuMacTrace2BitInfo(5, &info);
+    bool pass = status == FwbwGpuStatus::Ok &&
+                info.cellCount == 5 &&
+                info.byteCount == 2 &&
+                info.bitsPerCell == FWBW_GPU_MAC_TRACE_2BIT_BITS_PER_CELL &&
+                info.cellsPerByte == FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE &&
+                info.paddingCode == FWBW_GPU_MAC_TRACE_CODE_STOP;
+    std::printf("trace-pack layout cells=%llu bytes=%llu bits=%u cellsPerByte=%u padding=%u %s\n",
+                static_cast<unsigned long long>(info.cellCount),
+                static_cast<unsigned long long>(info.byteCount),
+                info.bitsPerCell,
+                info.cellsPerByte,
+                static_cast<unsigned>(info.paddingCode),
+                pass ? "PASS" : "FAIL");
+    ok = pass && ok;
+    ok = expectTracePackStatus("layout-null-output", getFwbwGpuMacTrace2BitInfo(1, nullptr), FwbwGpuStatus::InvalidInput) && ok;
+
+    const std::vector<uint8_t> base = {
+        FWBW_GPU_MAC_TRACE_CODE_STOP,
+        FWBW_GPU_MAC_TRACE_CODE_M,
+        FWBW_GPU_MAC_TRACE_CODE_I,
+        FWBW_GPU_MAC_TRACE_CODE_D
+    };
+    std::vector<uint8_t> packed(2, 0);
+    uint64_t written = 0;
+    status = packFwbwGpuMacTrace2Bit(base.data(), base.size(), packed.data(), packed.size(), &written);
+    pass = status == FwbwGpuStatus::Ok && written == 1 && packed[0] == 0xE4U;
+    std::printf("trace-pack explicit-byte packed=0x%02x written=%llu %s\n",
+                static_cast<unsigned>(packed[0]),
+                static_cast<unsigned long long>(written),
+                pass ? "PASS" : "FAIL");
+    ok = pass && ok;
+
+    ok = expectTraceRoundtrip("len0", std::vector<uint8_t>()) && ok;
+    ok = expectTraceRoundtrip("len1", std::vector<uint8_t>(base.begin(), base.begin() + 1)) && ok;
+    ok = expectTraceRoundtrip("len2", std::vector<uint8_t>(base.begin(), base.begin() + 2)) && ok;
+    ok = expectTraceRoundtrip("len3", std::vector<uint8_t>(base.begin(), base.begin() + 3)) && ok;
+    ok = expectTraceRoundtrip("len4", base) && ok;
+
+    std::vector<uint8_t> len5 = base;
+    len5.push_back(FWBW_GPU_MAC_TRACE_CODE_M);
+    ok = expectTraceRoundtrip("len5", len5) && ok;
+
+    std::vector<uint8_t> strideLike;
+    for (int row = 0; row < 2; ++row) {
+        for (int col = 0; col < 5; ++col) {
+            strideLike.push_back(static_cast<uint8_t>((row + col) % 4));
+        }
+    }
+    ok = expectTraceRoundtrip("row-major-2x5-stride-like", strideLike) && ok;
+
+    std::vector<uint8_t> invalidDense = base;
+    invalidDense[2] = 4;
+    status = packFwbwGpuMacTrace2Bit(invalidDense.data(), invalidDense.size(), packed.data(), packed.size(), &written);
+    ok = expectTracePackStatus("invalid-dense-code", status, FwbwGpuStatus::UnsupportedMode) && ok;
+
+    status = packFwbwGpuMacTrace2Bit(base.data(), base.size(), packed.data(), 0, &written);
+    pass = status == FwbwGpuStatus::BufferTooSmall && written == 1;
+    std::printf("trace-pack pack-small-buffer required=%llu %s\n",
+                static_cast<unsigned long long>(written),
+                pass ? "PASS" : "FAIL");
+    ok = pass && ok;
+
+    status = packFwbwGpuMacTrace2Bit(base.data(), base.size(), nullptr, 1, &written);
+    ok = expectTracePackStatus("pack-null-output", status, FwbwGpuStatus::InvalidInput) && ok;
+    status = packFwbwGpuMacTrace2Bit(nullptr, base.size(), packed.data(), packed.size(), &written);
+    ok = expectTracePackStatus("pack-null-input", status, FwbwGpuStatus::InvalidInput) && ok;
+    status = packFwbwGpuMacTrace2Bit(nullptr, 0, nullptr, 0, &written);
+    pass = status == FwbwGpuStatus::Ok && written == 0;
+    std::printf("trace-pack zero-null-buffers written=%llu %s\n",
+                static_cast<unsigned long long>(written),
+                pass ? "PASS" : "FAIL");
+    ok = pass && ok;
+
+    uint8_t onePacked = 0x04U;
+    uint8_t oneDense = 0;
+    status = unpackFwbwGpuMacTrace2Bit(&onePacked, 1, 1, &oneDense, 1, nullptr);
+    ok = expectTracePackStatus("unpack-nonzero-padding", status, FwbwGpuStatus::InvalidInput) && ok;
+
+    uint8_t unpacked[4] = {};
+    status = unpackFwbwGpuMacTrace2Bit(packed.data(), 0, base.size(), unpacked, sizeof(unpacked), nullptr);
+    ok = expectTracePackStatus("unpack-small-input", status, FwbwGpuStatus::InvalidInput) && ok;
+    status = unpackFwbwGpuMacTrace2Bit(packed.data(), 1, base.size(), unpacked, 3, &written);
+    pass = status == FwbwGpuStatus::BufferTooSmall && written == base.size();
+    std::printf("trace-pack unpack-small-output required=%llu %s\n",
+                static_cast<unsigned long long>(written),
+                pass ? "PASS" : "FAIL");
+    ok = pass && ok;
+    status = unpackFwbwGpuMacTrace2Bit(nullptr, 1, base.size(), unpacked, sizeof(unpacked), nullptr);
+    ok = expectTracePackStatus("unpack-null-input", status, FwbwGpuStatus::InvalidInput) && ok;
+    status = unpackFwbwGpuMacTrace2Bit(packed.data(), 1, base.size(), nullptr, sizeof(unpacked), nullptr);
+    ok = expectTracePackStatus("unpack-null-output", status, FwbwGpuStatus::InvalidInput) && ok;
+
+    std::printf("trace-pack tests %s\n", ok ? "PASS" : "FAIL");
+    return ok;
 }
 
 static bool runMacReferenceTests() {
@@ -1391,6 +1543,7 @@ int main(int argc, char** argv) {
     bool batchOnly = false;
     bool modeOnly = false;
     bool macReferenceOnly = false;
+    bool tracePackOnly = false;
     bool gpuMacOnly = false;
     bool gpuMacTraceOnly = false;
     bool benchmarkOnly = false;
@@ -1402,6 +1555,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--batch") == 0) { batchOnly = true; }
         else if (std::strcmp(argv[i], "--modes") == 0) { modeOnly = true; }
         else if (std::strcmp(argv[i], "--mac-reference") == 0) { macReferenceOnly = true; }
+        else if (std::strcmp(argv[i], "--trace-pack") == 0) { tracePackOnly = true; }
         else if (std::strcmp(argv[i], "--gpu-mac") == 0) { gpuMacOnly = true; }
         else if (std::strcmp(argv[i], "--gpu-mac-trace") == 0) { gpuMacTraceOnly = true; }
         else if (std::strcmp(argv[i], "--benchmark") == 0) { benchmarkOnly = true; }
@@ -1416,7 +1570,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--seed") == 0) { seed = static_cast<uint32_t>(std::strtoul(argValue(i, argc, argv), nullptr, 10)); }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -1435,6 +1589,13 @@ int main(int argc, char** argv) {
     if (all || macReferenceOnly) {
         ok = runMacReferenceTests() && ok;
         if (macReferenceOnly) {
+            return ok ? 0 : 1;
+        }
+    }
+
+    if (all || tracePackOnly) {
+        ok = runTracePackTests() && ok;
+        if (tracePackOnly) {
             return ok ? 0 : 1;
         }
     }

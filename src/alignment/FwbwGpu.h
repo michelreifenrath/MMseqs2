@@ -56,6 +56,7 @@ enum class FwbwGpuStatus : int32_t {
     NumericError = 6,
     KernelLaunchFailed = 7,
     InternalError = 8,
+    BufferTooSmall = 9,
 
     // Compatibility aliases for the V0 prototype API names.
     UnsupportedBacktrace = UnsupportedMode,
@@ -145,6 +146,22 @@ struct FwbwGpuMacTracebackOutput {
     uint32_t cigarLen;           // Full CIGAR length, even when the host buffer overflows.
     uint32_t cigarWritten;       // Characters written, excluding the trailing NUL.
     int32_t cigarOverflow;       // Non-zero when cigarCapacity was too small.
+};
+
+static const uint8_t FWBW_GPU_MAC_TRACE_CODE_STOP = 0;
+static const uint8_t FWBW_GPU_MAC_TRACE_CODE_M = 1;
+static const uint8_t FWBW_GPU_MAC_TRACE_CODE_I = 2;
+static const uint8_t FWBW_GPU_MAC_TRACE_CODE_D = 3;
+static const uint32_t FWBW_GPU_MAC_TRACE_2BIT_BITS_PER_CELL = 2;
+static const uint32_t FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE = 4;
+
+struct FwbwGpuMacTrace2BitInfo {
+    uint64_t cellCount;
+    uint64_t byteCount;
+    uint32_t bitsPerCell;
+    uint32_t cellsPerByte;
+    uint8_t paddingCode;
+    uint8_t reserved[7];
 };
 
 // V0 GPU baseline for FwBwAligner parity testing.
@@ -250,6 +267,42 @@ FwbwGpuStatus runFwbwGpuMacPrototype(
 FwbwGpuStatus runFwbwGpuMacTracebackPrototype(
     const FwbwGpuMacInput& input,
     FwbwGpuMacTracebackOutput* outputTraceback
+);
+
+// V3.4 host utility for optional MAC trace compression. This does not replace
+// the dense uint8_t trace used by the V3.3 debug/prototype traceback path.
+//
+// Layout:
+// - Dense input values are the MAC trace codes STOP=0, M=1, I=2, D=3.
+// - Cells are packed in row-major order exactly as provided by the caller.
+//   For a trace matrix with stride, pass rows * stride cells when stride cells
+//   must be preserved, or pack only the logical row-major submatrix separately.
+// - Byte n stores cells 4*n + 0..3 in little-bit order:
+//   bits 1:0, 3:2, 5:4, 7:6.
+// - Missing cells in the final byte are padding and must be encoded as STOP=0.
+// - Dense codes above 3 are unsupported; non-zero padding bits are invalid.
+// - Length outputs are optional. On BufferTooSmall they report the required
+//   output length so callers can size and retry.
+FwbwGpuStatus getFwbwGpuMacTrace2BitInfo(
+    uint64_t cellCount,
+    FwbwGpuMacTrace2BitInfo* outputInfo
+);
+
+FwbwGpuStatus packFwbwGpuMacTrace2Bit(
+    const uint8_t* denseTraceRowMajor,
+    uint64_t cellCount,
+    uint8_t* packedTrace,
+    uint64_t packedCapacity,
+    uint64_t* packedBytesWritten
+);
+
+FwbwGpuStatus unpackFwbwGpuMacTrace2Bit(
+    const uint8_t* packedTrace,
+    uint64_t packedByteCount,
+    uint64_t cellCount,
+    uint8_t* denseTraceRowMajor,
+    uint64_t denseCapacity,
+    uint64_t* denseBytesWritten
 );
 
 #endif // FWBW_GPU_H
