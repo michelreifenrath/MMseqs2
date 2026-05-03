@@ -138,6 +138,15 @@ struct FwbwGpuMacResult {
     int32_t tEnd;
 };
 
+struct FwbwGpuMacTracebackOutput {
+    FwbwGpuMacResult result;
+    char* cigar;                 // Optional host buffer for the uncompressed M/I/D CIGAR.
+    uint32_t cigarCapacity;      // Host buffer bytes including room for a trailing NUL.
+    uint32_t cigarLen;           // Full CIGAR length, even when the host buffer overflows.
+    uint32_t cigarWritten;       // Characters written, excluding the trailing NUL.
+    int32_t cigarOverflow;       // Non-zero when cigarCapacity was too small.
+};
+
 // V0 GPU baseline for FwBwAligner parity testing.
 // Supports profile=false and backtrace=0 only.
 // Input scores must be row-major and already divided by temperature,
@@ -232,6 +241,15 @@ FwbwGpuStatus runFwbwGpuBatchWithConfig(
 FwbwGpuStatus runFwbwGpuMacPrototype(
     const FwbwGpuMacInput& input,
     FwbwGpuMacResult* outputResult
+);
+
+// V3.3 debug/prototype MAC traceback path. The GPU kernel still computes the
+// dense MAC-DP trace, then this wrapper copies that uint8_t trace to host and
+// renders an uncompressed M/I/D CIGAR into the caller-owned buffer. This path is
+// explicit, optional, and not used by batch or Auto dispatch.
+FwbwGpuStatus runFwbwGpuMacTracebackPrototype(
+    const FwbwGpuMacInput& input,
+    FwbwGpuMacTracebackOutput* outputTraceback
 );
 
 #endif // FWBW_GPU_H

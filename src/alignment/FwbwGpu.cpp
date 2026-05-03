@@ -27,6 +27,10 @@ static const uint64_t FWBW_GPU_DEFAULT_MAX_SCRATCH_BYTES = 512ULL * 1024ULL * 10
 static const int FWBW_GPU_MAC_MODE_LOCAL = 1;
 static const int FWBW_GPU_MAC_MODE_SEMIGLOBAL = 2;
 static const int FWBW_GPU_MAC_MODE_GLOBAL = 3;
+static const uint8_t FWBW_GPU_MAC_STOP = 0;
+static const uint8_t FWBW_GPU_MAC_M = 1;
+static const uint8_t FWBW_GPU_MAC_I = 2;
+static const uint8_t FWBW_GPU_MAC_D = 3;
 
 bool isSupportedSimdWidth(int width) {
     return width == 0 || width == 4 || width == 8 || width == 16;
@@ -240,6 +244,16 @@ void clearMacResult(FwbwGpuMacResult& result, FwbwGpuStatus status) {
     result.tEnd = -1;
 }
 
+void clearMacTracebackOutput(FwbwGpuMacTracebackOutput& output, FwbwGpuStatus status) {
+    clearMacResult(output.result, status);
+    output.cigarLen = 0;
+    output.cigarWritten = 0;
+    output.cigarOverflow = 0;
+    if (output.cigar != nullptr && output.cigarCapacity > 0) {
+        output.cigar[0] = '\0';
+    }
+}
+
 bool isSupportedMacMode(int32_t mode) {
     return mode == FWBW_GPU_MAC_MODE_LOCAL ||
            mode == FWBW_GPU_MAC_MODE_SEMIGLOBAL ||
@@ -302,6 +316,79 @@ FwbwGpuStatus validateMacInput(const FwbwGpuMacInput& input, uint64_t* posterior
 }
 
 #ifdef HAVE_CUDA
+FwbwGpuStatus renderMacCigarFromTrace(
+    const FwbwGpuMacInput& input,
+    const std::vector<uint8_t>& trace,
+    FwbwGpuMacTracebackOutput& output
+) {
+    const uint64_t traceStride = static_cast<uint64_t>(input.cols) + 1ULL;
+    if (trace.size() != (static_cast<size_t>(input.rows) + 1ULL) * (static_cast<size_t>(input.cols) + 1ULL)) {
+        return FwbwGpuStatus::InternalError;
+    }
+    if (output.cigar == nullptr && output.cigarCapacity > 0) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    int32_t maxI = output.result.tEnd + 1;
+    int32_t maxJ = output.result.qEnd + 1;
+    if (maxI < 0 || maxI > input.rows || maxJ < 0 || maxJ > input.cols) {
+        return FwbwGpuStatus::InternalError;
+    }
+
+    std::vector<char> reversed;
+    reversed.reserve(static_cast<size_t>(input.rows) + static_cast<size_t>(input.cols));
+    int32_t qStart = maxJ;
+    int32_t tStart = maxI;
+    bool exitLoop = false;
+    while (maxI > 0 && maxJ > 0 && !exitLoop) {
+        const uint8_t state = trace[static_cast<size_t>(maxI) * static_cast<size_t>(traceStride) + static_cast<size_t>(maxJ)];
+        switch (state) {
+            case FWBW_GPU_MAC_M:
+                --maxI;
+                --maxJ;
+                qStart = maxJ;
+                tStart = maxI;
+                reversed.push_back('M');
+                break;
+            case FWBW_GPU_MAC_I:
+                --maxJ;
+                reversed.push_back('I');
+                break;
+            case FWBW_GPU_MAC_D:
+                --maxI;
+                reversed.push_back('D');
+                break;
+            case FWBW_GPU_MAC_STOP:
+                exitLoop = true;
+                break;
+            default:
+                return FwbwGpuStatus::InternalError;
+        }
+    }
+    while (!reversed.empty() && reversed.back() != 'M') {
+        reversed.pop_back();
+    }
+
+    output.result.qStart = qStart;
+    output.result.tStart = tStart;
+    output.cigarLen = static_cast<uint32_t>(reversed.size());
+    output.cigarWritten = 0;
+    output.cigarOverflow = 0;
+    if (output.cigarCapacity == 0 || output.cigar == nullptr) {
+        output.cigarOverflow = output.cigarLen > 0 ? 1 : 0;
+        return FwbwGpuStatus::Ok;
+    }
+
+    const uint32_t writable = output.cigarCapacity - 1;
+    output.cigarWritten = std::min(output.cigarLen, writable);
+    output.cigarOverflow = output.cigarWritten < output.cigarLen ? 1 : 0;
+    for (uint32_t k = 0; k < output.cigarWritten; ++k) {
+        output.cigar[k] = reversed[static_cast<size_t>(output.cigarLen - 1U - k)];
+    }
+    output.cigar[output.cigarWritten] = '\0';
+    return FwbwGpuStatus::Ok;
+}
+
 FwbwGpuStatus mapCudaError(cudaError_t err) {
     if (err == cudaSuccess) {
         return FwbwGpuStatus::Ok;
@@ -380,6 +467,74 @@ FwbwGpuStatus aggregateResultStatus(const FwbwGpuResult* results, int numPairs) 
         if (status != FwbwGpuStatus::Ok) {
             return status;
         }
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus runMacPrototypeOnCuda(
+    const FwbwGpuMacInput& input,
+    uint64_t posteriorExtent,
+    uint64_t traceCells,
+    FwbwGpuMacResult& outputResult,
+    std::vector<uint8_t>* outputTrace
+) {
+    if (!isFwbwGpuAvailable()) {
+        clearMacResult(outputResult, FwbwGpuStatus::CudaUnavailable);
+        return FwbwGpuStatus::CudaUnavailable;
+    }
+
+    DeviceBuffer<float> dPosterior;
+    DeviceBuffer<float> dPrev;
+    DeviceBuffer<float> dCurr;
+    DeviceBuffer<uint8_t> dTrace;
+    DeviceBuffer<FwbwGpuMacResult> dResult;
+
+    FwbwGpuStatus status = dPosterior.allocate(posteriorExtent);
+    if (status == FwbwGpuStatus::Ok) { status = dPrev.allocate(static_cast<uint64_t>(input.cols) + 1ULL); }
+    if (status == FwbwGpuStatus::Ok) { status = dCurr.allocate(static_cast<uint64_t>(input.cols) + 1ULL); }
+    if (status == FwbwGpuStatus::Ok) { status = dTrace.allocate(traceCells); }
+    if (status == FwbwGpuStatus::Ok) { status = dResult.allocate(1); }
+    if (status != FwbwGpuStatus::Ok) {
+        clearMacResult(outputResult, status);
+        return status;
+    }
+
+    cudaError_t err = cudaMemcpy(
+        dPosterior.data(),
+        input.posterior,
+        static_cast<size_t>(posteriorExtent) * sizeof(float),
+        cudaMemcpyHostToDevice
+    );
+    if (err != cudaSuccess) {
+        status = mapCudaError(err);
+        clearMacResult(outputResult, status);
+        return status;
+    }
+
+    status = launchFwbwGpuMacPrototypeKernel(input, dPosterior.data(), dPrev.data(), dCurr.data(), dTrace.data(), dResult.data());
+    if (status != FwbwGpuStatus::Ok) {
+        clearMacResult(outputResult, status);
+        return status;
+    }
+
+    err = cudaMemcpy(&outputResult, dResult.data(), sizeof(FwbwGpuMacResult), cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) {
+        status = mapCudaError(err);
+        clearMacResult(outputResult, status);
+        return status;
+    }
+
+    status = static_cast<FwbwGpuStatus>(outputResult.status);
+    if (status != FwbwGpuStatus::Ok || outputTrace == nullptr) {
+        return status;
+    }
+
+    outputTrace->assign(static_cast<size_t>(traceCells), 0);
+    err = cudaMemcpy(outputTrace->data(), dTrace.data(), static_cast<size_t>(traceCells) * sizeof(uint8_t), cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) {
+        status = mapCudaError(err);
+        clearMacResult(outputResult, status);
+        return status;
     }
     return FwbwGpuStatus::Ok;
 }
@@ -966,52 +1121,46 @@ FwbwGpuStatus runFwbwGpuMacPrototype(
     clearMacResult(*outputResult, FwbwGpuStatus::CudaUnavailable);
     return FwbwGpuStatus::CudaUnavailable;
 #else
-    if (!isFwbwGpuAvailable()) {
-        clearMacResult(*outputResult, FwbwGpuStatus::CudaUnavailable);
-        return FwbwGpuStatus::CudaUnavailable;
+    return runMacPrototypeOnCuda(input, posteriorExtent, traceCells, *outputResult, nullptr);
+#endif
+}
+
+FwbwGpuStatus runFwbwGpuMacTracebackPrototype(
+    const FwbwGpuMacInput& input,
+    FwbwGpuMacTracebackOutput* outputTraceback
+) {
+    if (outputTraceback == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    clearMacTracebackOutput(*outputTraceback, FwbwGpuStatus::InvalidInput);
+    if (outputTraceback->cigar == nullptr && outputTraceback->cigarCapacity > 0) {
+        return FwbwGpuStatus::InvalidInput;
     }
 
-    DeviceBuffer<float> dPosterior;
-    DeviceBuffer<float> dPrev;
-    DeviceBuffer<float> dCurr;
-    DeviceBuffer<uint8_t> dTrace;
-    DeviceBuffer<FwbwGpuMacResult> dResult;
-
-    status = dPosterior.allocate(posteriorExtent);
-    if (status == FwbwGpuStatus::Ok) { status = dPrev.allocate(static_cast<uint64_t>(input.cols) + 1ULL); }
-    if (status == FwbwGpuStatus::Ok) { status = dCurr.allocate(static_cast<uint64_t>(input.cols) + 1ULL); }
-    if (status == FwbwGpuStatus::Ok) { status = dTrace.allocate(traceCells); }
-    if (status == FwbwGpuStatus::Ok) { status = dResult.allocate(1); }
+    uint64_t posteriorExtent = 0;
+    uint64_t traceCells = 0;
+    FwbwGpuStatus status = validateMacInput(input, &posteriorExtent, &traceCells);
     if (status != FwbwGpuStatus::Ok) {
-        clearMacResult(*outputResult, status);
+        clearMacTracebackOutput(*outputTraceback, status);
         return status;
     }
 
-    cudaError_t err = cudaMemcpy(
-        dPosterior.data(),
-        input.posterior,
-        static_cast<size_t>(posteriorExtent) * sizeof(float),
-        cudaMemcpyHostToDevice
-    );
-    if (err != cudaSuccess) {
-        status = mapCudaError(err);
-        clearMacResult(*outputResult, status);
-        return status;
-    }
-
-    status = launchFwbwGpuMacPrototypeKernel(input, dPosterior.data(), dPrev.data(), dCurr.data(), dTrace.data(), dResult.data());
+#ifndef HAVE_CUDA
+    clearMacTracebackOutput(*outputTraceback, FwbwGpuStatus::CudaUnavailable);
+    return FwbwGpuStatus::CudaUnavailable;
+#else
+    std::vector<uint8_t> trace;
+    status = runMacPrototypeOnCuda(input, posteriorExtent, traceCells, outputTraceback->result, &trace);
     if (status != FwbwGpuStatus::Ok) {
-        clearMacResult(*outputResult, status);
+        clearMacTracebackOutput(*outputTraceback, status);
         return status;
     }
-
-    err = cudaMemcpy(outputResult, dResult.data(), sizeof(FwbwGpuMacResult), cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) {
-        status = mapCudaError(err);
-        clearMacResult(*outputResult, status);
+    status = renderMacCigarFromTrace(input, trace, *outputTraceback);
+    if (status != FwbwGpuStatus::Ok) {
+        clearMacTracebackOutput(*outputTraceback, status);
         return status;
     }
-
-    return static_cast<FwbwGpuStatus>(outputResult->status);
+    outputTraceback->result.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    return FwbwGpuStatus::Ok;
 #endif
 }

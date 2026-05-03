@@ -585,6 +585,59 @@ static bool compareGpuMacWithCpu(
     return pass;
 }
 
+static bool compareGpuMacTracebackWithCpu(
+    const char* name,
+    const std::vector<float>& posterior,
+    int rows,
+    int cols,
+    uint64_t stride,
+    float mact,
+    FwbwMacMode mode
+) {
+    FwbwMacInput cpuInput = makeMacInput(posterior, rows, cols, mact, mode, nullptr, nullptr);
+    cpuInput.stride = stride;
+    FwbwMacResult cpu;
+    const FwbwMacStatus cpuStatus = computeFwbwMacAlignmentCpu(cpuInput, &cpu);
+
+    std::vector<char> cigar(static_cast<size_t>(rows) + static_cast<size_t>(cols) + 1U, '\0');
+    FwbwGpuMacTracebackOutput gpu;
+    gpu.cigar = cigar.data();
+    gpu.cigarCapacity = static_cast<uint32_t>(cigar.size());
+    const FwbwGpuStatus gpuStatus = runFwbwGpuMacTracebackPrototype(
+        makeGpuMacInput(posterior, rows, cols, stride, mact, mode),
+        &gpu
+    );
+    const double scoreDiff = std::abs(static_cast<double>(cpu.score) - static_cast<double>(gpu.result.score));
+    const double maxDiff = std::abs(static_cast<double>(cpu.posteriorMax) - static_cast<double>(gpu.result.posteriorMax));
+    const bool pass = cpuStatus == FwbwMacStatus::Ok &&
+                      gpuStatus == FwbwGpuStatus::Ok &&
+                      gpu.result.status == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+                      scoreDiff <= 1e-5 &&
+                      maxDiff <= 1e-6 &&
+                      cpu.qStart == gpu.result.qStart &&
+                      cpu.qEnd == gpu.result.qEnd &&
+                      cpu.tStart == gpu.result.tStart &&
+                      cpu.tEnd == gpu.result.tEnd &&
+                      cpu.cigar == cigar.data() &&
+                      gpu.cigarLen == static_cast<uint32_t>(cpu.cigarLen) &&
+                      gpu.cigarWritten == static_cast<uint32_t>(cpu.cigarLen) &&
+                      gpu.cigarOverflow == 0;
+    std::printf("gpu-mac-trace %s mode=%d rows=%d cols=%d cpuScore=%.9g gpuScore=%.9g cigarCpu=%s cigarGpu=%s len=%u written=%u overflow=%d %s\n",
+                name,
+                static_cast<int>(mode),
+                rows,
+                cols,
+                cpu.score,
+                gpu.result.score,
+                cpu.cigar.c_str(),
+                cigar.data(),
+                gpu.cigarLen,
+                gpu.cigarWritten,
+                gpu.cigarOverflow,
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 static bool runMacReferenceTests() {
     bool ok = true;
 
@@ -694,6 +747,100 @@ static bool runGpuMacPrototypeTests() {
     ok = expectGpuMacStatus("nonfinite-posterior", status, FwbwGpuStatus::NumericError, result) && ok;
 
     std::printf("gpu-mac prototype %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static bool runGpuMacTracebackPrototypeTests() {
+    bool ok = true;
+
+    std::vector<float> diagonal = {
+        0.9f, 0.1f, 0.1f,
+        0.1f, 0.9f, 0.1f,
+        0.1f, 0.1f, 0.9f
+    };
+    ok = compareGpuMacTracebackWithCpu("diagonal-local", diagonal, 3, 3, 3, 0.5f, FwbwMacMode::Local) && ok;
+    ok = compareGpuMacTracebackWithCpu("diagonal-semiglobal", diagonal, 3, 3, 3, 0.5f, FwbwMacMode::SemiGlobal) && ok;
+
+    std::vector<float> insertion = {
+        0.9f, 0.1f, 0.1f,
+        0.1f, 0.1f, 0.9f
+    };
+    ok = compareGpuMacTracebackWithCpu("insertion-local", insertion, 2, 3, 3, 0.5f, FwbwMacMode::Local) && ok;
+
+    std::vector<float> global = {
+        0.9f, 0.1f,
+        0.1f, 0.9f
+    };
+    ok = compareGpuMacTracebackWithCpu("global", global, 2, 2, 2, 0.5f, FwbwMacMode::Global) && ok;
+
+    std::vector<float> padded = {
+        0.9f, 0.1f, 0.1f, 7.0f, 7.0f,
+        0.1f, 0.1f, 0.9f
+    };
+    ok = compareGpuMacTracebackWithCpu("padded-stride-local", padded, 2, 3, 5, 0.5f, FwbwMacMode::Local) && ok;
+
+    std::vector<float> tie = {0.5f};
+    ok = compareGpuMacTracebackWithCpu("stop-match-tie", tie, 1, 1, 1, 0.5f, FwbwMacMode::Local) && ok;
+
+    char smallCigar[3] = {};
+    FwbwGpuMacTracebackOutput smallOutput;
+    smallOutput.cigar = smallCigar;
+    smallOutput.cigarCapacity = sizeof(smallCigar);
+    FwbwGpuStatus status = runFwbwGpuMacTracebackPrototype(
+        makeGpuMacInput(diagonal, 3, 3, 3, 0.5f, FwbwMacMode::Local),
+        &smallOutput
+    );
+    bool pass = status == FwbwGpuStatus::Ok &&
+                smallOutput.result.status == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+                smallOutput.cigarLen == 3 &&
+                smallOutput.cigarWritten == 2 &&
+                smallOutput.cigarOverflow == 1 &&
+                std::strcmp(smallCigar, "MM") == 0;
+    std::printf("gpu-mac-trace overflow-small-buffer len=%u written=%u overflow=%d cigar=%s %s\n",
+                smallOutput.cigarLen,
+                smallOutput.cigarWritten,
+                smallOutput.cigarOverflow,
+                smallCigar,
+                pass ? "PASS" : "FAIL");
+    ok = pass && ok;
+
+    FwbwGpuMacTracebackOutput invalidOutput;
+    invalidOutput.cigar = nullptr;
+    invalidOutput.cigarCapacity = 4;
+    status = runFwbwGpuMacTracebackPrototype(
+        makeGpuMacInput(tie, 1, 1, 1, 0.5f, FwbwMacMode::Local),
+        &invalidOutput
+    );
+    pass = status == FwbwGpuStatus::InvalidInput && invalidOutput.result.status == static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+    std::printf("gpu-mac-trace null-cigar-with-capacity status=%d(%s) %s\n",
+                static_cast<int>(status),
+                fwbwGpuStatusMessage(status),
+                pass ? "PASS" : "FAIL");
+    ok = pass && ok;
+
+    char unsupportedCigar[8] = {};
+    FwbwGpuMacTracebackOutput unsupportedOutput;
+    unsupportedOutput.cigar = unsupportedCigar;
+    unsupportedOutput.cigarCapacity = sizeof(unsupportedCigar);
+    FwbwGpuMacInput unsupported = makeGpuMacInput(tie, 1, 1, 1, 0.5f, FwbwMacMode::Local);
+    unsupported.mode = 0;
+    status = runFwbwGpuMacTracebackPrototype(unsupported, &unsupportedOutput);
+    pass = status == FwbwGpuStatus::UnsupportedMode &&
+           unsupportedOutput.result.status == static_cast<int32_t>(FwbwGpuStatus::UnsupportedMode) &&
+           unsupportedOutput.cigarLen == 0 &&
+           unsupportedOutput.cigarWritten == 0 &&
+           unsupportedOutput.cigarOverflow == 0 &&
+           unsupportedCigar[0] == '\0';
+    std::printf("gpu-mac-trace unsupported-mode status=%d(%s) len=%u written=%u overflow=%d %s\n",
+                static_cast<int>(status),
+                fwbwGpuStatusMessage(status),
+                unsupportedOutput.cigarLen,
+                unsupportedOutput.cigarWritten,
+                unsupportedOutput.cigarOverflow,
+                pass ? "PASS" : "FAIL");
+    ok = pass && ok;
+
+    std::printf("gpu-mac traceback prototype %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -1245,6 +1392,7 @@ int main(int argc, char** argv) {
     bool modeOnly = false;
     bool macReferenceOnly = false;
     bool gpuMacOnly = false;
+    bool gpuMacTraceOnly = false;
     bool benchmarkOnly = false;
     int benchmarkRepeats = 7;
 
@@ -1255,6 +1403,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--modes") == 0) { modeOnly = true; }
         else if (std::strcmp(argv[i], "--mac-reference") == 0) { macReferenceOnly = true; }
         else if (std::strcmp(argv[i], "--gpu-mac") == 0) { gpuMacOnly = true; }
+        else if (std::strcmp(argv[i], "--gpu-mac-trace") == 0) { gpuMacTraceOnly = true; }
         else if (std::strcmp(argv[i], "--benchmark") == 0) { benchmarkOnly = true; }
         else if (std::strcmp(argv[i], "--benchmark-repeat") == 0) { benchmarkRepeats = std::atoi(argValue(i, argc, argv)); }
         else if (std::strcmp(argv[i], "--case") == 0) {
@@ -1267,7 +1416,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--seed") == 0) { seed = static_cast<uint32_t>(std::strtoul(argValue(i, argc, argv), nullptr, 10)); }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--gpu-mac|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -1298,6 +1447,13 @@ int main(int argc, char** argv) {
     if (all || gpuMacOnly) {
         ok = runGpuMacPrototypeTests() && ok;
         if (gpuMacOnly) {
+            return ok ? 0 : 1;
+        }
+    }
+
+    if (all || gpuMacTraceOnly) {
+        ok = runGpuMacTracebackPrototypeTests() && ok;
+        if (gpuMacTraceOnly) {
             return ok ? 0 : 1;
         }
     }
