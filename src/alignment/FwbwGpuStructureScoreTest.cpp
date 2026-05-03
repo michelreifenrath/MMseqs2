@@ -34,6 +34,15 @@ FwbwGpuDiagonalBand makeBand(FwbwGpuDiagonalBandMode mode, int32_t diagonalOffse
     return band;
 }
 
+FwbwGpuAnchor makeAnchor(int32_t row, int32_t col, int32_t rowRadius, int32_t radius) {
+    FwbwGpuAnchor anchor;
+    anchor.row = row;
+    anchor.col = col;
+    anchor.rowRadius = rowRadius;
+    anchor.radius = radius;
+    return anchor;
+}
+
 FwbwGpuStructureDb makeAosDb(
     const std::vector<FwbwGpuFloat4>& ca,
     const std::vector<uint32_t>& offsets,
@@ -332,6 +341,129 @@ bool runDiagonalBandCpuTest() {
     return ok;
 }
 
+bool runAnchorMultiBandCpuTest() {
+    bool ok = true;
+    const std::vector<FwbwGpuAnchor> unsorted = {
+        makeAnchor(4, 7, 1, 1),
+        makeAnchor(1, 1, 1, 1)
+    };
+    std::vector<FwbwGpuAnchorMultiBandRange> ranges(32);
+    FwbwGpuAnchorMultiBandInfo info;
+    ok = expectStatus(
+        "anchor-multiband-prepare-unsorted",
+        prepareFwbwGpuAnchorMultiBandRangesCpu(6, 9, unsorted.data(), static_cast<int32_t>(unsorted.size()), 32, ranges.data(), static_cast<int32_t>(ranges.size()), &info),
+        FwbwGpuStatus::Ok
+    ) && ok;
+    ok = (info.fullCells == 54 &&
+          info.activeBandCells == 16 &&
+          info.rangeCount == 6 &&
+          info.rawSegmentCount == 6 &&
+          info.firstActiveRow == 0 &&
+          info.lastActiveRow == 5 &&
+          info.fallbackReason == static_cast<int32_t>(FwbwGpuAnchorMultiBandFallbackReason::None)) && ok;
+    ok = (ranges[0].row == 0 && ranges[0].colBegin == 0 && ranges[0].colEnd == 2 &&
+          ranges[3].row == 3 && ranges[3].colBegin == 5 && ranges[3].colEnd == 8) && ok;
+    ok = (isFwbwGpuAnchorMultiBandCellActive(6, 9, ranges.data(), info.rangeCount, 4, 7) == 1 &&
+          isFwbwGpuAnchorMultiBandCellActive(6, 9, ranges.data(), info.rangeCount, 2, 7) == 0) && ok;
+
+    const std::vector<FwbwGpuAnchor> overlapping = {
+        makeAnchor(2, 2, 0, 1),
+        makeAnchor(2, 4, 0, 1)
+    };
+    ok = expectStatus(
+        "anchor-multiband-overlap-merge",
+        prepareFwbwGpuAnchorMultiBandRangesCpu(5, 7, overlapping.data(), static_cast<int32_t>(overlapping.size()), 32, ranges.data(), static_cast<int32_t>(ranges.size()), &info),
+        FwbwGpuStatus::Ok
+    ) && ok;
+    ok = (info.rawSegmentCount == 2 && info.rangeCount == 1 && info.mergedSegments == 1 &&
+          ranges[0].row == 2 && ranges[0].colBegin == 1 && ranges[0].colEnd == 6) && ok;
+
+    const std::vector<FwbwGpuAnchor> fragmented = {
+        makeAnchor(0, 0, 0, 0),
+        makeAnchor(1, 3, 0, 0),
+        makeAnchor(2, 0, 0, 0)
+    };
+    ok = expectStatus(
+        "anchor-multiband-too-fragmented",
+        prepareFwbwGpuAnchorMultiBandRangesCpu(4, 4, fragmented.data(), static_cast<int32_t>(fragmented.size()), 2, ranges.data(), 2, &info),
+        FwbwGpuStatus::UnsupportedMode
+    ) && ok;
+    ok = (info.rangeCount == 3 &&
+          info.fallbackReason == static_cast<int32_t>(FwbwGpuAnchorMultiBandFallbackReason::TooManyRanges)) && ok;
+
+    std::vector<float> score(4U * 4U, 0.25f);
+    FwbwGpuParams fwbwParams;
+    fwbwParams.gapOpen = -10.0f;
+    fwbwParams.gapExtend = -1.0f;
+    fwbwParams.temperature = 1.0f;
+    fwbwParams.mact = 0.0f;
+    fwbwParams.blockLength = 16;
+    fwbwParams.backtraceMode = 0;
+    fwbwParams.simdFloatWidth = 8;
+    FwbwGpuPair pair;
+    pair.pairId = 9;
+    pair.rowLen = 4;
+    pair.colLen = 4;
+    pair.scoreOffset = 0;
+    pair.probOffset = 0;
+    const std::vector<FwbwGpuAnchor> diag = {makeAnchor(1, 1, 4, 1)};
+    ok = expectStatus(
+        "anchor-multiband-diag-prepare",
+        prepareFwbwGpuAnchorMultiBandRangesCpu(4, 4, diag.data(), 1, 32, ranges.data(), static_cast<int32_t>(ranges.size()), &info),
+        FwbwGpuStatus::Ok
+    ) && ok;
+    const int32_t diagRangeCount = info.rangeCount;
+    std::vector<float> prob(score.size(), -1.0f);
+    FwbwGpuResult result;
+    ok = expectStatus(
+        "anchor-multiband-cpu-ref",
+        computeFwbwGpuAnchorMultiBandReferenceCpu(
+            fwbwParams,
+            pair,
+            score.data(),
+            score.size(),
+            ranges.data(),
+            diagRangeCount,
+            prob.data(),
+            prob.size(),
+            &result,
+            &info
+        ),
+        FwbwGpuStatus::Ok
+    ) && ok;
+    ok = (result.status == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+          prob[3] == 0.0f &&
+          result.maxP > 0.0f) && ok;
+
+    FwbwGpuAnchor invalid = makeAnchor(99, 0, 0, 0);
+    ok = expectStatus(
+        "anchor-multiband-invalid-anchor",
+        prepareFwbwGpuAnchorMultiBandRangesCpu(4, 4, &invalid, 1, 32, ranges.data(), static_cast<int32_t>(ranges.size()), &info),
+        FwbwGpuStatus::InvalidInput
+    ) && ok;
+
+#ifndef HAVE_CUDA
+    ok = expectStatus(
+        "anchor-multiband-cuda-unavailable",
+        runFwbwGpuForwardBackwardAnchorMultiBandPrototype(
+            fwbwParams,
+            pair,
+            score.data(),
+            score.size(),
+            ranges.data(),
+            diagRangeCount,
+            prob.data(),
+            prob.size(),
+            &result,
+            nullptr
+        ),
+        FwbwGpuStatus::CudaUnavailable
+    ) && ok;
+#endif
+    std::printf("anchor-multiband-cpu note=V5.2 anchor-derived compact row ranges plus skipped-cell CPU reference; no adaptive expansion/production dispatch %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -340,6 +472,7 @@ int main() {
     ok = runNonFiniteCoordinateTest() && ok;
     ok = runInvalidInputTest() && ok;
     ok = runDiagonalBandCpuTest() && ok;
+    ok = runAnchorMultiBandCpuTest() && ok;
     std::printf("structure-score-cpu tests %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

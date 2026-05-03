@@ -146,6 +146,215 @@ void clearDiagonalBandInfo(
     info.lastActiveRow = -1;
 }
 
+void clearAnchorMultiBandInfo(
+    FwbwGpuAnchorMultiBandInfo& info,
+    int32_t rows,
+    int32_t cols,
+    int32_t anchorCount,
+    int32_t maxRanges,
+    FwbwGpuAnchorMultiBandFallbackReason fallbackReason
+) {
+    info.rows = rows;
+    info.cols = cols;
+    info.anchorCount = anchorCount;
+    info.rawSegmentCount = 0;
+    info.rangeCount = 0;
+    info.mergedSegments = 0;
+    info.maxRanges = maxRanges;
+    info.fallbackReason = static_cast<int32_t>(fallbackReason);
+    info.fullCells = 0;
+    info.activeBandCells = 0;
+    info.activeRatio = 0.0;
+    info.firstActiveRow = -1;
+    info.lastActiveRow = -1;
+}
+
+struct AnchorRangeCandidate {
+    int32_t row;
+    int32_t colBegin;
+    int32_t colEnd;
+};
+
+bool anchorRangeLess(const AnchorRangeCandidate& lhs, const AnchorRangeCandidate& rhs) {
+    if (lhs.row != rhs.row) {
+        return lhs.row < rhs.row;
+    }
+    if (lhs.colBegin != rhs.colBegin) {
+        return lhs.colBegin < rhs.colBegin;
+    }
+    return lhs.colEnd < rhs.colEnd;
+}
+
+bool anchorLess(const FwbwGpuAnchor& lhs, const FwbwGpuAnchor& rhs) {
+    if (lhs.row != rhs.row) {
+        return lhs.row < rhs.row;
+    }
+    if (lhs.col != rhs.col) {
+        return lhs.col < rhs.col;
+    }
+    if (lhs.rowRadius != rhs.rowRadius) {
+        return lhs.rowRadius < rhs.rowRadius;
+    }
+    return lhs.radius < rhs.radius;
+}
+
+FwbwGpuStatus fillAnchorMultiBandInfoFromRanges(
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuAnchorMultiBandRange* ranges,
+    int32_t rangeCount,
+    int32_t anchorCount,
+    int32_t rawSegmentCount,
+    int32_t maxRanges,
+    FwbwGpuAnchorMultiBandFallbackReason fallbackReason,
+    FwbwGpuAnchorMultiBandInfo& info
+) {
+    clearAnchorMultiBandInfo(info, rows, cols, anchorCount, maxRanges, fallbackReason);
+    if (rows <= 0 || cols <= 0 || rangeCount < 0 || maxRanges < 0) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    uint64_t fullCells = 0;
+    if (!checkedMul(static_cast<uint64_t>(rows), static_cast<uint64_t>(cols), fullCells)) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    info.fullCells = fullCells;
+    info.rawSegmentCount = rawSegmentCount;
+    info.rangeCount = rangeCount;
+    info.mergedSegments = rawSegmentCount > rangeCount ? rawSegmentCount - rangeCount : 0;
+    if (rangeCount == 0) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (ranges == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    uint64_t active = 0;
+    int32_t prevRow = -1;
+    int32_t prevColEnd = -1;
+    for (int32_t i = 0; i < rangeCount; ++i) {
+        const FwbwGpuAnchorMultiBandRange& range = ranges[i];
+        if (range.row < 0 || range.row >= rows ||
+            range.colBegin < 0 || range.colEnd > cols || range.colBegin >= range.colEnd) {
+            return FwbwGpuStatus::InvalidInput;
+        }
+        if (range.row < prevRow || (range.row == prevRow && range.colBegin <= prevColEnd)) {
+            return FwbwGpuStatus::InvalidInput;
+        }
+        const uint64_t width = static_cast<uint64_t>(range.colEnd - range.colBegin);
+        if (!checkedAdd(active, width, active)) {
+            return FwbwGpuStatus::TooLargeForGpu;
+        }
+        if (info.firstActiveRow < 0) {
+            info.firstActiveRow = range.row;
+        }
+        info.lastActiveRow = range.row;
+        prevRow = range.row;
+        prevColEnd = range.colEnd;
+    }
+    if (active == 0 || active > fullCells) {
+        return active == 0 ? FwbwGpuStatus::InvalidInput : FwbwGpuStatus::InternalError;
+    }
+    info.activeBandCells = active;
+    info.activeRatio = static_cast<double>(active) / static_cast<double>(fullCells);
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus deriveAnchorMultiBandRanges(
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuAnchor* anchors,
+    int32_t anchorCount,
+    int32_t maxRanges,
+    std::vector<FwbwGpuAnchorMultiBandRange>& outputRanges,
+    FwbwGpuAnchorMultiBandInfo& info
+) {
+    if (maxRanges <= 0) {
+        maxRanges = FWBW_GPU_ANCHOR_MULTIBAND_DEFAULT_MAX_RANGES;
+    }
+    clearAnchorMultiBandInfo(info, rows, cols, anchorCount, maxRanges, FwbwGpuAnchorMultiBandFallbackReason::None);
+    if (rows <= 0 || cols <= 0 || anchorCount <= 0 || anchors == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    uint64_t fullCells = 0;
+    if (!checkedMul(static_cast<uint64_t>(rows), static_cast<uint64_t>(cols), fullCells)) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    info.fullCells = fullCells;
+
+    std::vector<FwbwGpuAnchor> sortedAnchors(anchors, anchors + anchorCount);
+    std::sort(sortedAnchors.begin(), sortedAnchors.end(), anchorLess);
+
+    std::vector<AnchorRangeCandidate> candidates;
+    for (int32_t anchorIndex = 0; anchorIndex < anchorCount; ++anchorIndex) {
+        const FwbwGpuAnchor& anchor = sortedAnchors[static_cast<size_t>(anchorIndex)];
+        if (anchor.row < 0 || anchor.row >= rows || anchor.col < 0 || anchor.col >= cols ||
+            anchor.rowRadius < 0 || anchor.radius < 0) {
+            return FwbwGpuStatus::InvalidInput;
+        }
+        const int64_t rowBegin64 = static_cast<int64_t>(anchor.row) - static_cast<int64_t>(anchor.rowRadius);
+        const int64_t rowEnd64 = static_cast<int64_t>(anchor.row) + static_cast<int64_t>(anchor.rowRadius) + 1LL;
+        const int32_t rowBegin = static_cast<int32_t>(std::max<int64_t>(0, rowBegin64));
+        const int32_t rowEnd = static_cast<int32_t>(std::min<int64_t>(static_cast<int64_t>(rows), rowEnd64));
+        const int64_t diagonalOffset = static_cast<int64_t>(anchor.col) - static_cast<int64_t>(anchor.row);
+        for (int32_t row = rowBegin; row < rowEnd; ++row) {
+            const int64_t center = static_cast<int64_t>(row) + diagonalOffset;
+            const int64_t begin64 = center - static_cast<int64_t>(anchor.radius);
+            const int64_t end64 = center + static_cast<int64_t>(anchor.radius) + 1LL;
+            const int64_t clampedBegin = std::max<int64_t>(0, std::min<int64_t>(begin64, static_cast<int64_t>(cols)));
+            const int64_t clampedEnd = std::max<int64_t>(0, std::min<int64_t>(end64, static_cast<int64_t>(cols)));
+            if (clampedEnd > clampedBegin) {
+                AnchorRangeCandidate candidate;
+                candidate.row = row;
+                candidate.colBegin = static_cast<int32_t>(clampedBegin);
+                candidate.colEnd = static_cast<int32_t>(clampedEnd);
+                candidates.push_back(candidate);
+            }
+        }
+    }
+    if (candidates.empty()) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    std::sort(candidates.begin(), candidates.end(), anchorRangeLess);
+    outputRanges.clear();
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const AnchorRangeCandidate& candidate = candidates[i];
+        if (!outputRanges.empty()) {
+            FwbwGpuAnchorMultiBandRange& previous = outputRanges.back();
+            if (previous.row == candidate.row && candidate.colBegin <= previous.colEnd) {
+                previous.colEnd = std::max(previous.colEnd, candidate.colEnd);
+                continue;
+            }
+        }
+        FwbwGpuAnchorMultiBandRange range;
+        range.row = candidate.row;
+        range.colBegin = candidate.colBegin;
+        range.colEnd = candidate.colEnd;
+        outputRanges.push_back(range);
+    }
+
+    const int32_t rangeCount = static_cast<int32_t>(outputRanges.size());
+    const int32_t rawSegmentCount = static_cast<int32_t>(candidates.size());
+    FwbwGpuAnchorMultiBandFallbackReason reason = FwbwGpuAnchorMultiBandFallbackReason::None;
+    if (rangeCount > maxRanges) {
+        reason = FwbwGpuAnchorMultiBandFallbackReason::TooManyRanges;
+    }
+    FwbwGpuStatus status = fillAnchorMultiBandInfoFromRanges(
+        rows,
+        cols,
+        outputRanges.data(),
+        rangeCount,
+        anchorCount,
+        rawSegmentCount,
+        maxRanges,
+        reason,
+        info
+    );
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    return reason == FwbwGpuAnchorMultiBandFallbackReason::None ? FwbwGpuStatus::Ok : FwbwGpuStatus::UnsupportedMode;
+}
+
 FwbwGpuStatus getDiagonalBandRowRangeUnchecked(
     int32_t rows,
     int32_t cols,
@@ -634,6 +843,149 @@ FwbwGpuStatus runSkippedBandReferenceBody(
         std::swap(prevF, currF);
         prevBegin = rangeBegin;
         prevEnd = rangeEnd;
+    }
+
+    outputResult.pairId = pair.pairId;
+    outputResult.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    outputResult.maxP = static_cast<float>(maxP);
+    outputResult.maxZm = static_cast<float>(maxZm);
+    outputResult.sumExp = static_cast<float>(std::exp(logZ - maxZm));
+    return FwbwGpuStatus::Ok;
+}
+
+bool anchorRangesContain(
+    const FwbwGpuAnchorMultiBandRange* ranges,
+    int32_t rangeCount,
+    int32_t row,
+    int32_t col
+) {
+    for (int32_t i = 0; i < rangeCount; ++i) {
+        const FwbwGpuAnchorMultiBandRange& range = ranges[i];
+        if (range.row > row) {
+            return false;
+        }
+        if (range.row == row && col >= range.colBegin && col < range.colEnd) {
+            return true;
+        }
+    }
+    return false;
+}
+
+FwbwGpuStatus runAnchorMultiBandReferenceBody(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair& pair,
+    const float* scaledScoreRowMajor,
+    const FwbwGpuAnchorMultiBandRange* ranges,
+    int32_t rangeCount,
+    float* outputProbRowMajor,
+    FwbwGpuResult& outputResult
+) {
+    const int32_t rows = pair.rowLen;
+    const int32_t cols = pair.colLen;
+    const double logZero = fwbwLogZero();
+    const double gapOpen = static_cast<double>(params.gapOpen) / static_cast<double>(params.temperature);
+    const double gapExtend = static_cast<double>(params.gapExtend) / static_cast<double>(params.temperature);
+    const uint64_t probBase = pair.probOffset;
+    const uint64_t cells = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols);
+
+    std::fill(outputProbRowMajor + probBase, outputProbRowMajor + probBase + cells, 0.0f);
+
+    std::vector<double> prevM(cols, logZero);
+    std::vector<double> prevE(cols, logZero);
+    std::vector<double> prevF(cols, logZero);
+    std::vector<double> currM(cols, logZero);
+    std::vector<double> currE(cols, logZero);
+    std::vector<double> currF(cols, logZero);
+
+    double maxZm = logZero;
+    double logZ = logZero;
+    for (int32_t rangeIndex = 0; rangeIndex < rangeCount; ++rangeIndex) {
+        const FwbwGpuAnchorMultiBandRange& range = ranges[rangeIndex];
+        const int32_t row = range.row;
+        const bool newRow = rangeIndex == 0 || ranges[rangeIndex - 1].row != row;
+        if (newRow && rangeIndex != 0) {
+            std::swap(prevM, currM);
+            std::swap(prevE, currE);
+            std::swap(prevF, currF);
+        }
+        for (int32_t col = range.colBegin; col < range.colEnd; ++col) {
+            const float score = scoreAtHost(scaledScoreRowMajor, pair, row, col);
+            if (!std::isfinite(score)) {
+                clearFwbwResult(outputResult, FwbwGpuStatus::NumericError);
+                outputResult.pairId = pair.pairId;
+                return FwbwGpuStatus::NumericError;
+            }
+            const bool hasDiag = row > 0 && col > 0 && anchorRangesContain(ranges, rangeCount, row - 1, col - 1);
+            const bool hasUp = row > 0 && anchorRangesContain(ranges, rangeCount, row - 1, col);
+            const bool hasLeft = col > range.colBegin;
+            const double diagM = hasDiag ? prevM[col - 1] : logZero;
+            const double diagE = hasDiag ? prevE[col - 1] : logZero;
+            const double diagF = hasDiag ? prevF[col - 1] : logZero;
+            const double lm = logAdd4(0.0, diagM, diagE, diagF) + static_cast<double>(score);
+            currM[col] = lm;
+            currF[col] = hasUp ? logAdd(prevM[col] + gapOpen, prevF[col] + gapExtend) : logZero;
+            currE[col] = hasLeft ? logAdd(currM[col - 1] + gapOpen, currE[col - 1] + gapExtend) : logZero;
+            outputProbRowMajor[probBase + static_cast<uint64_t>(row) * static_cast<uint64_t>(cols) + static_cast<uint64_t>(col)] =
+                static_cast<float>(lm);
+            maxZm = std::max(maxZm, lm);
+            logZ = logAdd(logZ, lm);
+        }
+    }
+    std::swap(prevM, currM);
+    std::swap(prevE, currE);
+    std::swap(prevF, currF);
+
+    if (!std::isfinite(maxZm) || !std::isfinite(logZ)) {
+        clearFwbwResult(outputResult, FwbwGpuStatus::NumericError);
+        outputResult.pairId = pair.pairId;
+        return FwbwGpuStatus::NumericError;
+    }
+
+    std::fill(prevM.begin(), prevM.end(), logZero);
+    std::fill(prevE.begin(), prevE.end(), logZero);
+    std::fill(prevF.begin(), prevF.end(), logZero);
+    std::fill(currM.begin(), currM.end(), logZero);
+    std::fill(currE.begin(), currE.end(), logZero);
+    std::fill(currF.begin(), currF.end(), logZero);
+
+    double maxP = 0.0;
+    int32_t previousOriginalRow = rows;
+    for (int32_t rangeIndex = rangeCount - 1; rangeIndex >= 0; --rangeIndex) {
+        const FwbwGpuAnchorMultiBandRange& range = ranges[rangeIndex];
+        const int32_t row = range.row;
+        if (rangeIndex != rangeCount - 1 && row != previousOriginalRow) {
+            std::swap(prevM, currM);
+            std::swap(prevE, currE);
+            std::swap(prevF, currF);
+        }
+        previousOriginalRow = row;
+        const int32_t rangeBegin = cols - range.colEnd;
+        const int32_t rangeEnd = cols - range.colBegin;
+        for (int32_t reverseCol = rangeBegin; reverseCol < rangeEnd; ++reverseCol) {
+            const int32_t col = cols - 1 - reverseCol;
+            const float score = scoreAtHost(scaledScoreRowMajor, pair, row, col);
+            const bool hasDiag = row + 1 < rows && col + 1 < cols && anchorRangesContain(ranges, rangeCount, row + 1, col + 1);
+            const bool hasUp = row + 1 < rows && anchorRangesContain(ranges, rangeCount, row + 1, col);
+            const bool hasLeft = reverseCol > rangeBegin;
+            const double diagM = hasDiag ? prevM[reverseCol - 1] : logZero;
+            const double diagE = hasDiag ? prevE[reverseCol - 1] : logZero;
+            const double diagF = hasDiag ? prevF[reverseCol - 1] : logZero;
+            const double lm = logAdd4(0.0, diagM, diagE, diagF) + static_cast<double>(score);
+            currM[reverseCol] = lm;
+            currF[reverseCol] = hasUp ? logAdd(prevM[reverseCol] + gapOpen, prevF[reverseCol] + gapExtend) : logZero;
+            currE[reverseCol] = hasLeft ? logAdd(currM[reverseCol - 1] + gapOpen, currE[reverseCol - 1] + gapExtend) : logZero;
+
+            const uint64_t idx = probBase + static_cast<uint64_t>(row) * static_cast<uint64_t>(cols) + static_cast<uint64_t>(col);
+            const double logForward = static_cast<double>(outputProbRowMajor[idx]);
+            const double p = std::exp(logForward + lm - static_cast<double>(score) - logZ);
+            if (!std::isfinite(p)) {
+                clearFwbwResult(outputResult, FwbwGpuStatus::NumericError);
+                outputResult.pairId = pair.pairId;
+                return FwbwGpuStatus::NumericError;
+            }
+            outputProbRowMajor[idx] = static_cast<float>(p);
+            maxP = std::max(maxP, p);
+        }
     }
 
     outputResult.pairId = pair.pairId;
@@ -1231,6 +1583,96 @@ int32_t isFwbwGpuDiagonalBandCellActive(
     return (col >= range.colBegin && col < range.colEnd) ? 1 : 0;
 }
 
+FwbwGpuStatus prepareFwbwGpuAnchorMultiBandRangesCpu(
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuAnchor* anchors,
+    int32_t anchorCount,
+    int32_t maxRanges,
+    FwbwGpuAnchorMultiBandRange* outputRanges,
+    int32_t outputRangeCapacity,
+    FwbwGpuAnchorMultiBandInfo* outputInfo
+) {
+    if (maxRanges <= 0) {
+        maxRanges = FWBW_GPU_ANCHOR_MULTIBAND_DEFAULT_MAX_RANGES;
+    }
+    if (outputInfo != nullptr) {
+        clearAnchorMultiBandInfo(*outputInfo, rows, cols, anchorCount, maxRanges, FwbwGpuAnchorMultiBandFallbackReason::None);
+    }
+    if (outputRangeCapacity < 0) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    std::vector<FwbwGpuAnchorMultiBandRange> ranges;
+    FwbwGpuAnchorMultiBandInfo info;
+    FwbwGpuStatus status = deriveAnchorMultiBandRanges(rows, cols, anchors, anchorCount, maxRanges, ranges, info);
+    if (status == FwbwGpuStatus::Ok && static_cast<int32_t>(ranges.size()) > outputRangeCapacity) {
+        info.fallbackReason = static_cast<int32_t>(FwbwGpuAnchorMultiBandFallbackReason::BufferTooSmall);
+        status = FwbwGpuStatus::BufferTooSmall;
+    }
+    if (status == FwbwGpuStatus::Ok && !ranges.empty() && outputRanges == nullptr) {
+        info.fallbackReason = static_cast<int32_t>(FwbwGpuAnchorMultiBandFallbackReason::BufferTooSmall);
+        status = FwbwGpuStatus::BufferTooSmall;
+    }
+    if (outputInfo != nullptr) {
+        *outputInfo = info;
+    }
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        outputRanges[i] = ranges[i];
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus validateFwbwGpuAnchorMultiBandRanges(
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuAnchorMultiBandRange* ranges,
+    int32_t rangeCount,
+    int32_t maxRanges,
+    FwbwGpuAnchorMultiBandInfo* outputInfo
+) {
+    if (maxRanges <= 0) {
+        maxRanges = FWBW_GPU_ANCHOR_MULTIBAND_DEFAULT_MAX_RANGES;
+    }
+    FwbwGpuAnchorMultiBandInfo localInfo;
+    FwbwGpuAnchorMultiBandInfo& info = outputInfo != nullptr ? *outputInfo : localInfo;
+    const FwbwGpuStatus status = fillAnchorMultiBandInfoFromRanges(
+        rows,
+        cols,
+        ranges,
+        rangeCount,
+        0,
+        rangeCount,
+        maxRanges,
+        rangeCount > maxRanges ? FwbwGpuAnchorMultiBandFallbackReason::TooManyRanges : FwbwGpuAnchorMultiBandFallbackReason::None,
+        info
+    );
+    if (status != FwbwGpuStatus::Ok) {
+        if (outputInfo != nullptr) {
+            clearAnchorMultiBandInfo(*outputInfo, rows, cols, 0, maxRanges, FwbwGpuAnchorMultiBandFallbackReason::None);
+        }
+        return status;
+    }
+    return rangeCount > maxRanges ? FwbwGpuStatus::UnsupportedMode : FwbwGpuStatus::Ok;
+}
+
+int32_t isFwbwGpuAnchorMultiBandCellActive(
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuAnchorMultiBandRange* ranges,
+    int32_t rangeCount,
+    int32_t row,
+    int32_t col
+) {
+    if (row < 0 || row >= rows || col < 0 || col >= cols ||
+        validateFwbwGpuAnchorMultiBandRanges(rows, cols, ranges, rangeCount, rangeCount, nullptr) != FwbwGpuStatus::Ok) {
+        return 0;
+    }
+    return anchorRangesContain(ranges, rangeCount, row, col) ? 1 : 0;
+}
+
 FwbwGpuStatus prepareFwbwGpuDiagonalBandMaskedScoresCpu(
     const float* inputScoreRowMajor,
     int32_t rows,
@@ -1345,6 +1787,88 @@ FwbwGpuStatus computeFwbwGpuDiagonalBandSkippedReferenceCpu(
     }
 
     return runSkippedBandReferenceBody(params, pair, scaledScoreRowMajor, band, outputProbRowMajor, *outputResult);
+}
+
+FwbwGpuStatus computeFwbwGpuAnchorMultiBandReferenceCpu(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair& pair,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    const FwbwGpuAnchorMultiBandRange* ranges,
+    int32_t rangeCount,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResult,
+    FwbwGpuAnchorMultiBandInfo* outputBandInfo
+) {
+    if (outputResult == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    clearFwbwResult(*outputResult, FwbwGpuStatus::InvalidInput);
+    outputResult->pairId = pair.pairId;
+    if (outputBandInfo != nullptr) {
+        clearAnchorMultiBandInfo(
+            *outputBandInfo,
+            pair.rowLen,
+            pair.colLen,
+            0,
+            FWBW_GPU_ANCHOR_MULTIBAND_DEFAULT_MAX_RANGES,
+            FwbwGpuAnchorMultiBandFallbackReason::None
+        );
+    }
+
+    FwbwGpuStatus status = validateParams(params);
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+
+    uint64_t requiredScoreCells = 0;
+    uint64_t requiredProbCells = 0;
+    status = validatePairs(&pair, 1, scoreCellCount, probCellCount, &requiredScoreCells, &requiredProbCells);
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+
+    FwbwGpuAnchorMultiBandInfo bandInfo;
+    status = validateFwbwGpuAnchorMultiBandRanges(
+        pair.rowLen,
+        pair.colLen,
+        ranges,
+        rangeCount,
+        FWBW_GPU_ANCHOR_MULTIBAND_DEFAULT_MAX_RANGES,
+        &bandInfo
+    );
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        if (outputBandInfo != nullptr) {
+            *outputBandInfo = bandInfo;
+        }
+        return status;
+    }
+    if (outputBandInfo != nullptr) {
+        *outputBandInfo = bandInfo;
+    }
+    if (scaledScoreRowMajor == nullptr || outputProbRowMajor == nullptr ||
+        requiredScoreCells == 0 || requiredProbCells == 0) {
+        clearFwbwResult(*outputResult, FwbwGpuStatus::InvalidInput);
+        outputResult->pairId = pair.pairId;
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    return runAnchorMultiBandReferenceBody(
+        params,
+        pair,
+        scaledScoreRowMajor,
+        ranges,
+        rangeCount,
+        outputProbRowMajor,
+        *outputResult
+    );
 }
 
 FwbwGpuStatus validateFwbwGpuStructureDb(const FwbwGpuStructureDb& db) {
@@ -2019,6 +2543,159 @@ FwbwGpuStatus runFwbwGpuForwardBackwardBandedSkippedPrototype(
         pair,
         dScores.data(),
         band,
+        dProbs.data(),
+        dResult.data()
+    );
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+
+    err = cudaMemcpy(outputProbRowMajor, dProbs.data(), static_cast<size_t>(requiredProbCells) * sizeof(float), cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) {
+        status = mapCudaError(err);
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+    err = cudaMemcpy(outputResult, dResult.data(), sizeof(FwbwGpuResult), cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) {
+        status = mapCudaError(err);
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+    return static_cast<FwbwGpuStatus>(outputResult->status);
+#endif
+}
+
+FwbwGpuStatus runFwbwGpuForwardBackwardAnchorMultiBandPrototype(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair& pair,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    const FwbwGpuAnchorMultiBandRange* ranges,
+    int32_t rangeCount,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResult,
+    FwbwGpuAnchorMultiBandInfo* outputBandInfo
+) {
+    if (outputResult == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    clearFwbwResult(*outputResult, FwbwGpuStatus::InvalidInput);
+    outputResult->pairId = pair.pairId;
+    if (outputBandInfo != nullptr) {
+        clearAnchorMultiBandInfo(
+            *outputBandInfo,
+            pair.rowLen,
+            pair.colLen,
+            0,
+            FWBW_GPU_ANCHOR_MULTIBAND_DEFAULT_MAX_RANGES,
+            FwbwGpuAnchorMultiBandFallbackReason::None
+        );
+    }
+
+    FwbwGpuStatus status = validateParams(params);
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+
+    uint64_t requiredScoreCells = 0;
+    uint64_t requiredProbCells = 0;
+    status = validatePairs(&pair, 1, scoreCellCount, probCellCount, &requiredScoreCells, &requiredProbCells);
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+
+    FwbwGpuAnchorMultiBandInfo bandInfo;
+    status = validateFwbwGpuAnchorMultiBandRanges(
+        pair.rowLen,
+        pair.colLen,
+        ranges,
+        rangeCount,
+        FWBW_GPU_ANCHOR_MULTIBAND_DEFAULT_MAX_RANGES,
+        &bandInfo
+    );
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        if (outputBandInfo != nullptr) {
+            *outputBandInfo = bandInfo;
+        }
+        return status;
+    }
+    if (outputBandInfo != nullptr) {
+        *outputBandInfo = bandInfo;
+    }
+    if (scaledScoreRowMajor == nullptr || outputProbRowMajor == nullptr ||
+        requiredScoreCells == 0 || requiredProbCells == 0) {
+        clearFwbwResult(*outputResult, FwbwGpuStatus::InvalidInput);
+        outputResult->pairId = pair.pairId;
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+#ifndef HAVE_CUDA
+    clearFwbwResult(*outputResult, FwbwGpuStatus::CudaUnavailable);
+    outputResult->pairId = pair.pairId;
+    return FwbwGpuStatus::CudaUnavailable;
+#else
+    if (!isFwbwGpuAvailable()) {
+        clearFwbwResult(*outputResult, FwbwGpuStatus::CudaUnavailable);
+        outputResult->pairId = pair.pairId;
+        return FwbwGpuStatus::CudaUnavailable;
+    }
+
+    DeviceBuffer<float> dScores;
+    DeviceBuffer<float> dProbs;
+    DeviceBuffer<FwbwGpuResult> dResult;
+    DeviceBuffer<FwbwGpuAnchorMultiBandRange> dRanges;
+    status = dScores.allocate(requiredScoreCells);
+    if (status == FwbwGpuStatus::Ok) { status = dProbs.allocate(requiredProbCells); }
+    if (status == FwbwGpuStatus::Ok) { status = dResult.allocate(1); }
+    if (status == FwbwGpuStatus::Ok) { status = dRanges.allocate(static_cast<uint64_t>(rangeCount)); }
+    if (status != FwbwGpuStatus::Ok) {
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+
+    cudaError_t err = cudaMemcpy(
+        dScores.data(),
+        scaledScoreRowMajor,
+        static_cast<size_t>(requiredScoreCells) * sizeof(float),
+        cudaMemcpyHostToDevice
+    );
+    if (err == cudaSuccess) {
+        err = cudaMemcpy(
+            dRanges.data(),
+            ranges,
+            static_cast<size_t>(rangeCount) * sizeof(FwbwGpuAnchorMultiBandRange),
+            cudaMemcpyHostToDevice
+        );
+    }
+    if (err == cudaSuccess) {
+        err = cudaMemset(dProbs.data(), 0, static_cast<size_t>(requiredProbCells) * sizeof(float));
+    }
+    if (err != cudaSuccess) {
+        status = mapCudaError(err);
+        clearFwbwResult(*outputResult, status);
+        outputResult->pairId = pair.pairId;
+        return status;
+    }
+
+    status = launchFwbwGpuAnchorMultiBandPrototypeKernel(
+        params,
+        pair,
+        dScores.data(),
+        dRanges.data(),
+        rangeCount,
         dProbs.data(),
         dResult.data()
     );

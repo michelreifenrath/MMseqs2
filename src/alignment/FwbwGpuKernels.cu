@@ -953,6 +953,202 @@ __global__ void fwbwGpuBandedSkippedPrototypeKernel(
     runOnePairSkippedBandSerial(params, pair, scores, band, outputProbRowMajor, *result);
 }
 
+__device__ bool anchorRangesContainGpu(
+    const FwbwGpuAnchorMultiBandRange* ranges,
+    int rangeCount,
+    int row,
+    int col
+) {
+    for (int i = 0; i < rangeCount; ++i) {
+        const FwbwGpuAnchorMultiBandRange range = ranges[i];
+        if (range.row > row) {
+            return false;
+        }
+        if (range.row == row && col >= range.colBegin && col < range.colEnd) {
+            return true;
+        }
+    }
+    return false;
+}
+
+__device__ void runOnePairAnchorMultiBandSerial(
+    const FwbwGpuParams params,
+    const FwbwGpuPair pair,
+    const float* scores,
+    const FwbwGpuAnchorMultiBandRange* ranges,
+    int rangeCount,
+    float* probs,
+    FwbwGpuResult& result
+) {
+    result.pairId = pair.pairId;
+    result.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    result.maxP = 0.0f;
+    result.maxZm = 0.0f;
+    result.sumExp = 0.0f;
+
+    const int rows = pair.rowLen;
+    const int cols = pair.colLen;
+    if (rows <= 0 || cols <= 0 || rows > MAX_ROWS_V0 || cols > MAX_COLS_V0 ||
+        ranges == nullptr || rangeCount <= 0 || rangeCount > FWBW_GPU_ANCHOR_MULTIBAND_DEFAULT_MAX_RANGES) {
+        setFailure(result, pair, FwbwGpuStatus::UnsupportedMode);
+        return;
+    }
+
+    const double logZero = logZeroGpu();
+    const double gapOpen = static_cast<double>(params.gapOpen) / static_cast<double>(params.temperature);
+    const double gapExtend = static_cast<double>(params.gapExtend) / static_cast<double>(params.temperature);
+    double prevMStorage[MAX_COLS_V0];
+    double prevEStorage[MAX_COLS_V0];
+    double prevFStorage[MAX_COLS_V0];
+    double currMStorage[MAX_COLS_V0];
+    double currEStorage[MAX_COLS_V0];
+    double currFStorage[MAX_COLS_V0];
+    double* prevM = prevMStorage;
+    double* prevE = prevEStorage;
+    double* prevF = prevFStorage;
+    double* currM = currMStorage;
+    double* currE = currEStorage;
+    double* currF = currFStorage;
+    for (int col = 0; col < cols; ++col) {
+        prevM[col] = logZero;
+        prevE[col] = logZero;
+        prevF[col] = logZero;
+        currM[col] = logZero;
+        currE[col] = logZero;
+        currF[col] = logZero;
+    }
+
+    double maxZm = logZero;
+    double logZ = logZero;
+    for (int rangeIndex = 0; rangeIndex < rangeCount; ++rangeIndex) {
+        const FwbwGpuAnchorMultiBandRange range = ranges[rangeIndex];
+        const int row = range.row;
+        const bool newRow = rangeIndex == 0 || ranges[rangeIndex - 1].row != row;
+        if (newRow && rangeIndex != 0) {
+            double* tmp = prevM;
+            prevM = currM;
+            currM = tmp;
+            tmp = prevE;
+            prevE = currE;
+            currE = tmp;
+            tmp = prevF;
+            prevF = currF;
+            currF = tmp;
+        }
+        for (int col = range.colBegin; col < range.colEnd; ++col) {
+            const float score = scoreAt(scores, pair, row, col);
+            if (!finiteFloat(score)) {
+                setFailure(result, pair, FwbwGpuStatus::NumericError);
+                return;
+            }
+            const bool hasDiag = row > 0 && col > 0 && anchorRangesContainGpu(ranges, rangeCount, row - 1, col - 1);
+            const bool hasUp = row > 0 && anchorRangesContainGpu(ranges, rangeCount, row - 1, col);
+            const bool hasLeft = col > range.colBegin;
+            const double lm = logAdd4Gpu(
+                0.0,
+                hasDiag ? prevM[col - 1] : logZero,
+                hasDiag ? prevE[col - 1] : logZero,
+                hasDiag ? prevF[col - 1] : logZero
+            ) + static_cast<double>(score);
+            currM[col] = lm;
+            currF[col] = hasUp ? logAddGpu(prevM[col] + gapOpen, prevF[col] + gapExtend) : logZero;
+            currE[col] = hasLeft ? logAddGpu(currM[col - 1] + gapOpen, currE[col - 1] + gapExtend) : logZero;
+            workAt(probs, pair, row, col) = static_cast<float>(lm);
+            maxZm = lm > maxZm ? lm : maxZm;
+            logZ = logAddGpu(logZ, lm);
+        }
+    }
+    {
+        double* tmp = prevM;
+        prevM = currM;
+        currM = tmp;
+        tmp = prevE;
+        prevE = currE;
+        currE = tmp;
+        tmp = prevF;
+        prevF = currF;
+        currF = tmp;
+    }
+    if (!isfinite(maxZm) || !isfinite(logZ)) {
+        setFailure(result, pair, FwbwGpuStatus::NumericError);
+        return;
+    }
+
+    for (int col = 0; col < cols; ++col) {
+        prevM[col] = logZero;
+        prevE[col] = logZero;
+        prevF[col] = logZero;
+        currM[col] = logZero;
+        currE[col] = logZero;
+        currF[col] = logZero;
+    }
+
+    double maxP = 0.0;
+    int previousOriginalRow = rows;
+    for (int rangeIndex = rangeCount - 1; rangeIndex >= 0; --rangeIndex) {
+        const FwbwGpuAnchorMultiBandRange range = ranges[rangeIndex];
+        const int row = range.row;
+        if (rangeIndex != rangeCount - 1 && row != previousOriginalRow) {
+            double* tmp = prevM;
+            prevM = currM;
+            currM = tmp;
+            tmp = prevE;
+            prevE = currE;
+            currE = tmp;
+            tmp = prevF;
+            prevF = currF;
+            currF = tmp;
+        }
+        previousOriginalRow = row;
+        const int rangeBegin = cols - range.colEnd;
+        const int rangeEnd = cols - range.colBegin;
+        for (int reverseCol = rangeBegin; reverseCol < rangeEnd; ++reverseCol) {
+            const int col = cols - 1 - reverseCol;
+            const float score = scoreAt(scores, pair, row, col);
+            const bool hasDiag = row + 1 < rows && col + 1 < cols && anchorRangesContainGpu(ranges, rangeCount, row + 1, col + 1);
+            const bool hasUp = row + 1 < rows && anchorRangesContainGpu(ranges, rangeCount, row + 1, col);
+            const bool hasLeft = reverseCol > rangeBegin;
+            const double lm = logAdd4Gpu(
+                0.0,
+                hasDiag ? prevM[reverseCol - 1] : logZero,
+                hasDiag ? prevE[reverseCol - 1] : logZero,
+                hasDiag ? prevF[reverseCol - 1] : logZero
+            ) + static_cast<double>(score);
+            currM[reverseCol] = lm;
+            currF[reverseCol] = hasUp ? logAddGpu(prevM[reverseCol] + gapOpen, prevF[reverseCol] + gapExtend) : logZero;
+            currE[reverseCol] = hasLeft ? logAddGpu(currM[reverseCol - 1] + gapOpen, currE[reverseCol - 1] + gapExtend) : logZero;
+            const double logForward = static_cast<double>(workAt(probs, pair, row, col));
+            const double p = exp(logForward + lm - static_cast<double>(score) - logZ);
+            if (!isfinite(p)) {
+                setFailure(result, pair, FwbwGpuStatus::NumericError);
+                return;
+            }
+            workAt(probs, pair, row, col) = static_cast<float>(p);
+            maxP = p > maxP ? p : maxP;
+        }
+    }
+
+    result.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    result.maxP = static_cast<float>(maxP);
+    result.maxZm = static_cast<float>(maxZm);
+    result.sumExp = static_cast<float>(exp(logZ - maxZm));
+}
+
+__global__ void fwbwGpuAnchorMultiBandPrototypeKernel(
+    FwbwGpuParams params,
+    FwbwGpuPair pair,
+    const float* scores,
+    const FwbwGpuAnchorMultiBandRange* ranges,
+    int rangeCount,
+    float* outputProbRowMajor,
+    FwbwGpuResult* result
+) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) {
+        return;
+    }
+    runOnePairAnchorMultiBandSerial(params, pair, scores, ranges, rangeCount, outputProbRowMajor, *result);
+}
+
 } // namespace
 
 FwbwGpuStatus launchFwbwGpuBaselineKernel(
@@ -1143,6 +1339,42 @@ FwbwGpuStatus launchFwbwGpuBandedSkippedPrototypeKernel(
         pair,
         d_scaledScore,
         band,
+        d_outputProb,
+        d_result
+    );
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        return FwbwGpuStatus::KernelLaunchFailed;
+    }
+    const char* debugSync = std::getenv("FWBW_GPU_DEBUG_SYNC");
+    if (debugSync != nullptr && debugSync[0] != '\0' && debugSync[0] != '0') {
+        err = cudaDeviceSynchronize();
+        if (err != cudaSuccess) {
+            return FwbwGpuStatus::KernelLaunchFailed;
+        }
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus launchFwbwGpuAnchorMultiBandPrototypeKernel(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair& pair,
+    const float* d_scaledScore,
+    const FwbwGpuAnchorMultiBandRange* d_ranges,
+    int32_t rangeCount,
+    float* d_outputProb,
+    FwbwGpuResult* d_result
+) {
+    if (d_scaledScore == nullptr || d_ranges == nullptr || d_outputProb == nullptr || d_result == nullptr ||
+        rangeCount <= 0) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    fwbwGpuAnchorMultiBandPrototypeKernel<<<1, 1>>>(
+        params,
+        pair,
+        d_scaledScore,
+        d_ranges,
+        rangeCount,
         d_outputProb,
         d_result
     );

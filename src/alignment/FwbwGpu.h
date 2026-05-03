@@ -163,6 +163,54 @@ struct FwbwGpuDiagonalBandInfo {
     int32_t lastActiveRow;  // Inclusive; -1 when no active row exists.
 };
 
+// V5.2 explicit anchor-derived multi-band preparation/prototype. This remains
+// opt-in and is not wired into dense, batch, Auto, MAC, or production dispatch.
+// Anchors are 0-based residues from a prealignment. Each anchor creates a local
+// diagonal segment over rows [row - rowRadius, row + rowRadius] with active
+// cells satisfying abs((col - row) - (anchorCol - anchorRow)) <= radius. The
+// CPU preparation helper sorts anchors deterministically, clamps derived
+// ranges to matrix extents, merges overlapping/touching ranges within each row,
+// and keeps true gaps as disjoint row ranges. Prepared ranges are compact
+// row-major intervals; cells outside them are excluded and receive deterministic
+// zero posterior in the skipped-cell prototype/reference.
+static const int32_t FWBW_GPU_ANCHOR_MULTIBAND_DEFAULT_MAX_RANGES = 256;
+
+enum class FwbwGpuAnchorMultiBandFallbackReason : int32_t {
+    None = 0,
+    TooManyRanges = 1,
+    BufferTooSmall = 2,
+    UnsupportedSubset = 3
+};
+
+struct FwbwGpuAnchor {
+    int32_t row;
+    int32_t col;
+    int32_t rowRadius;
+    int32_t radius;
+};
+
+struct FwbwGpuAnchorMultiBandRange {
+    int32_t row;
+    int32_t colBegin; // Inclusive.
+    int32_t colEnd;   // Exclusive.
+};
+
+struct FwbwGpuAnchorMultiBandInfo {
+    int32_t rows;
+    int32_t cols;
+    int32_t anchorCount;
+    int32_t rawSegmentCount;
+    int32_t rangeCount;
+    int32_t mergedSegments;
+    int32_t maxRanges;
+    int32_t fallbackReason; // FwbwGpuAnchorMultiBandFallbackReason as int32_t.
+    uint64_t fullCells;
+    uint64_t activeBandCells;
+    double activeRatio;
+    int32_t firstActiveRow;
+    int32_t lastActiveRow; // Inclusive; -1 when no active row exists.
+};
+
 // V4.2 structure/feature layout only. These POD descriptors make C-alpha
 // coordinates and optional per-residue features GPU-addressable without
 // defining LoL score semantics. The V4.3 score kernel owns actual score
@@ -395,6 +443,68 @@ FwbwGpuStatus runFwbwGpuForwardBackwardBandedSkippedPrototype(
     uint64_t probCellCount,
     FwbwGpuResult* outputResult,
     FwbwGpuDiagonalBandInfo* outputBandInfo
+);
+
+FwbwGpuStatus prepareFwbwGpuAnchorMultiBandRangesCpu(
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuAnchor* anchors,
+    int32_t anchorCount,
+    int32_t maxRanges,
+    FwbwGpuAnchorMultiBandRange* outputRanges,
+    int32_t outputRangeCapacity,
+    FwbwGpuAnchorMultiBandInfo* outputInfo
+);
+
+FwbwGpuStatus validateFwbwGpuAnchorMultiBandRanges(
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuAnchorMultiBandRange* ranges,
+    int32_t rangeCount,
+    int32_t maxRanges,
+    FwbwGpuAnchorMultiBandInfo* outputInfo
+);
+
+int32_t isFwbwGpuAnchorMultiBandCellActive(
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuAnchorMultiBandRange* ranges,
+    int32_t rangeCount,
+    int32_t row,
+    int32_t col
+);
+
+// V5.2 CPU reference for the anchor-derived skipped-cell prototype. Scores and
+// gap parameters use the same convention as V5.1b: scores are already
+// temperature-scaled, gap parameters come from FwbwGpuParams.
+FwbwGpuStatus computeFwbwGpuAnchorMultiBandReferenceCpu(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair& pair,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    const FwbwGpuAnchorMultiBandRange* ranges,
+    int32_t rangeCount,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResult,
+    FwbwGpuAnchorMultiBandInfo* outputBandInfo
+);
+
+// V5.2 explicit dense-score anchor multi-band prototype. Supports one prepared
+// pair, dense score input, backtraceMode=0, finite parameters, and compact
+// prepared ranges only. Unsafe or too-fragmented plans return a stable status
+// and fallback reason; dense/full-matrix remains the default/reference path.
+FwbwGpuStatus runFwbwGpuForwardBackwardAnchorMultiBandPrototype(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair& pair,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    const FwbwGpuAnchorMultiBandRange* ranges,
+    int32_t rangeCount,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResult,
+    FwbwGpuAnchorMultiBandInfo* outputBandInfo
 );
 
 static const int32_t FWBW_GPU_MAC_PROTOTYPE_MAX_ROWS = 512;

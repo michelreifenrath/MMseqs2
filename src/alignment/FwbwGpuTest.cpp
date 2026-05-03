@@ -422,6 +422,70 @@ static GpuOutput runGpuBandedSkipped(
     return out;
 }
 
+static GpuOutput runCpuAnchorMultiBandReference(
+    const std::vector<float>& scaledScore,
+    int rows,
+    int cols,
+    const FwbwGpuParams& params,
+    const FwbwGpuAnchorMultiBandRange* ranges,
+    int32_t rangeCount,
+    FwbwGpuAnchorMultiBandInfo* info
+) {
+    GpuOutput out;
+    out.prob.assign(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0.0f);
+    out.result.pairId = -1;
+    out.result.status = -1;
+    out.result.maxP = 0.0f;
+    out.result.maxZm = 0.0f;
+    out.result.sumExp = 0.0f;
+    const FwbwGpuPair pair = makePair(0, rows, cols, 0, 0);
+    out.status = computeFwbwGpuAnchorMultiBandReferenceCpu(
+        params,
+        pair,
+        scaledScore.empty() ? nullptr : scaledScore.data(),
+        static_cast<uint64_t>(scaledScore.size()),
+        ranges,
+        rangeCount,
+        out.prob.empty() ? nullptr : out.prob.data(),
+        static_cast<uint64_t>(out.prob.size()),
+        &out.result,
+        info
+    );
+    return out;
+}
+
+static GpuOutput runGpuAnchorMultiBand(
+    const std::vector<float>& scaledScore,
+    int rows,
+    int cols,
+    const FwbwGpuParams& params,
+    const FwbwGpuAnchorMultiBandRange* ranges,
+    int32_t rangeCount,
+    FwbwGpuAnchorMultiBandInfo* info
+) {
+    GpuOutput out;
+    out.prob.assign(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0.0f);
+    out.result.pairId = -1;
+    out.result.status = -1;
+    out.result.maxP = 0.0f;
+    out.result.maxZm = 0.0f;
+    out.result.sumExp = 0.0f;
+    const FwbwGpuPair pair = makePair(0, rows, cols, 0, 0);
+    out.status = runFwbwGpuForwardBackwardAnchorMultiBandPrototype(
+        params,
+        pair,
+        scaledScore.empty() ? nullptr : scaledScore.data(),
+        static_cast<uint64_t>(scaledScore.size()),
+        ranges,
+        rangeCount,
+        out.prob.empty() ? nullptr : out.prob.data(),
+        static_cast<uint64_t>(out.prob.size()),
+        &out.result,
+        info
+    );
+    return out;
+}
+
 #ifdef HAVE_CUDA
 static GpuOutput runGpuStructureOnTheFly(
     const FwbwGpuStructureDb& targetDeviceDb,
@@ -1761,6 +1825,15 @@ static FwbwGpuDiagonalBand makeDiagonalBand(
     return band;
 }
 
+static FwbwGpuAnchor makeAnchor(int32_t row, int32_t col, int32_t rowRadius, int32_t radius) {
+    FwbwGpuAnchor anchor;
+    anchor.row = row;
+    anchor.col = col;
+    anchor.rowRadius = rowRadius;
+    anchor.radius = radius;
+    return anchor;
+}
+
 static CpuOutput runCpuBandedReference(
     const std::vector<float>& rawScore,
     int rows,
@@ -1916,6 +1989,212 @@ static bool compareSkippedBandedCase(
         printLimitedCellDiffs(cpu.prob, gpu.prob, rows, cols);
     }
     return pass;
+}
+
+static const char* anchorFallbackReasonName(int32_t reason) {
+    switch (static_cast<FwbwGpuAnchorMultiBandFallbackReason>(reason)) {
+        case FwbwGpuAnchorMultiBandFallbackReason::None: return "none";
+        case FwbwGpuAnchorMultiBandFallbackReason::TooManyRanges: return "too-many-ranges";
+        case FwbwGpuAnchorMultiBandFallbackReason::BufferTooSmall: return "buffer-too-small";
+        case FwbwGpuAnchorMultiBandFallbackReason::UnsupportedSubset: return "unsupported-subset";
+        default: return "unknown";
+    }
+}
+
+static bool compareAnchorMultiBandCase(
+    const char* name,
+    int rows,
+    int cols,
+    const char* scoreKind,
+    uint32_t seed,
+    const std::vector<FwbwGpuAnchor>& anchors,
+    int32_t maxRanges
+) {
+    ParamsCase pc = makeParams("C");
+    std::vector<float> raw = makeScores(rows, cols, scoreKind, seed);
+    std::vector<float> scaled(raw.size(), 0.0f);
+    for (size_t i = 0; i < raw.size(); ++i) {
+        scaled[i] = raw[i] / pc.params.temperature;
+    }
+
+    std::vector<FwbwGpuAnchorMultiBandRange> ranges(FWBW_GPU_ANCHOR_MULTIBAND_DEFAULT_MAX_RANGES);
+    FwbwGpuAnchorMultiBandInfo preparedInfo;
+    FwbwGpuStatus prepareStatus = prepareFwbwGpuAnchorMultiBandRangesCpu(
+        rows,
+        cols,
+        anchors.empty() ? nullptr : anchors.data(),
+        static_cast<int32_t>(anchors.size()),
+        maxRanges,
+        ranges.data(),
+        static_cast<int32_t>(ranges.size()),
+        &preparedInfo
+    );
+    if (prepareStatus != FwbwGpuStatus::Ok) {
+        std::printf("anchor-multiband-v52 %s rows=%d cols=%d fullCells=%llu activeBandCells=%llu activeRatio=%.6f anchors=%zu segments=%d mergedSegments=%d loopWorkCells=%llu fallback=%s prepareStatus=%d FAIL\n",
+                    name,
+                    rows,
+                    cols,
+                    static_cast<unsigned long long>(preparedInfo.fullCells),
+                    static_cast<unsigned long long>(preparedInfo.activeBandCells),
+                    preparedInfo.activeRatio,
+                    anchors.size(),
+                    preparedInfo.rangeCount,
+                    preparedInfo.mergedSegments,
+                    static_cast<unsigned long long>(preparedInfo.activeBandCells),
+                    anchorFallbackReasonName(preparedInfo.fallbackReason),
+                    static_cast<int>(prepareStatus));
+        return false;
+    }
+    ranges.resize(static_cast<size_t>(preparedInfo.rangeCount));
+
+    FwbwGpuAnchorMultiBandInfo cpuInfo;
+    GpuOutput cpu = runCpuAnchorMultiBandReference(scaled, rows, cols, pc.params, ranges.data(), preparedInfo.rangeCount, &cpuInfo);
+    FwbwGpuAnchorMultiBandInfo gpuInfo;
+    GpuOutput gpu = runGpuAnchorMultiBand(scaled, rows, cols, pc.params, ranges.data(), preparedInfo.rangeCount, &gpuInfo);
+    DiffStats diff = compareMatrices(cpu.prob, gpu.prob, rows, cols);
+    MatrixStats gpuStats = matrixStats(gpu.prob, rows, cols);
+    CpuOutput denseCpu = runCpuReference(raw, rows, cols, pc.params);
+    DiffStats qualityDiff = compareMatrices(denseCpu.prob, cpu.prob, rows, cols);
+    const double maxPDiff = std::abs(static_cast<double>(cpu.result.maxP) - static_cast<double>(gpu.result.maxP));
+    int outsideNonzero = 0;
+    for (int row = 0; row < rows; ++row) {
+        for (int col = 0; col < cols; ++col) {
+            if (isFwbwGpuAnchorMultiBandCellActive(rows, cols, ranges.data(), preparedInfo.rangeCount, row, col) == 0 &&
+                gpu.prob[static_cast<size_t>(row) * static_cast<size_t>(cols) + static_cast<size_t>(col)] != 0.0f) {
+                ++outsideNonzero;
+            }
+        }
+    }
+    const bool pass = cpu.status == FwbwGpuStatus::Ok &&
+                      gpu.status == FwbwGpuStatus::Ok &&
+                      cpu.result.status == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+                      gpu.result.status == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+                      cpuInfo.activeBandCells == gpuInfo.activeBandCells &&
+                      cpuInfo.fullCells == gpuInfo.fullCells &&
+                      diff.nanCount == 0 && diff.infCount == 0 &&
+                      gpuStats.nanCount == 0 && gpuStats.infCount == 0 &&
+                      outsideNonzero == 0 &&
+                      diff.maxAbs <= kAbsTolerance &&
+                      diff.maxRel <= kRelTolerance &&
+                      maxPDiff <= kMaxPDiffTolerance &&
+                      preparedInfo.activeBandCells < preparedInfo.fullCells;
+    std::printf("anchor-multiband-v52 %s rows=%d cols=%d fullCells=%llu activeBandCells=%llu activeRatio=%.6f anchors=%zu segments=%d mergedSegments=%d loopWorkCells=%llu fallback=%s maxAbs=%.9g maxRel=%.9g maxPDiff=%.9g denseLossMaxAbs=%.9g denseLossMeanAbs=%.9g outsidePosterior=zero note=V5.2-anchor-derived-skipped-cell-prototype-no-production-speedup-claim %s\n",
+                name,
+                rows,
+                cols,
+                static_cast<unsigned long long>(preparedInfo.fullCells),
+                static_cast<unsigned long long>(preparedInfo.activeBandCells),
+                preparedInfo.activeRatio,
+                anchors.size(),
+                preparedInfo.rangeCount,
+                preparedInfo.mergedSegments,
+                static_cast<unsigned long long>(preparedInfo.activeBandCells),
+                anchorFallbackReasonName(preparedInfo.fallbackReason),
+                diff.maxAbs,
+                diff.maxRel,
+                maxPDiff,
+                qualityDiff.maxAbs,
+                qualityDiff.meanAbs,
+                pass ? "PASS" : "FAIL");
+    if (!pass) {
+        printLimitedCellDiffs(cpu.prob, gpu.prob, rows, cols);
+    }
+    return pass;
+}
+
+static bool runAnchorMultiBandTests() {
+    std::printf("anchor-multiband-v52 note=V5.2 explicit anchor-derived compact multi-band preparation/prototype only; dense/full-matrix remains default/reference; no adaptive expansion or production dispatch\n");
+    std::printf("anchor-multiband-v52 supported-subset=dense-score single-pair FwBw probability prototype with backtraceMode=0 and prepared compact row ranges; outside posterior is zero\n");
+    bool ok = true;
+
+    ok = compareAnchorMultiBandCase(
+        "single-anchor-equivalent-single-band",
+        6,
+        8,
+        "diagonal",
+        921,
+        std::vector<FwbwGpuAnchor>{makeAnchor(2, 3, 8, 1)},
+        FWBW_GPU_ANCHOR_MULTIBAND_DEFAULT_MAX_RANGES
+    ) && ok;
+    ok = compareAnchorMultiBandCase(
+        "two-disjoint-anchors",
+        9,
+        12,
+        "anchors",
+        922,
+        std::vector<FwbwGpuAnchor>{makeAnchor(1, 1, 1, 1), makeAnchor(6, 9, 1, 1)},
+        FWBW_GPU_ANCHOR_MULTIBAND_DEFAULT_MAX_RANGES
+    ) && ok;
+    ok = compareAnchorMultiBandCase(
+        "overlapping-anchors-merge",
+        7,
+        9,
+        "normal",
+        923,
+        std::vector<FwbwGpuAnchor>{makeAnchor(3, 3, 1, 1), makeAnchor(3, 5, 1, 1)},
+        FWBW_GPU_ANCHOR_MULTIBAND_DEFAULT_MAX_RANGES
+    ) && ok;
+    ok = compareAnchorMultiBandCase(
+        "gapped-anchors-remain-disjoint",
+        8,
+        12,
+        "mostly_bad",
+        924,
+        std::vector<FwbwGpuAnchor>{makeAnchor(2, 1, 1, 1), makeAnchor(2, 9, 1, 1)},
+        FWBW_GPU_ANCHOR_MULTIBAND_DEFAULT_MAX_RANGES
+    ) && ok;
+    ok = compareAnchorMultiBandCase(
+        "nonsquare-positive-offset",
+        6,
+        10,
+        "anchors",
+        925,
+        std::vector<FwbwGpuAnchor>{makeAnchor(2, 4, 8, 2)},
+        FWBW_GPU_ANCHOR_MULTIBAND_DEFAULT_MAX_RANGES
+    ) && ok;
+    ok = compareAnchorMultiBandCase(
+        "nonsquare-negative-offset",
+        10,
+        6,
+        "random_uniform",
+        926,
+        std::vector<FwbwGpuAnchor>{makeAnchor(4, 1, 10, 1)},
+        FWBW_GPU_ANCHOR_MULTIBAND_DEFAULT_MAX_RANGES
+    ) && ok;
+
+    std::vector<FwbwGpuAnchorMultiBandRange> ranges(8);
+    const std::vector<FwbwGpuAnchor> fragmented = {
+        makeAnchor(0, 0, 0, 0),
+        makeAnchor(1, 3, 0, 0),
+        makeAnchor(2, 0, 0, 0)
+    };
+    FwbwGpuAnchorMultiBandInfo fallbackInfo;
+    const FwbwGpuStatus fallbackStatus = prepareFwbwGpuAnchorMultiBandRangesCpu(
+        4,
+        4,
+        fragmented.data(),
+        static_cast<int32_t>(fragmented.size()),
+        2,
+        ranges.data(),
+        2,
+        &fallbackInfo
+    );
+    const bool fallbackPass = fallbackStatus == FwbwGpuStatus::UnsupportedMode &&
+                              fallbackInfo.fallbackReason == static_cast<int32_t>(FwbwGpuAnchorMultiBandFallbackReason::TooManyRanges);
+    std::printf("anchor-multiband-v52 too-fragmented-fallback rows=4 cols=4 fullCells=%llu activeBandCells=%llu activeRatio=%.6f anchors=%zu segments=%d mergedSegments=%d loopWorkCells=0 fallback=%s status=%d %s\n",
+                static_cast<unsigned long long>(fallbackInfo.fullCells),
+                static_cast<unsigned long long>(fallbackInfo.activeBandCells),
+                fallbackInfo.activeRatio,
+                fragmented.size(),
+                fallbackInfo.rangeCount,
+                fallbackInfo.mergedSegments,
+                anchorFallbackReasonName(fallbackInfo.fallbackReason),
+                static_cast<int>(fallbackStatus),
+                fallbackPass ? "PASS" : "FAIL");
+    ok = fallbackPass && ok;
+
+    std::printf("anchor-multiband-v52 tests %s\n", ok ? "PASS" : "FAIL");
+    return ok;
 }
 
 static bool runDiagonalBandTests() {
@@ -3160,6 +3439,7 @@ int main(int argc, char** argv) {
     bool structureScoreOnly = false;
     bool structureOnTheFlyOnly = false;
     bool diagonalBandOnly = false;
+    bool anchorMultiBandOnly = false;
     bool realDataSmokeOnly = false;
     bool gpuMacOnly = false;
     bool gpuMacTraceOnly = false;
@@ -3178,6 +3458,8 @@ int main(int argc, char** argv) {
                  std::strcmp(argv[i], "--structure-score-onthefly") == 0) { structureOnTheFlyOnly = true; }
         else if (std::strcmp(argv[i], "--diagonal-band") == 0 ||
                  std::strcmp(argv[i], "--banding") == 0) { diagonalBandOnly = true; }
+        else if (std::strcmp(argv[i], "--anchor-multiband") == 0 ||
+                 std::strcmp(argv[i], "--anchor-bands") == 0) { anchorMultiBandOnly = true; }
         else if (std::strcmp(argv[i], "--real-data-smoke") == 0 ||
                  std::strcmp(argv[i], "--real-smoke") == 0) { realDataSmokeOnly = true; }
         else if (std::strcmp(argv[i], "--gpu-mac") == 0) { gpuMacOnly = true; }
@@ -3194,7 +3476,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--seed") == 0) { seed = static_cast<uint32_t>(std::strtoul(argValue(i, argc, argv), nullptr, 10)); }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--structure-score|--structure-on-the-fly|--diagonal-band|--banding|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--structure-score|--structure-on-the-fly|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -3251,6 +3533,13 @@ int main(int argc, char** argv) {
     if (all || diagonalBandOnly) {
         ok = runDiagonalBandTests() && ok;
         if (diagonalBandOnly) {
+            return ok ? 0 : 1;
+        }
+    }
+
+    if (all || anchorMultiBandOnly) {
+        ok = runAnchorMultiBandTests() && ok;
+        if (anchorMultiBandOnly) {
             return ok ? 0 : 1;
         }
     }

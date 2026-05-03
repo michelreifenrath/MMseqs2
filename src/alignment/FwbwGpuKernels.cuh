@@ -64,4 +64,14 @@ FwbwGpuStatus launchFwbwGpuBandedSkippedPrototypeKernel(
     FwbwGpuResult* d_result
 );
 
+FwbwGpuStatus launchFwbwGpuAnchorMultiBandPrototypeKernel(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair& pair,
+    const float* d_scaledScore,
+    const FwbwGpuAnchorMultiBandRange* d_ranges,
+    int32_t rangeCount,
+    float* d_outputProb,
+    FwbwGpuResult* d_result
+);
+
 #endif // FWBW_GPU_KERNELS_CUH
