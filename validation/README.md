@@ -1,14 +1,21 @@
-# FwBw GPU V10.3b Validation Harness
+# FwBw GPU V10.4 Validation Harness
 
 This directory contains the V10 validation harness for the FwBw GPU roadmap. It
 is intentionally small, deterministic, and opt-in. It does not change
 Foldseek/MMseqs2 defaults, production dispatch, CPU fallback behavior, or GPU
 enablement.
 
+For the V10.4 docs-first handoff runbook, see
+[`fwbw_gpu_v104_runbook.md`](fwbw_gpu_v104_runbook.md). The longer
+developer/user/troubleshooting guide lives in the docs repo at
+`/root/.openclaw/workspace/fwbw-lolalign-gpu/docs/fwbw_gpu_v104_developer_user_guide.md`.
+
 ## Status
 
 Current coverage:
 
+- V10.4 repo-local runbook for small validation commands, output locations,
+  safety defaults, and troubleshooting.
 - L0 synthetic fixture generation for score matrices.
 - L0 artifact comparison for float32 matrix/vector dumps.
 - L0 orchestration that records generator, CPU reference, GPU, and compare
@@ -227,7 +234,10 @@ Variant artifacts are written under:
 <out>/variants/mixed/gpu/<case_id>/posterior.float32.bin
 ```
 
-## Run V10.3b Harness
+## Run V10.4 Harness
+
+The same commands remain valid for V10.4. V10.4 changes documentation only; it
+does not change harness behavior or validation thresholds.
 
 CPU-only orchestration smoke:
 
