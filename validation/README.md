@@ -1,4 +1,4 @@
-# FwBw GPU V10.2 Validation Harness
+# FwBw GPU V10.3 Validation Harness
 
 This directory contains the V10 validation harness for the FwBw GPU roadmap. It
 is intentionally small, deterministic, and opt-in. It does not change
@@ -18,13 +18,19 @@ Current coverage:
   `fwbw_gpu_baseline_test --validation-artifacts`.
 - L1 synthetic CPU-vs-GPU posterior comparisons for `SYNTH-SMOKE`, and a small
   round-robin `SYNTH-REGRESSION` subset when requested.
+- V10.3 validation-side quality metrics from CPU/GPU posterior artifacts,
+  including per-case posterior deltas, metadata/recomputed `maxP`/`posteriorMax`
+  deltas, argmax cell deltas, local MAC-derived alignment range/CIGAR
+  comparisons, and dataset-level top-k/rank summaries.
+- Explicit `not_available` sections for banding and mixed-precision quality loss
+  until those paths write stable comparable validation artifacts.
 
 Deferred V10 work:
 
 - No external RCSB, CATH, SCOPe, ECOD, or AFDB downloads are performed here.
 - Full real-data regression corpus, remote homologs, repeats/multidomain real
   sets, long-protein stress cases, missing-coordinate real fixtures, weak-hit
-  quality gates, top-k overlap, rank correlation, Foldseek end-to-end
+  quality gates, production Foldseek top-k/rank validation, Foldseek end-to-end
   validation, large stress benchmarking, and production hardening remain later
   V10.x work.
 
@@ -97,6 +103,48 @@ CPU-only comparator smoke:
 python3 validation/scripts/compare_cpu_gpu.py --self-test
 ```
 
+## Quality Metrics
+
+`run_validation.py` now writes `quality_metrics_summary.json` and per-case JSON
+under `quality_metrics/cases/`. The quality summary is generated from the stable
+CPU/GPU posterior artifacts and metadata; it does not call production dispatch
+or change Foldseek/MMseqs2 defaults.
+
+Hard pass/fail metrics:
+
+- posterior artifact comparison status,
+- cells above tolerance,
+- NaN/Inf counts,
+- malformed or unreadable artifact failures.
+
+Informational V10.3 metrics:
+
+- per-case `max_abs_diff`, `max_rel_diff`, `mean_abs_diff`, `rms_diff`,
+  NaN/Inf counts, and cells above tolerance copied from the comparator,
+- metadata `maxP` delta and recomputed posterior `posteriorMax` delta,
+- CPU/GPU argmax cell equality and row/column deltas,
+- local MAC-derived `alignment_score`, `qStart`, `qEnd`, `tStart`, `tEnd`,
+  `alignment_length`, and CIGAR equality from each posterior artifact,
+- dataset-level top-k overlap for `k=1`, `k=5`, and `k=10` where enough cases
+  exist,
+- Spearman rank correlation using average ranks for exact ties.
+
+Ranking uses the derived local MAC alignment score when available. If that score
+cannot be derived, the summary falls back to recomputed `posteriorMax` and marks
+the fallback in JSON.
+
+The sections `banding_quality_loss` and `mixed_precision_quality_loss` are
+present in every summary. They are currently `status: not_available` because the
+stable artifact schema records dense FP32 posterior artifacts only; existing
+banding and half-storage helpers emit focused diagnostics but not comparable
+per-case artifact pairs for dataset aggregation.
+
+CPU-only quality smoke:
+
+```bash
+python3 validation/scripts/quality_metrics.py --self-test
+```
+
 ## Stable Posterior Artifacts
 
 The stable artifact path is independent of the old CSV `--dump` debug output.
@@ -128,7 +176,7 @@ Metadata records the case id, shape, dtype, byte order, layout, phase `V10.2`,
 generator seed/pattern/source fields where available, and deterministic
 command/build/runtime summaries.
 
-## Run V10.2 Harness
+## Run V10.3 Harness
 
 CPU-only orchestration smoke:
 
@@ -136,7 +184,7 @@ CPU-only orchestration smoke:
 python3 validation/scripts/run_validation.py \
   --dataset SYNTH-SMOKE \
   --skip-gpu \
-  --out /tmp/fwbw-v102-validation
+  --out /tmp/fwbw-v103-validation
 ```
 
 CPU+GPU L1 smoke comparison with a CUDA-capable binary:
@@ -145,10 +193,10 @@ CPU+GPU L1 smoke comparison with a CUDA-capable binary:
 python3 validation/scripts/run_validation.py \
   --dataset SYNTH-SMOKE \
   --binary /path/to/fwbw_gpu_baseline_test \
-  --out /tmp/fwbw-v102-validation
+  --out /tmp/fwbw-v103-validation
 ```
 
 This writes `validation_summary.json`, `artifact_compare_summary.json`, per-case
-artifact-generation logs, and per-case comparison JSON under the output
-directory. Missing binary or missing GPU is reported as explicit
-blocked/skipped status, not as a pass.
+artifact-generation logs, per-case comparison JSON, `quality_metrics_summary.json`,
+and per-case quality JSON under the output directory. Missing binary or missing
+GPU is reported as explicit blocked/skipped status, not as a pass.

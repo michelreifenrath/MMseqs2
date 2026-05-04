@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the V10.2 validation harness without changing production behavior."""
+"""Run the V10.3 validation harness without changing production behavior."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import compare_cpu_gpu  # noqa: E402
 import generate_synthetic_matrices  # noqa: E402
+import quality_metrics  # noqa: E402
 
 
 DEFAULT_REGRESSION_ARTIFACT_LIMIT = 30
@@ -321,7 +322,7 @@ def compare_available_artifacts(out_dir: Path, manifest_records: Sequence[Dict[s
 
 
 def parse_args() -> argparse.Namespace:
-    default_out = REPO_ROOT / "validation" / "benchmarks" / "results" / ("v10_2_" + timestamp())
+    default_out = REPO_ROOT / "validation" / "benchmarks" / "results" / ("v10_3_" + timestamp())
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", default="SYNTH-SMOKE", choices=("SYNTH-SMOKE", "SYNTH-REGRESSION"))
     parser.add_argument("--out", type=Path, default=default_out, help="validation run output directory")
@@ -358,19 +359,42 @@ def main() -> int:
     manifest_records = load_manifest(manifest_path)
     artifact_records = select_artifact_records(args.dataset, manifest_records, args.artifact_limit)
     compare_self_test = compare_cpu_gpu.self_test()
+    quality_self_test = quality_metrics.self_test()
 
     bin_status = binary_status(args.binary)
     gpu_probe = {"status": "skipped_by_request"} if args.skip_gpu else nvidia_smi_status()
     if args.require_gpu and gpu_probe.get("status") != "available":
+        artifact_compare = {
+            "status": "blocked_missing_gpu",
+            "compared": 0,
+            "missing_cpu_artifacts": len(artifact_records),
+            "missing_gpu_artifacts": len(artifact_records),
+        }
+        write_json(out_dir / "artifact_compare_summary.json", artifact_compare)
+        quality_summary = quality_metrics.write_quality_summary(out_dir, artifact_records, artifact_compare, args.dataset)
         summary = {
-            "phase": "V10.2",
+            "phase": "V10.3",
             "status": "blocked_missing_gpu",
             "dataset": args.dataset,
             "out_dir": str(out_dir),
             "generator": {"status": "pass", **generator_result},
             "compare_self_test": compare_self_test,
+            "quality_self_test": {
+                "status": quality_self_test["status"],
+                "cases": quality_self_test["cases"],
+                "self_test": True,
+            },
             "binary": bin_status,
             "gpu_probe": gpu_probe,
+            "artifact_compare": artifact_compare,
+            "quality_metrics": {
+                "status": quality_summary.get("status"),
+                "summary": str(out_dir / "quality_metrics_summary.json"),
+                "per_case_reports_dir": quality_summary.get("per_case_reports_dir"),
+                "dataset_rank_metrics": quality_summary.get("dataset_rank_metrics"),
+                "banding_quality_loss": quality_summary.get("banding_quality_loss"),
+                "mixed_precision_quality_loss": quality_summary.get("mixed_precision_quality_loss"),
+            },
             "error": "--require-gpu was requested but no usable GPU was detected",
         }
         summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -462,6 +486,18 @@ def main() -> int:
             }
             artifact_compare = compare_available_artifacts(out_dir, artifact_records)
 
+    try:
+        quality_summary = quality_metrics.write_quality_summary(out_dir, artifact_records, artifact_compare, args.dataset)
+    except Exception as exc:  # noqa: BLE001 - persist validation failures in JSON.
+        quality_summary = {
+            "phase": "V10.3",
+            "status": "fail",
+            "dataset": args.dataset,
+            "out_dir": str(out_dir),
+            "error": str(exc),
+        }
+        write_json(out_dir / "quality_metrics_summary.json", quality_summary)
+
     if artifact_compare["status"] == "pass":
         overall_status = "pass"
         exit_code = 0
@@ -480,9 +516,12 @@ def main() -> int:
     else:
         overall_status = "fail_artifact_compare"
         exit_code = 1
+    if quality_summary.get("status") == "fail":
+        overall_status = "fail_quality_metrics"
+        exit_code = 1
 
     summary = {
-        "phase": "V10.2",
+        "phase": "V10.3",
         "status": overall_status,
         "dataset": args.dataset,
         "out_dir": str(out_dir),
@@ -500,17 +539,30 @@ def main() -> int:
         },
         "generator": {"status": "pass", **generator_result},
         "compare_self_test": compare_self_test,
+        "quality_self_test": {
+            "status": quality_self_test["status"],
+            "cases": quality_self_test["cases"],
+            "self_test": True,
+        },
         "binary": bin_status,
         "artifact_generation": artifact_generation,
         "cpu_reference": cpu_reference,
         "gpu": gpu_status,
         "artifact_compare": artifact_compare,
+        "quality_metrics": {
+            "status": quality_summary.get("status"),
+            "summary": str(out_dir / "quality_metrics_summary.json"),
+            "per_case_reports_dir": quality_summary.get("per_case_reports_dir"),
+            "dataset_rank_metrics": quality_summary.get("dataset_rank_metrics"),
+            "banding_quality_loss": quality_summary.get("banding_quality_loss"),
+            "mixed_precision_quality_loss": quality_summary.get("mixed_precision_quality_loss"),
+        },
         "deferred": [
             "external RCSB/CATH/SCOPe/ECOD/AFDB downloads",
             "full real-data regression corpus",
             "remote homolog and weak-hit quality sets",
             "large stress benchmark",
-            "top-k overlap and rank correlation",
+            "production Foldseek top-k/rank validation over real search outputs",
             "Foldseek end-to-end validation",
             "production hardening and readiness claims",
         ],
@@ -519,7 +571,7 @@ def main() -> int:
     print(
         "validation status={status} dataset={dataset} cases={cases} "
         "artifact_cases={artifact_cases} cpu_reference={cpu_status} gpu={gpu_status} "
-        "compare={compare_status} summary={summary}".format(
+        "compare={compare_status} quality={quality_status} summary={summary}".format(
             status=summary["status"],
             dataset=args.dataset,
             cases=generator_result["cases"],
@@ -527,6 +579,7 @@ def main() -> int:
             cpu_status=cpu_reference["status"],
             gpu_status=gpu_status["status"],
             compare_status=artifact_compare["status"],
+            quality_status=quality_summary.get("status"),
             summary=summary_path,
         )
     )
