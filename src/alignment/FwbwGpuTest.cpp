@@ -6046,6 +6046,258 @@ static bool runPipelineIntegrationConfigTests() {
     return ok;
 }
 
+static const char* pipelineResultSourceName(int32_t source) {
+    if (source == static_cast<int32_t>(FwbwGpuPipelineResultSource::GpuPrototype)) {
+        return "gpu_prototype";
+    }
+    if (source == static_cast<int32_t>(FwbwGpuPipelineResultSource::CpuFallback)) {
+        return "cpu_fallback";
+    }
+    return "unknown";
+}
+
+static FwbwGpuPipelineCpuResultMapInput makeCpuPipelineInput(
+    int32_t inputIndex,
+    uint32_t targetKey,
+    uint32_t queryLen,
+    uint32_t targetLen,
+    float score1,
+    float score2,
+    uint32_t cigarLen,
+    int32_t accepted
+) {
+    FwbwGpuPipelineCpuResultMapInput input;
+    std::memset(&input, 0, sizeof(input));
+    input.inputIndex = inputIndex;
+    input.targetKey = targetKey;
+    input.queryLen = queryLen;
+    input.targetLen = targetLen;
+    input.score1 = score1;
+    input.score2 = score2;
+    input.qStartPos = 1;
+    input.qEndPos = static_cast<int32_t>(cigarLen);
+    input.dbStartPos = 2;
+    input.dbEndPos = static_cast<int32_t>(cigarLen + 1);
+    input.qcov = static_cast<float>(cigarLen) / static_cast<float>(queryLen);
+    input.dbcov = static_cast<float>(cigarLen) / static_cast<float>(targetLen);
+    input.seqId = 0.50f;
+    input.evalue = 0.0;
+    input.identicalAACnt = static_cast<int32_t>(cigarLen / 2);
+    input.cigarLen = cigarLen;
+    input.accepted = accepted;
+    return input;
+}
+
+static FwbwGpuPipelineGpuResultMapInput makeGpuPipelineInput(
+    int32_t inputIndex,
+    uint32_t targetKey,
+    uint32_t queryLen,
+    uint32_t targetLen,
+    float fwbwMaxP,
+    float macScore,
+    uint32_t cigarLen,
+    FwbwGpuStatus status,
+    int32_t accepted
+) {
+    FwbwGpuPipelineGpuResultMapInput input;
+    std::memset(&input, 0, sizeof(input));
+    input.inputIndex = inputIndex;
+    input.targetKey = targetKey;
+    input.queryLen = queryLen;
+    input.targetLen = targetLen;
+    input.fwbwResult.pairId = inputIndex;
+    input.fwbwResult.status = static_cast<int32_t>(status);
+    input.fwbwResult.maxP = fwbwMaxP;
+    input.fwbwResult.maxZm = 7.0f + static_cast<float>(inputIndex);
+    input.fwbwResult.sumExp = 3.0f + static_cast<float>(inputIndex);
+    input.macResult.status = static_cast<int32_t>(status);
+    input.macResult.posteriorMax = fwbwMaxP;
+    input.macResult.score = macScore;
+    input.macResult.qStart = 1;
+    input.macResult.qEnd = static_cast<int32_t>(cigarLen);
+    input.macResult.tStart = 2;
+    input.macResult.tEnd = static_cast<int32_t>(cigarLen + 1);
+    input.qcov = static_cast<float>(cigarLen) / static_cast<float>(queryLen);
+    input.dbcov = static_cast<float>(cigarLen) / static_cast<float>(targetLen);
+    input.seqId = 0.50f;
+    input.evalue = 0.0;
+    input.identicalAACnt = static_cast<int32_t>(cigarLen / 2);
+    input.cigarLen = cigarLen;
+    input.accepted = accepted;
+    return input;
+}
+
+static bool mapCpuPipelineFields(
+    const FwbwGpuPipelineCpuResultMapInput& input,
+    FwbwGpuPipelineResultFields& fields
+) {
+    const FwbwGpuStatus status = mapFwbwCpuAlignmentToPipelineResultFields(input, &fields);
+    return status == FwbwGpuStatus::Ok;
+}
+
+static bool mapGpuPipelineFields(
+    const FwbwGpuPipelineGpuResultMapInput& input,
+    FwbwGpuPipelineResultFields& fields,
+    FwbwGpuStatus expectedStatus
+) {
+    const FwbwGpuStatus status = mapFwbwGpuPrototypeToPipelineResultFields(input, &fields);
+    return status == expectedStatus;
+}
+
+static bool runPipelineResultMergeTests() {
+    bool ok = true;
+
+    FwbwGpuPipelineResultFields cpuMapped;
+    const FwbwGpuPipelineCpuResultMapInput cpuInput =
+        makeCpuPipelineInput(10, 901, 24, 30, 0.875f, 42.75f, 12, 1);
+    const FwbwGpuStatus cpuStatus = mapFwbwCpuAlignmentToPipelineResultFields(cpuInput, &cpuMapped);
+    const bool cpuPass =
+        cpuStatus == FwbwGpuStatus::Ok &&
+        cpuMapped.source == static_cast<int32_t>(FwbwGpuPipelineResultSource::CpuFallback) &&
+        cpuMapped.score == 42 &&
+        cpuMapped.alnLength == cpuInput.cigarLen &&
+        cpuMapped.evalue == 0.0 &&
+        cpuMapped.outputCompatible == 1;
+    std::printf(
+        "result-merge-v83 phase=V8.3 map=cpu targetKey=%u score=%d score1=%.6f score2=%.6f qcov=%.6f dbcov=%.6f seqId=%.6f evalue=%.1f alnLength=%u source=%s outputCompatible=%d %s\n",
+        cpuMapped.targetKey,
+        cpuMapped.score,
+        cpuMapped.score1,
+        cpuMapped.score2,
+        cpuMapped.qcov,
+        cpuMapped.dbcov,
+        cpuMapped.seqId,
+        cpuMapped.evalue,
+        cpuMapped.alnLength,
+        pipelineResultSourceName(cpuMapped.source),
+        cpuMapped.outputCompatible,
+        cpuPass ? "PASS" : "FAIL"
+    );
+    ok = cpuPass && ok;
+
+    FwbwGpuPipelineResultFields gpuMapped;
+    const FwbwGpuPipelineGpuResultMapInput gpuInput =
+        makeGpuPipelineInput(11, 902, 24, 30, 0.9375f, 55.90f, 14, FwbwGpuStatus::Ok, 1);
+    const FwbwGpuStatus gpuStatus = mapFwbwGpuPrototypeToPipelineResultFields(gpuInput, &gpuMapped);
+    const bool gpuPass =
+        gpuStatus == FwbwGpuStatus::Ok &&
+        gpuMapped.source == static_cast<int32_t>(FwbwGpuPipelineResultSource::GpuPrototype) &&
+        gpuMapped.score == 55 &&
+        gpuMapped.score1 == gpuInput.macResult.posteriorMax &&
+        gpuMapped.score2 == gpuInput.macResult.score &&
+        gpuMapped.fwbwResult.maxP == gpuInput.fwbwResult.maxP &&
+        gpuMapped.alnLength == gpuInput.cigarLen &&
+        gpuMapped.evalue == 0.0 &&
+        gpuMapped.outputCompatible == 1;
+    std::printf(
+        "result-merge-v83 phase=V8.3 map=gpu pairId=%d targetKey=%u score=%d fwbwMaxP=%.6f macPosteriorMax=%.6f macScore=%.6f qRange=%d-%d tRange=%d-%d evalue=%.1f source=%s outputCompatible=%d %s\n",
+        gpuMapped.fwbwResult.pairId,
+        gpuMapped.targetKey,
+        gpuMapped.score,
+        gpuMapped.fwbwResult.maxP,
+        gpuMapped.macResult.posteriorMax,
+        gpuMapped.macResult.score,
+        gpuMapped.qStartPos,
+        gpuMapped.qEndPos,
+        gpuMapped.dbStartPos,
+        gpuMapped.dbEndPos,
+        gpuMapped.evalue,
+        pipelineResultSourceName(gpuMapped.source),
+        gpuMapped.outputCompatible,
+        gpuPass ? "PASS" : "FAIL"
+    );
+    ok = gpuPass && ok;
+
+    std::vector<FwbwGpuPipelineMergeCandidate> candidates(4);
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        std::memset(&candidates[i], 0, sizeof(candidates[i]));
+        candidates[i].inputIndex = static_cast<int32_t>(i);
+    }
+
+    ok = mapCpuPipelineFields(makeCpuPipelineInput(0, 200, 32, 40, 0.70f, 45.0f, 16, 1), candidates[0].cpuFields) && ok;
+    ok = mapGpuPipelineFields(makeGpuPipelineInput(0, 200, 32, 40, 0.91f, 60.0f, 16, FwbwGpuStatus::Ok, 1), candidates[0].gpuFields, FwbwGpuStatus::Ok) && ok;
+    candidates[0].preferGpu = 1;
+
+    ok = mapCpuPipelineFields(makeCpuPipelineInput(1, 150, 32, 30, 0.83f, 70.0f, 15, 1), candidates[1].cpuFields) && ok;
+    ok = mapGpuPipelineFields(makeGpuPipelineInput(1, 150, 32, 30, 0.00f, 70.0f, 15, FwbwGpuStatus::CudaUnavailable, 1), candidates[1].gpuFields, FwbwGpuStatus::CudaUnavailable) && ok;
+    candidates[1].preferGpu = 1;
+
+    ok = mapCpuPipelineFields(makeCpuPipelineInput(2, 120, 32, 20, 0.72f, 60.0f, 12, 1), candidates[2].cpuFields) && ok;
+    ok = mapGpuPipelineFields(makeGpuPipelineInput(2, 120, 32, 20, 0.88f, 61.0f, 12, FwbwGpuStatus::Ok, 1), candidates[2].gpuFields, FwbwGpuStatus::Ok) && ok;
+    candidates[2].preferGpu = 0;
+
+    ok = mapCpuPipelineFields(makeCpuPipelineInput(3, 100, 32, 18, 0.50f, 90.0f, 10, 0), candidates[3].cpuFields) && ok;
+    ok = mapGpuPipelineFields(makeGpuPipelineInput(3, 100, 32, 18, 0.50f, 90.0f, 10, FwbwGpuStatus::Ok, 0), candidates[3].gpuFields, FwbwGpuStatus::Ok) && ok;
+    candidates[3].preferGpu = 1;
+
+    std::vector<FwbwGpuPipelineResultFields> merged(4);
+    FwbwGpuPipelineMergeStats stats;
+    const FwbwGpuStatus mergeStatus = mergeFwbwGpuPipelineResultFieldsForTest(
+        candidates.data(),
+        static_cast<int32_t>(candidates.size()),
+        merged.data(),
+        static_cast<int32_t>(merged.size()),
+        &stats
+    );
+    const bool orderPass =
+        mergeStatus == FwbwGpuStatus::Ok &&
+        stats.outputResults == 3 &&
+        stats.gpuSelected == 1 &&
+        stats.cpuFallbackSelected == 2 &&
+        stats.rejectedCandidates == 1 &&
+        merged[0].targetKey == 150 &&
+        merged[1].targetKey == 120 &&
+        merged[2].targetKey == 200 &&
+        merged[0].source == static_cast<int32_t>(FwbwGpuPipelineResultSource::CpuFallback) &&
+        merged[1].source == static_cast<int32_t>(FwbwGpuPipelineResultSource::CpuFallback) &&
+        merged[2].source == static_cast<int32_t>(FwbwGpuPipelineResultSource::GpuPrototype);
+    std::printf(
+        "result-merge-v83 phase=V8.3 merge status=%d(%s) inputs=%d outputs=%d gpuSelected=%d cpuFallback=%d rejected=%d order=%u,%u,%u sources=%s,%s,%s deterministicOrder=%d productionComparatorCompatible=%d %s\n",
+        stats.status,
+        tokenString(fwbwGpuStatusMessage(static_cast<FwbwGpuStatus>(stats.status))).c_str(),
+        stats.inputCandidates,
+        stats.outputResults,
+        stats.gpuSelected,
+        stats.cpuFallbackSelected,
+        stats.rejectedCandidates,
+        merged[0].targetKey,
+        merged[1].targetKey,
+        merged[2].targetKey,
+        pipelineResultSourceName(merged[0].source),
+        pipelineResultSourceName(merged[1].source),
+        pipelineResultSourceName(merged[2].source),
+        stats.deterministicOrder,
+        stats.productionComparatorCompatible,
+        orderPass ? "PASS" : "FAIL"
+    );
+    ok = orderPass && ok;
+
+    const bool semanticsPass =
+        stats.productionHookEnabled == 0 &&
+        stats.defaultUnchanged == 1 &&
+        stats.outputFormatPreserved == 1 &&
+        stats.topKApplied == 0 &&
+        stats.topKDeferred == 1 &&
+        stats.evalueSemanticsPreserved == 1 &&
+        stats.bitscoreSemanticsPreserved == 1 &&
+        stats.lolScoreSemanticsPreserved == 1;
+    std::printf(
+        "result-merge-v83 phase=V8.3 semantics productionHookEnabled=%d defaultUnchanged=%d outputFormatPreserved=%d topKApplied=%d topKDeferred=%d evalueSemanticsPreserved=%d bitscoreSemanticsPreserved=%d lolScoreSemanticsPreserved=%d exactProductionMerge=deferred_requires_broader_output_format_semantics %s\n",
+        stats.productionHookEnabled,
+        stats.defaultUnchanged,
+        stats.outputFormatPreserved,
+        stats.topKApplied,
+        stats.topKDeferred,
+        stats.evalueSemanticsPreserved,
+        stats.bitscoreSemanticsPreserved,
+        stats.lolScoreSemanticsPreserved,
+        semanticsPass ? "PASS" : "FAIL"
+    );
+    ok = semanticsPass && ok;
+    std::printf("result-merge-v83 tests %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool isOneOf(const std::string& value, const char* a, const char* b, const char* c = nullptr) {
     return value == a || value == b || (c != nullptr && value == c);
 }
@@ -6612,6 +6864,7 @@ int main(int argc, char** argv) {
     bool cudaGraphsOnly = false;
     bool architectureOnly = false;
     bool pipelineIntegrationOnly = false;
+    bool resultMergeOnly = false;
     bool realDataSmokeOnly = false;
     bool gpuMacOnly = false;
     bool gpuMacTraceOnly = false;
@@ -6660,6 +6913,9 @@ int main(int argc, char** argv) {
                  std::strcmp(argv[i], "--pipeline-entry") == 0 ||
                  std::strcmp(argv[i], "--integration-config") == 0 ||
                  std::strcmp(argv[i], "--pipeline-integration") == 0) { pipelineIntegrationOnly = true; }
+        else if (std::strcmp(argv[i], "--pipeline-result-merge") == 0 ||
+                 std::strcmp(argv[i], "--result-merge-v83") == 0 ||
+                 std::strcmp(argv[i], "--result-merge") == 0) { resultMergeOnly = true; }
         else if (std::strcmp(argv[i], "--real-data-smoke") == 0 ||
                  std::strcmp(argv[i], "--real-smoke") == 0) { realDataSmokeOnly = true; }
         else if (std::strcmp(argv[i], "--gpu-mac") == 0) { gpuMacOnly = true; }
@@ -6742,7 +6998,7 @@ int main(int argc, char** argv) {
         }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--pipeline-cli|--pipeline-entry|--integration-config|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--pipeline-cli|--pipeline-entry|--integration-config|--pipeline-result-merge|--result-merge-v83|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -6813,6 +7069,13 @@ int main(int argc, char** argv) {
     if (all || pipelineIntegrationOnly) {
         ok = runPipelineIntegrationConfigTests() && ok;
         if (pipelineIntegrationOnly) {
+            return ok ? 0 : 1;
+        }
+    }
+
+    if (all || resultMergeOnly) {
+        ok = runPipelineResultMergeTests() && ok;
+        if (resultMergeOnly) {
             return ok ? 0 : 1;
         }
     }

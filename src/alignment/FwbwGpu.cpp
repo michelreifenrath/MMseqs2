@@ -144,6 +144,90 @@ void setIntegrationDecision(
     copyFixedString(decision.reason, FWBW_GPU_INTEGRATION_REASON_CAPACITY, reason);
 }
 
+void clearPipelineResultFields(
+    FwbwGpuPipelineResultFields& fields,
+    FwbwGpuPipelineResultSource source,
+    FwbwGpuStatus status
+) {
+    std::memset(&fields, 0, sizeof(fields));
+    fields.source = static_cast<int32_t>(source);
+    fields.status = static_cast<int32_t>(status);
+    fields.fwbwResult.status = static_cast<int32_t>(status);
+    fields.macResult.status = static_cast<int32_t>(status);
+    fields.outputCompatible = 0;
+    fields.productionComparatorCompatible = 1;
+    fields.evalueSemanticsPreserved = 0;
+    fields.bitscoreSemanticsPreserved = 0;
+    fields.lolScoreSemanticsPreserved = 0;
+    fields.productionMergeDeferred = 1;
+}
+
+void clearPipelineMergeStats(FwbwGpuPipelineMergeStats& stats, FwbwGpuStatus status) {
+    std::memset(&stats, 0, sizeof(stats));
+    stats.status = static_cast<int32_t>(status);
+    stats.deterministicOrder = 1;
+    stats.productionComparatorCompatible = 1;
+    stats.topKApplied = 0;
+    stats.topKDeferred = 1;
+    stats.outputFormatPreserved = 1;
+    stats.evalueSemanticsPreserved = 1;
+    stats.bitscoreSemanticsPreserved = 1;
+    stats.lolScoreSemanticsPreserved = 1;
+    stats.productionHookEnabled = 0;
+    stats.defaultUnchanged = 1;
+}
+
+bool finitePipelineScalars(float score1, float score2, float qcov, float dbcov, float seqId, double evalue) {
+    return std::isfinite(score1) &&
+           std::isfinite(score2) &&
+           std::isfinite(qcov) &&
+           std::isfinite(dbcov) &&
+           std::isfinite(seqId) &&
+           std::isfinite(evalue);
+}
+
+int32_t pipelineScoreCast(float score) {
+    if (!std::isfinite(score)) {
+        return 0;
+    }
+    return static_cast<int32_t>(score);
+}
+
+void finalizePipelineFields(FwbwGpuPipelineResultFields& fields) {
+    const bool okStatus = fields.status == static_cast<int32_t>(FwbwGpuStatus::Ok);
+    const bool finite = finitePipelineScalars(
+        fields.score1,
+        fields.score2,
+        fields.qcov,
+        fields.dbcov,
+        fields.seqId,
+        fields.evalue
+    );
+    const bool lengthsOk = fields.queryLen > 0 && fields.targetLen > 0 && fields.alnLength == fields.cigarLen;
+    fields.outputCompatible = (okStatus && finite && lengthsOk) ? 1 : 0;
+    fields.productionComparatorCompatible = 1;
+    fields.evalueSemanticsPreserved = (finite && fields.evalue == 0.0) ? 1 : 0;
+    fields.bitscoreSemanticsPreserved = finite ? 1 : 0;
+    fields.lolScoreSemanticsPreserved = finite ? 1 : 0;
+    fields.productionMergeDeferred = 1;
+}
+
+bool comparePipelineResultFields(const FwbwGpuPipelineResultFields& first, const FwbwGpuPipelineResultFields& second) {
+    if (first.evalue != second.evalue) {
+        return first.evalue < second.evalue;
+    }
+    if (first.score != second.score) {
+        return first.score > second.score;
+    }
+    if (first.targetLen != second.targetLen) {
+        return first.targetLen < second.targetLen;
+    }
+    if (first.targetKey != second.targetKey) {
+        return first.targetKey < second.targetKey;
+    }
+    return first.inputIndex < second.inputIndex;
+}
+
 FwbwGpuArchitecturePath classifyFwbwGpuArchitecturePath(int32_t smMajor, int32_t smMinor) {
     if (smMajor >= 9) {
         return FwbwGpuArchitecturePath::HopperOptional;
@@ -3655,6 +3739,150 @@ FwbwGpuStatus decideFwbwGpuPipelineIntegration(
     const FwbwGpuStatus status = fallbackAllowed ? FwbwGpuStatus::Ok : FwbwGpuStatus::UnsupportedMode;
     setIntegrationDecision(decision, status, fallbackReason, reasonText);
     *outputDecision = decision;
+    return status;
+}
+
+FwbwGpuStatus mapFwbwCpuAlignmentToPipelineResultFields(
+    const FwbwGpuPipelineCpuResultMapInput& input,
+    FwbwGpuPipelineResultFields* outputFields
+) {
+    if (outputFields == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    clearPipelineResultFields(*outputFields, FwbwGpuPipelineResultSource::CpuFallback, FwbwGpuStatus::Ok);
+    outputFields->inputIndex = input.inputIndex;
+    outputFields->targetKey = input.targetKey;
+    outputFields->queryLen = input.queryLen;
+    outputFields->targetLen = input.targetLen;
+    outputFields->accepted = input.accepted != 0 ? 1 : 0;
+    outputFields->score1 = input.score1;
+    outputFields->score2 = input.score2;
+    outputFields->score = pipelineScoreCast(input.score2);
+    outputFields->qcov = input.qcov;
+    outputFields->dbcov = input.dbcov;
+    outputFields->seqId = input.seqId;
+    outputFields->evalue = input.evalue;
+    outputFields->alnLength = input.cigarLen;
+    outputFields->qStartPos = input.qStartPos;
+    outputFields->qEndPos = input.qEndPos;
+    outputFields->dbStartPos = input.dbStartPos;
+    outputFields->dbEndPos = input.dbEndPos;
+    outputFields->identicalAACnt = input.identicalAACnt;
+    outputFields->cigarLen = input.cigarLen;
+    outputFields->fwbwResult.pairId = input.inputIndex;
+    outputFields->fwbwResult.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    outputFields->fwbwResult.maxP = input.score1;
+    outputFields->fwbwResult.maxZm = 0.0f;
+    outputFields->fwbwResult.sumExp = 0.0f;
+    outputFields->macResult.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    outputFields->macResult.posteriorMax = input.score1;
+    outputFields->macResult.score = input.score2;
+    outputFields->macResult.qStart = input.qStartPos;
+    outputFields->macResult.qEnd = input.qEndPos;
+    outputFields->macResult.tStart = input.dbStartPos;
+    outputFields->macResult.tEnd = input.dbEndPos;
+    finalizePipelineFields(*outputFields);
+    return outputFields->outputCompatible != 0 ? FwbwGpuStatus::Ok : FwbwGpuStatus::InvalidInput;
+}
+
+FwbwGpuStatus mapFwbwGpuPrototypeToPipelineResultFields(
+    const FwbwGpuPipelineGpuResultMapInput& input,
+    FwbwGpuPipelineResultFields* outputFields
+) {
+    if (outputFields == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    FwbwGpuStatus status = static_cast<FwbwGpuStatus>(input.fwbwResult.status);
+    if (status == FwbwGpuStatus::Ok) {
+        status = static_cast<FwbwGpuStatus>(input.macResult.status);
+    }
+    clearPipelineResultFields(*outputFields, FwbwGpuPipelineResultSource::GpuPrototype, status);
+    outputFields->inputIndex = input.inputIndex;
+    outputFields->targetKey = input.targetKey;
+    outputFields->queryLen = input.queryLen;
+    outputFields->targetLen = input.targetLen;
+    outputFields->accepted = input.accepted != 0 ? 1 : 0;
+    outputFields->score1 = input.macResult.posteriorMax;
+    outputFields->score2 = input.macResult.score;
+    outputFields->score = pipelineScoreCast(input.macResult.score);
+    outputFields->qcov = input.qcov;
+    outputFields->dbcov = input.dbcov;
+    outputFields->seqId = input.seqId;
+    outputFields->evalue = input.evalue;
+    outputFields->alnLength = input.cigarLen;
+    outputFields->qStartPos = input.macResult.qStart;
+    outputFields->qEndPos = input.macResult.qEnd;
+    outputFields->dbStartPos = input.macResult.tStart;
+    outputFields->dbEndPos = input.macResult.tEnd;
+    outputFields->identicalAACnt = input.identicalAACnt;
+    outputFields->cigarLen = input.cigarLen;
+    outputFields->fwbwResult = input.fwbwResult;
+    outputFields->macResult = input.macResult;
+    outputFields->status = static_cast<int32_t>(status);
+    outputFields->fwbwResult.status = input.fwbwResult.status;
+    outputFields->macResult.status = input.macResult.status;
+    finalizePipelineFields(*outputFields);
+    return outputFields->outputCompatible != 0 ? FwbwGpuStatus::Ok : status;
+}
+
+FwbwGpuStatus mergeFwbwGpuPipelineResultFieldsForTest(
+    const FwbwGpuPipelineMergeCandidate* candidates,
+    int32_t candidateCount,
+    FwbwGpuPipelineResultFields* outputFields,
+    int32_t outputCapacity,
+    FwbwGpuPipelineMergeStats* outputStats
+) {
+    FwbwGpuPipelineMergeStats localStats;
+    FwbwGpuPipelineMergeStats& stats = outputStats != nullptr ? *outputStats : localStats;
+    clearPipelineMergeStats(stats, FwbwGpuStatus::InvalidInput);
+    if (candidateCount < 0 || outputCapacity < 0 ||
+        (candidateCount > 0 && candidates == nullptr) ||
+        (outputCapacity > 0 && outputFields == nullptr)) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    stats.inputCandidates = candidateCount;
+
+    std::vector<FwbwGpuPipelineResultFields> selected;
+    selected.reserve(static_cast<size_t>(candidateCount));
+    for (int32_t i = 0; i < candidateCount; ++i) {
+        const FwbwGpuPipelineMergeCandidate& candidate = candidates[i];
+        const bool useGpu =
+            candidate.preferGpu != 0 &&
+            candidate.gpuFields.outputCompatible != 0 &&
+            candidate.gpuFields.accepted != 0 &&
+            candidate.gpuFields.status == static_cast<int32_t>(FwbwGpuStatus::Ok);
+        const FwbwGpuPipelineResultFields& chosen = useGpu ? candidate.gpuFields : candidate.cpuFields;
+        if (chosen.outputCompatible != 0 &&
+            chosen.accepted != 0 &&
+            chosen.status == static_cast<int32_t>(FwbwGpuStatus::Ok)) {
+            selected.push_back(chosen);
+            if (useGpu) {
+                stats.gpuSelected++;
+            } else {
+                stats.cpuFallbackSelected++;
+            }
+        } else {
+            stats.rejectedCandidates++;
+        }
+    }
+
+    std::sort(selected.begin(), selected.end(), comparePipelineResultFields);
+    stats.outputResults = static_cast<int32_t>(selected.size());
+    for (size_t i = 0; i < selected.size(); ++i) {
+        const FwbwGpuPipelineResultFields& fields = selected[i];
+        if (fields.productionComparatorCompatible == 0) { stats.productionComparatorCompatible = 0; }
+        if (fields.evalueSemanticsPreserved == 0) { stats.evalueSemanticsPreserved = 0; }
+        if (fields.bitscoreSemanticsPreserved == 0) { stats.bitscoreSemanticsPreserved = 0; }
+        if (fields.lolScoreSemanticsPreserved == 0) { stats.lolScoreSemanticsPreserved = 0; }
+        if (static_cast<int32_t>(i) < outputCapacity) {
+            outputFields[i] = fields;
+        }
+    }
+
+    const FwbwGpuStatus status = stats.outputResults <= outputCapacity
+        ? FwbwGpuStatus::Ok
+        : FwbwGpuStatus::BufferTooSmall;
+    stats.status = static_cast<int32_t>(status);
     return status;
 }
 

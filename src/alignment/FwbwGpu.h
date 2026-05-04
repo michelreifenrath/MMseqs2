@@ -1122,6 +1122,111 @@ struct FwbwGpuMacDenseTraceOutput {
     int32_t denseTraceOverflow;
 };
 
+// V8.3 CPU-build-safe result-merge compatibility scaffolding. These POD
+// shapes model only the primitive fields that the current fwbw production path
+// maps into Matcher::result_t before Matcher::resultToBuffer serialization.
+// The helpers below are explicit dry-run/test adapters; they do not serialize
+// output, apply production criteria, alter top-k behavior, or hook into
+// Foldseek/MMseqs2 production dispatch.
+enum class FwbwGpuPipelineResultSource : int32_t {
+    CpuFallback = 0,
+    GpuPrototype = 1
+};
+
+struct FwbwGpuPipelineCpuResultMapInput {
+    int32_t inputIndex;
+    uint32_t targetKey;
+    uint32_t queryLen;
+    uint32_t targetLen;
+    float score1;                 // FwBwAligner::s_align::score1 / posterior max.
+    float score2;                 // FwBwAligner::s_align::score2 / LoL-MAC score.
+    int32_t qStartPos;
+    int32_t qEndPos;
+    int32_t dbStartPos;
+    int32_t dbEndPos;
+    float qcov;
+    float dbcov;
+    float seqId;
+    double evalue;                // Current fwbw production path writes 0.
+    int32_t identicalAACnt;
+    uint32_t cigarLen;            // Current production alnLength is cigar.size().
+    int32_t accepted;             // Non-zero means criteria already accepted.
+};
+
+struct FwbwGpuPipelineGpuResultMapInput {
+    int32_t inputIndex;
+    uint32_t targetKey;
+    uint32_t queryLen;
+    uint32_t targetLen;
+    FwbwGpuResult fwbwResult;      // Forward/backward prototype scalar result.
+    FwbwGpuMacResult macResult;    // GPU MAC prototype result shape.
+    float qcov;                   // Supplied by a CPU-compatible caller/helper.
+    float dbcov;                  // Supplied by a CPU-compatible caller/helper.
+    float seqId;                  // Supplied by existing seqId semantics.
+    double evalue;                // Current fwbw production path writes 0.
+    int32_t identicalAACnt;       // Supplied by existing identity semantics.
+    uint32_t cigarLen;            // From GPU trace output or CPU-compatible CIGAR.
+    int32_t accepted;             // Non-zero means criteria already accepted.
+};
+
+struct FwbwGpuPipelineResultFields {
+    int32_t inputIndex;
+    uint32_t targetKey;
+    uint32_t queryLen;
+    uint32_t targetLen;
+    int32_t source;               // FwbwGpuPipelineResultSource as int32_t.
+    int32_t status;               // FwbwGpuStatus as int32_t.
+    int32_t accepted;
+    int32_t score;                // Matcher::result_t::score-compatible int cast.
+    float score1;
+    float score2;
+    float qcov;
+    float dbcov;
+    float seqId;
+    double evalue;
+    uint32_t alnLength;
+    int32_t qStartPos;
+    int32_t qEndPos;
+    int32_t dbStartPos;
+    int32_t dbEndPos;
+    int32_t identicalAACnt;
+    uint32_t cigarLen;
+    FwbwGpuResult fwbwResult;
+    FwbwGpuMacResult macResult;
+    int32_t outputCompatible;
+    int32_t productionComparatorCompatible;
+    int32_t evalueSemanticsPreserved;
+    int32_t bitscoreSemanticsPreserved;
+    int32_t lolScoreSemanticsPreserved;
+    int32_t productionMergeDeferred;
+};
+
+struct FwbwGpuPipelineMergeCandidate {
+    int32_t inputIndex;
+    int32_t preferGpu;            // Non-zero selects gpuFields when compatible.
+    FwbwGpuPipelineResultFields gpuFields;
+    FwbwGpuPipelineResultFields cpuFields;
+};
+
+struct FwbwGpuPipelineMergeStats {
+    int32_t status;               // FwbwGpuStatus as int32_t.
+    int32_t inputCandidates;
+    int32_t outputResults;
+    int32_t gpuSelected;
+    int32_t cpuFallbackSelected;
+    int32_t rejectedCandidates;
+    int32_t deterministicOrder;
+    int32_t productionComparatorCompatible;
+    int32_t topKApplied;
+    int32_t topKDeferred;
+    int32_t outputFormatPreserved;
+    int32_t evalueSemanticsPreserved;
+    int32_t bitscoreSemanticsPreserved;
+    int32_t lolScoreSemanticsPreserved;
+    int32_t productionHookEnabled;
+    int32_t defaultUnchanged;
+};
+
 static const uint8_t FWBW_GPU_MAC_TRACE_CODE_STOP = 0;
 static const uint8_t FWBW_GPU_MAC_TRACE_CODE_M = 1;
 static const uint8_t FWBW_GPU_MAC_TRACE_CODE_I = 2;
@@ -1229,6 +1334,24 @@ FwbwGpuStatus decideFwbwGpuPipelineIntegration(
     const FwbwGpuPipelineEntryPointInfo& entryPoint,
     uint64_t candidateCells,
     FwbwGpuIntegrationDecision* outputDecision
+);
+
+FwbwGpuStatus mapFwbwCpuAlignmentToPipelineResultFields(
+    const FwbwGpuPipelineCpuResultMapInput& input,
+    FwbwGpuPipelineResultFields* outputFields
+);
+
+FwbwGpuStatus mapFwbwGpuPrototypeToPipelineResultFields(
+    const FwbwGpuPipelineGpuResultMapInput& input,
+    FwbwGpuPipelineResultFields* outputFields
+);
+
+FwbwGpuStatus mergeFwbwGpuPipelineResultFieldsForTest(
+    const FwbwGpuPipelineMergeCandidate* candidates,
+    int32_t candidateCount,
+    FwbwGpuPipelineResultFields* outputFields,
+    int32_t outputCapacity,
+    FwbwGpuPipelineMergeStats* outputStats
 );
 
 FwbwGpuStatus planFwbwGpuBatch(
