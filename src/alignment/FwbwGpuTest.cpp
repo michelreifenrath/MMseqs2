@@ -2751,6 +2751,242 @@ static bool runMemoryPlanTests() {
     return ok;
 }
 
+static bool expectHalfStorageStatus(const char* name, FwbwGpuStatus got, FwbwGpuStatus expected) {
+    const bool pass = got == expected;
+    std::printf("half-storage-v62-api %s name=%s status=%d(%s) expected=%d(%s)\n",
+                pass ? "PASS" : "FAIL",
+                name,
+                static_cast<int>(got), fwbwGpuStatusMessage(got),
+                static_cast<int>(expected), fwbwGpuStatusMessage(expected));
+    return pass;
+}
+
+static bool runHalfStorageRoundTripTests() {
+    bool ok = true;
+    struct HalfCase {
+        const char* name;
+        float value;
+        uint16_t expectedBits;
+        double maxAbs;
+    };
+    const HalfCase cases[] = {
+        {"positive-zero", 0.0f, 0x0000U, 0.0},
+        {"negative-zero", -0.0f, 0x8000U, 0.0},
+        {"one", 1.0f, 0x3c00U, 0.0},
+        {"minus-two", -2.0f, 0xc000U, 0.0},
+        {"half", 0.5f, 0x3800U, 0.0},
+        {"small-probability", 0.001f, 0x1419U, 5.0e-7},
+        {"score-ish", 5.75f, 0x45c0U, 0.0},
+        {"negative-score-ish", -12.5f, 0xca40U, 0.0},
+        {"max-finite", 65504.0f, 0x7bffU, 0.0}
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const uint16_t bits = fwbwGpuFloatToHalfBits(cases[i].value);
+        const float round = fwbwGpuHalfBitsToFloat(bits);
+        const double absErr = std::abs(static_cast<double>(cases[i].value) - static_cast<double>(round));
+        const bool pass = bits == cases[i].expectedBits && absErr <= cases[i].maxAbs;
+        std::printf("half-storage-v62-roundtrip %s value=%.9g bits=0x%04x expected=0x%04x round=%.9g absErr=%.9g %s\n",
+                    cases[i].name,
+                    cases[i].value,
+                    static_cast<unsigned>(bits),
+                    static_cast<unsigned>(cases[i].expectedBits),
+                    round,
+                    absErr,
+                    pass ? "PASS" : "FAIL");
+        ok = pass && ok;
+    }
+    const uint16_t infBits = fwbwGpuFloatToHalfBits(std::numeric_limits<float>::infinity());
+    const uint16_t nanBits = fwbwGpuFloatToHalfBits(std::numeric_limits<float>::quiet_NaN());
+    const bool specialPass = infBits == 0x7c00U && (nanBits & 0x7c00U) == 0x7c00U && (nanBits & 0x03ffU) != 0U;
+    std::printf("half-storage-v62-roundtrip special infBits=0x%04x nanBits=0x%04x %s\n",
+                static_cast<unsigned>(infBits),
+                static_cast<unsigned>(nanBits),
+                specialPass ? "PASS" : "FAIL");
+    ok = specialPass && ok;
+    return ok;
+}
+
+static bool runHalfStorageApiNegativeTests() {
+    bool ok = true;
+    std::vector<float> input(4, 1.0f);
+    std::vector<uint16_t> half(4, 0);
+    std::vector<float> output(4, 0.0f);
+
+    ok = expectHalfStorageStatus("quant-small-buffer", quantizeFwbwGpuFloatToHalfStorage(input.data(), input.size(), half.data(), 3), FwbwGpuStatus::BufferTooSmall) && ok;
+    ok = expectHalfStorageStatus("quant-null-input", quantizeFwbwGpuFloatToHalfStorage(nullptr, input.size(), half.data(), half.size()), FwbwGpuStatus::InvalidInput) && ok;
+    ok = expectHalfStorageStatus("quant-null-output", quantizeFwbwGpuFloatToHalfStorage(input.data(), input.size(), nullptr, half.size()), FwbwGpuStatus::InvalidInput) && ok;
+    input[2] = std::numeric_limits<float>::quiet_NaN();
+    ok = expectHalfStorageStatus("quant-nonfinite", quantizeFwbwGpuFloatToHalfStorage(input.data(), input.size(), half.data(), half.size()), FwbwGpuStatus::NumericError) && ok;
+    ok = expectHalfStorageStatus("dequant-small-buffer", dequantizeFwbwGpuHalfStorageToFloat(half.data(), half.size(), output.data(), 3), FwbwGpuStatus::BufferTooSmall) && ok;
+    ok = expectHalfStorageStatus("dequant-null-input", dequantizeFwbwGpuHalfStorageToFloat(nullptr, half.size(), output.data(), output.size()), FwbwGpuStatus::InvalidInput) && ok;
+    ok = expectHalfStorageStatus("dequant-null-output", dequantizeFwbwGpuHalfStorageToFloat(half.data(), half.size(), nullptr, output.size()), FwbwGpuStatus::InvalidInput) && ok;
+
+    FwbwGpuHalfStorageStats stats;
+    FwbwGpuHalfStorageConfig config = defaultFwbwGpuHalfStorageConfig();
+    config.enableScoreHalfStorage = 1;
+    config.enablePosteriorHalfStorage = 1;
+    ok = expectHalfStorageStatus("plan-ok", planFwbwGpuHalfStorage(8, 9, config, &stats), FwbwGpuStatus::Ok) && ok;
+    ok = (stats.scoreFp32Bytes == 8ULL * 9ULL * 4ULL &&
+          stats.scoreHalfBytes == 8ULL * 9ULL * 2ULL &&
+          stats.posteriorFp32Bytes == 8ULL * 9ULL * 4ULL &&
+          stats.posteriorHalfBytes == 8ULL * 9ULL * 2ULL &&
+          stats.savedBytes == 8ULL * 9ULL * 4ULL &&
+          std::abs(stats.savedRatio - 0.5) <= 1e-12) && ok;
+    config.defaultFp32 = 0;
+    ok = expectHalfStorageStatus("plan-non-default-fp32-unsupported", planFwbwGpuHalfStorage(8, 9, config, &stats), FwbwGpuStatus::UnsupportedMode) && ok;
+    config = defaultFwbwGpuHalfStorageConfig();
+    config.enableInt16ScoreLutExperiment = 1;
+    ok = expectHalfStorageStatus("plan-int16-lut-deferred", planFwbwGpuHalfStorage(8, 9, config, &stats), FwbwGpuStatus::UnsupportedMode) && ok;
+    ok = expectHalfStorageStatus("plan-invalid-dims", planFwbwGpuHalfStorage(0, 9, defaultFwbwGpuHalfStorageConfig(), &stats), FwbwGpuStatus::InvalidInput) && ok;
+    ok = expectHalfStorageStatus("plan-null-output", planFwbwGpuHalfStorage(8, 9, defaultFwbwGpuHalfStorageConfig(), nullptr), FwbwGpuStatus::InvalidInput) && ok;
+
+    return ok;
+}
+
+static bool compareHalfStorageCase(const char* name, int rows, int cols, const char* scoreKind, uint32_t seed) {
+    ParamsCase pc = makeParams("A");
+    std::vector<float> score = makeScores(rows, cols, scoreKind, seed);
+    const uint64_t cells = cellsFor(rows, cols);
+
+    FwbwGpuHalfStorageConfig config = defaultFwbwGpuHalfStorageConfig();
+    config.enableScoreHalfStorage = 1;
+    config.enablePosteriorHalfStorage = 1;
+    FwbwGpuHalfStorageStats stats;
+    FwbwGpuStatus status = planFwbwGpuHalfStorage(rows, cols, config, &stats);
+    bool ok = status == FwbwGpuStatus::Ok;
+
+    std::vector<uint16_t> scoreHalf(static_cast<size_t>(cells), 0);
+    std::vector<float> scoreDequant(static_cast<size_t>(cells), 0.0f);
+    status = quantizeFwbwGpuFloatToHalfStorage(score.data(), cells, scoreHalf.data(), scoreHalf.size());
+    ok = (status == FwbwGpuStatus::Ok) && ok;
+    status = dequantizeFwbwGpuHalfStorageToFloat(scoreHalf.data(), cells, scoreDequant.data(), scoreDequant.size());
+    ok = (status == FwbwGpuStatus::Ok) && ok;
+    status = measureFwbwGpuHalfStorageErrorCpu(score.data(), scoreDequant.data(), cells, &stats.scoreMaxAbsErr, &stats.scoreMeanAbsErr, &stats.scoreRmsErr);
+    ok = (status == FwbwGpuStatus::Ok) && ok;
+
+    CpuOutput cpuScoreFp32 = runCpuReference(score, rows, cols, pc.params);
+    CpuOutput cpuScoreHalf = runCpuReference(scoreDequant, rows, cols, pc.params);
+    std::vector<float> scoreFp32Prob = cpuScoreFp32.prob;
+    std::vector<float> scoreHalfProb = cpuScoreHalf.prob;
+    float scoreFp32MaxP = cpuScoreFp32.maxP;
+    float scoreHalfMaxP = cpuScoreHalf.maxP;
+    const bool cudaAvailable = isFwbwGpuAvailable();
+    const char* scorePath = "host-reference-half-dequant-fp32-compute";
+    if (cudaAvailable) {
+        GpuOutput gpuFp32 = runGpuBaseline(score, rows, cols, pc.params);
+        GpuOutput gpuHalfScore = runGpuBaseline(scoreDequant, rows, cols, pc.params);
+        ok = (gpuFp32.status == FwbwGpuStatus::Ok &&
+              gpuHalfScore.status == FwbwGpuStatus::Ok &&
+              gpuFp32.result.status == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+              gpuHalfScore.result.status == static_cast<int32_t>(FwbwGpuStatus::Ok)) && ok;
+        scoreFp32Prob = gpuFp32.prob;
+        scoreHalfProb = gpuHalfScore.prob;
+        scoreFp32MaxP = gpuFp32.result.maxP;
+        scoreHalfMaxP = gpuHalfScore.result.maxP;
+        scorePath = "existing-cuda-fp32-buffer-after-host-half-dequant";
+    }
+    DiffStats scorePathDiff = compareMatrices(scoreFp32Prob, scoreHalfProb, rows, cols);
+    stats.maxPDelta = std::abs(static_cast<double>(scoreFp32MaxP) - static_cast<double>(scoreHalfMaxP));
+    ok = (scorePathDiff.nanCount == 0 && scorePathDiff.infCount == 0) && ok;
+
+    std::vector<uint16_t> posteriorHalf(static_cast<size_t>(cells), 0);
+    std::vector<float> posteriorDequant(static_cast<size_t>(cells), 0.0f);
+    status = quantizeFwbwGpuFloatToHalfStorage(scoreFp32Prob.data(), cells, posteriorHalf.data(), posteriorHalf.size());
+    ok = (status == FwbwGpuStatus::Ok) && ok;
+    status = dequantizeFwbwGpuHalfStorageToFloat(posteriorHalf.data(), cells, posteriorDequant.data(), posteriorDequant.size());
+    ok = (status == FwbwGpuStatus::Ok) && ok;
+    status = measureFwbwGpuHalfStorageErrorCpu(scoreFp32Prob.data(), posteriorDequant.data(), cells, &stats.posteriorMaxAbsErr, &stats.posteriorMeanAbsErr, &stats.posteriorRmsErr);
+    ok = (status == FwbwGpuStatus::Ok) && ok;
+    DiffStats posteriorDiff = compareMatrices(scoreFp32Prob, posteriorDequant, rows, cols);
+    stats.probMaxAbsDiff = posteriorDiff.maxAbs;
+    stats.probMaxRelDiff = posteriorDiff.maxRel;
+
+    FwbwMacResult macFp32;
+    FwbwMacResult macHalf;
+    const FwbwMacStatus macStatusFp32 = computeFwbwMacAlignmentCpu(makeMacInput(scoreFp32Prob, rows, cols, 0.5f, FwbwMacMode::Local, nullptr, nullptr), &macFp32);
+    const FwbwMacStatus macStatusHalf = computeFwbwMacAlignmentCpu(makeMacInput(posteriorDequant, rows, cols, 0.5f, FwbwMacMode::Local, nullptr, nullptr), &macHalf);
+    stats.macScoreDelta = std::abs(static_cast<double>(macFp32.score) - static_cast<double>(macHalf.score));
+    stats.cigarSame = (macStatusFp32 == FwbwMacStatus::Ok &&
+                       macStatusHalf == FwbwMacStatus::Ok &&
+                       macFp32.cigar == macHalf.cigar &&
+                       macFp32.qStart == macHalf.qStart &&
+                       macFp32.qEnd == macHalf.qEnd &&
+                       macFp32.tStart == macHalf.tStart &&
+                       macFp32.tEnd == macHalf.tEnd) ? 1 : 0;
+    ok = (macStatusFp32 == FwbwMacStatus::Ok && macStatusHalf == FwbwMacStatus::Ok) && ok;
+
+    const FwbwGpuHalfStorageErrorBudget budget = defaultFwbwGpuHalfStorageErrorBudget();
+    const bool budgetPass = isFwbwGpuHalfStorageWithinBudget(stats, budget) != 0;
+    ok = budgetPass && ok;
+    std::printf("half-storage-v62 %s rows=%d cols=%d scoreFp32Bytes=%llu scoreHalfBytes=%llu posteriorFp32Bytes=%llu posteriorHalfBytes=%llu savedBytes=%llu savedRatio=%.6f scoreMaxAbsErr=%.9g scoreMeanAbsErr=%.9g scoreRmsErr=%.9g posteriorMaxAbsErr=%.9g posteriorMeanAbsErr=%.9g posteriorRmsErr=%.9g probMaxAbsDiff=%.9g probMaxRelDiff=%.9g maxPDelta=%.9g macScoreDelta=%.9g cigarSame=%d defaultFp32=%d scorePath=%s posteriorPath=host-half-dequant-to-cpu-mac-fp32 note=explicit-opt-in-no-production-dispatch\n",
+                budgetPass ? "PASS" : "FAIL",
+                rows,
+                cols,
+                static_cast<unsigned long long>(stats.scoreFp32Bytes),
+                static_cast<unsigned long long>(stats.scoreHalfBytes),
+                static_cast<unsigned long long>(stats.posteriorFp32Bytes),
+                static_cast<unsigned long long>(stats.posteriorHalfBytes),
+                static_cast<unsigned long long>(stats.savedBytes),
+                stats.savedRatio,
+                stats.scoreMaxAbsErr,
+                stats.scoreMeanAbsErr,
+                stats.scoreRmsErr,
+                stats.posteriorMaxAbsErr,
+                stats.posteriorMeanAbsErr,
+                stats.posteriorRmsErr,
+                stats.probMaxAbsDiff,
+                stats.probMaxRelDiff,
+                stats.maxPDelta,
+                stats.macScoreDelta,
+                stats.cigarSame,
+                stats.defaultFp32,
+                scorePath);
+    if (!budgetPass) {
+        std::printf("half-storage-v62-budget name=%s scoreBudget=maxAbs:%.9g,mean:%.9g,rms:%.9g posteriorBudget=maxAbs:%.9g,mean:%.9g,rms:%.9g probMaxAbs=%.9g probMaxRel=%.9g maxPDelta=%.9g macScoreDelta=%.9g requireCigarSame=%d\n",
+                    name,
+                    budget.scoreMaxAbsErr,
+                    budget.scoreMeanAbsErr,
+                    budget.scoreRmsErr,
+                    budget.posteriorMaxAbsErr,
+                    budget.posteriorMeanAbsErr,
+                    budget.posteriorRmsErr,
+                    budget.probMaxAbsDiff,
+                    budget.probMaxRelDiff,
+                    budget.maxPDelta,
+                    budget.macScoreDelta,
+                    budget.requireCigarSame);
+    }
+    (void)name;
+    return ok;
+}
+
+static bool runHalfStorageTests() {
+    std::printf("half-storage-v62 note=explicit V6.2 storage experiment only; default dense/full-matrix FP32 remains unchanged; no batch/Auto/production dispatch\n");
+    std::printf("half-storage-v62 supported-subset=host IEEE-half bit storage with FP32 dequantized compute; CUDA path uses existing FP32 baseline after host half dequantization when CUDA is available; posterior path feeds FP32-dequantized half storage into MAC reference\n");
+    std::printf("half-storage-v62 int16-score-lut=deferred reason=not-needed-for-V6.2-green-gate\n");
+    bool ok = true;
+    ok = runHalfStorageRoundTripTests() && ok;
+    ok = runHalfStorageApiNegativeTests() && ok;
+
+    FwbwGpuHalfStorageStats defaultStats;
+    FwbwGpuHalfStorageConfig defaultConfig = defaultFwbwGpuHalfStorageConfig();
+    const FwbwGpuStatus defaultStatus = planFwbwGpuHalfStorage(8, 8, defaultConfig, &defaultStats);
+    const bool defaultPass = defaultStatus == FwbwGpuStatus::Ok &&
+                             defaultStats.savedBytes == 0 &&
+                             defaultStats.defaultFp32 == 1;
+    std::printf("half-storage-v62-default %s rows=8 cols=8 savedBytes=%llu savedRatio=%.6f defaultFp32=%d note=default-config-does-not-enable-half-storage\n",
+                defaultPass ? "PASS" : "FAIL",
+                static_cast<unsigned long long>(defaultStats.savedBytes),
+                defaultStats.savedRatio,
+                defaultStats.defaultFp32);
+    ok = defaultPass && ok;
+
+    ok = compareHalfStorageCase("small-diagonal", 6, 7, "diagonal", 6201) && ok;
+    ok = compareHalfStorageCase("medium-anchors", 48, 40, "anchors", 6202) && ok;
+    std::printf("half-storage-v62 tests %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool runDiagonalBandTests() {
     std::printf("diagonal-band note=V5.1 optional diagonal banding preparation only; dense/full-matrix remains reference/debug; no anchors, no adaptive expansion, no production or batch dispatch\n");
     std::printf("diagonal-band supported-subset=dense-score FwBw probability prototype with backtraceMode=0; MAC Local/SemiGlobal/Global dispatch is outside this V5.1 wrapper\n");
@@ -3993,6 +4229,7 @@ int main(int argc, char** argv) {
     bool structureScoreOnly = false;
     bool structureOnTheFlyOnly = false;
     bool memoryPlanOnly = false;
+    bool halfStorageOnly = false;
     bool diagonalBandOnly = false;
     bool anchorMultiBandOnly = false;
     bool adaptiveBandOnly = false;
@@ -4014,6 +4251,8 @@ int main(int argc, char** argv) {
                  std::strcmp(argv[i], "--structure-score-onthefly") == 0) { structureOnTheFlyOnly = true; }
         else if (std::strcmp(argv[i], "--memory-plan") == 0 ||
                  std::strcmp(argv[i], "--checkpoint-plan") == 0) { memoryPlanOnly = true; }
+        else if (std::strcmp(argv[i], "--half-storage") == 0 ||
+                 std::strcmp(argv[i], "--fp16-storage") == 0) { halfStorageOnly = true; }
         else if (std::strcmp(argv[i], "--diagonal-band") == 0 ||
                  std::strcmp(argv[i], "--banding") == 0) { diagonalBandOnly = true; }
         else if (std::strcmp(argv[i], "--anchor-multiband") == 0 ||
@@ -4036,7 +4275,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--seed") == 0) { seed = static_cast<uint32_t>(std::strtoul(argValue(i, argc, argv), nullptr, 10)); }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -4069,6 +4308,13 @@ int main(int argc, char** argv) {
     if (all || memoryPlanOnly) {
         ok = runMemoryPlanTests() && ok;
         if (memoryPlanOnly) {
+            return ok ? 0 : 1;
+        }
+    }
+
+    if (all || halfStorageOnly) {
+        ok = runHalfStorageTests() && ok;
+        if (halfStorageOnly) {
             return ok ? 0 : 1;
         }
     }

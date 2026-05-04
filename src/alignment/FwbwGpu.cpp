@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -673,6 +674,31 @@ void clearMemoryPlan(FwbwGpuMemoryPlan& plan, FwbwGpuMemoryPlanMode mode) {
     plan.estimatedSavedRatio = 0.0;
     clearCheckpointPlan(plan.checkpoint, mode);
     plan.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+}
+
+void clearHalfStorageStats(FwbwGpuHalfStorageStats& stats) {
+    stats.rows = 0;
+    stats.cols = 0;
+    stats.fullCells = 0;
+    stats.scoreFp32Bytes = 0;
+    stats.scoreHalfBytes = 0;
+    stats.posteriorFp32Bytes = 0;
+    stats.posteriorHalfBytes = 0;
+    stats.savedBytes = 0;
+    stats.savedRatio = 0.0;
+    stats.scoreMaxAbsErr = 0.0;
+    stats.scoreMeanAbsErr = 0.0;
+    stats.scoreRmsErr = 0.0;
+    stats.posteriorMaxAbsErr = 0.0;
+    stats.posteriorMeanAbsErr = 0.0;
+    stats.posteriorRmsErr = 0.0;
+    stats.probMaxAbsDiff = 0.0;
+    stats.probMaxRelDiff = 0.0;
+    stats.maxPDelta = 0.0;
+    stats.macScoreDelta = 0.0;
+    stats.cigarSame = 1;
+    stats.defaultFp32 = 1;
+    stats.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
 }
 
 bool checkedBytesForCells(uint64_t cells, uint64_t elementBytes, uint64_t& out) {
@@ -1577,6 +1603,291 @@ const char* fwbwGpuStatusMessage(FwbwGpuStatus status) {
         case FwbwGpuStatus::BufferTooSmall: return "caller output buffer too small";
     }
     return "unknown FwBw GPU status";
+}
+
+FwbwGpuHalfStorageConfig defaultFwbwGpuHalfStorageConfig() {
+    FwbwGpuHalfStorageConfig config;
+    config.enableScoreHalfStorage = 0;
+    config.enablePosteriorHalfStorage = 0;
+    config.enableInt16ScoreLutExperiment = 0;
+    config.defaultFp32 = 1;
+    return config;
+}
+
+FwbwGpuHalfStorageErrorBudget defaultFwbwGpuHalfStorageErrorBudget() {
+    FwbwGpuHalfStorageErrorBudget budget;
+    budget.scoreMaxAbsErr = 5.0e-3;
+    budget.scoreMeanAbsErr = 1.0e-3;
+    budget.scoreRmsErr = 1.5e-3;
+    budget.posteriorMaxAbsErr = 5.0e-4;
+    budget.posteriorMeanAbsErr = 1.0e-4;
+    budget.posteriorRmsErr = 1.5e-4;
+    budget.probMaxAbsDiff = 2.5e-3;
+    budget.probMaxRelDiff = 2.0e-2;
+    budget.maxPDelta = 2.5e-3;
+    budget.macScoreDelta = 2.5e-3;
+    budget.requireCigarSame = 1;
+    return budget;
+}
+
+uint16_t fwbwGpuFloatToHalfBits(float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    const uint32_t sign = (bits >> 16) & 0x8000U;
+    const uint32_t abs = bits & 0x7fffffffU;
+
+    if (abs >= 0x7f800000U) {
+        if (abs == 0x7f800000U) {
+            return static_cast<uint16_t>(sign | 0x7c00U);
+        }
+        const uint32_t payload = (abs >> 13) & 0x03ffU;
+        return static_cast<uint16_t>(sign | 0x7c00U | (payload == 0 ? 1U : payload));
+    }
+    if (abs > 0x477fefffU) {
+        return static_cast<uint16_t>(sign | 0x7c00U);
+    }
+
+    const int exp = static_cast<int>((abs >> 23) & 0xffU) - 127 + 15;
+    uint32_t mantissa = abs & 0x007fffffU;
+    if (exp <= 0) {
+        if (exp < -10) {
+            return static_cast<uint16_t>(sign);
+        }
+        mantissa |= 0x00800000U;
+        const int shift = 1 - exp;
+        uint32_t halfMantissa = mantissa >> (shift + 13);
+        const uint32_t roundMask = (1U << (shift + 13)) - 1U;
+        const uint32_t halfway = 1U << (shift + 12);
+        const uint32_t remainder = mantissa & roundMask;
+        if (remainder > halfway || (remainder == halfway && (halfMantissa & 1U) != 0U)) {
+            ++halfMantissa;
+        }
+        return static_cast<uint16_t>(sign | halfMantissa);
+    }
+
+    uint32_t roundedMantissa = mantissa + 0x00001000U;
+    int roundedExp = exp;
+    if ((roundedMantissa & 0x00800000U) != 0U) {
+        roundedMantissa = 0;
+        ++roundedExp;
+    }
+    if (roundedExp >= 31) {
+        return static_cast<uint16_t>(sign | 0x7c00U);
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(roundedExp) << 10) | (roundedMantissa >> 13));
+}
+
+float fwbwGpuHalfBitsToFloat(uint16_t bits) {
+    const uint32_t sign = static_cast<uint32_t>(bits & 0x8000U) << 16;
+    uint32_t exp = (static_cast<uint32_t>(bits) >> 10) & 0x1fU;
+    uint32_t mantissa = static_cast<uint32_t>(bits & 0x03ffU);
+    uint32_t out = 0;
+
+    if (exp == 0) {
+        if (mantissa == 0) {
+            out = sign;
+        } else {
+            exp = 127U - 15U + 1U;
+            while ((mantissa & 0x0400U) == 0U) {
+                mantissa <<= 1;
+                --exp;
+            }
+            mantissa &= 0x03ffU;
+            out = sign | (exp << 23) | (mantissa << 13);
+        }
+    } else if (exp == 0x1fU) {
+        out = sign | 0x7f800000U | (mantissa << 13);
+        if (mantissa != 0U && (out & 0x007fffffU) == 0U) {
+            out |= 1U;
+        }
+    } else {
+        out = sign | ((exp + (127U - 15U)) << 23) | (mantissa << 13);
+    }
+
+    float value = 0.0f;
+    std::memcpy(&value, &out, sizeof(value));
+    return value;
+}
+
+FwbwGpuStatus planFwbwGpuHalfStorage(
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuHalfStorageConfig& config,
+    FwbwGpuHalfStorageStats* outputStats
+) {
+    if (outputStats == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    FwbwGpuHalfStorageStats& stats = *outputStats;
+    clearHalfStorageStats(stats);
+    stats.rows = rows;
+    stats.cols = cols;
+    stats.defaultFp32 = config.defaultFp32;
+    if (rows <= 0 || cols <= 0 ||
+        (config.enableScoreHalfStorage != 0 && config.enableScoreHalfStorage != 1) ||
+        (config.enablePosteriorHalfStorage != 0 && config.enablePosteriorHalfStorage != 1) ||
+        (config.enableInt16ScoreLutExperiment != 0 && config.enableInt16ScoreLutExperiment != 1) ||
+        (config.defaultFp32 != 0 && config.defaultFp32 != 1)) {
+        stats.status = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (config.defaultFp32 == 0) {
+        stats.status = static_cast<int32_t>(FwbwGpuStatus::UnsupportedMode);
+        return FwbwGpuStatus::UnsupportedMode;
+    }
+    if (config.enableInt16ScoreLutExperiment != 0) {
+        stats.status = static_cast<int32_t>(FwbwGpuStatus::UnsupportedMode);
+        return FwbwGpuStatus::UnsupportedMode;
+    }
+
+    uint64_t fullCells = 0;
+    if (!checkedMul(static_cast<uint64_t>(rows), static_cast<uint64_t>(cols), fullCells) ||
+        !checkedBytesForCells(fullCells, sizeof(float), stats.scoreFp32Bytes) ||
+        !checkedBytesForCells(fullCells, sizeof(uint16_t), stats.scoreHalfBytes) ||
+        !checkedBytesForCells(fullCells, sizeof(float), stats.posteriorFp32Bytes) ||
+        !checkedBytesForCells(fullCells, sizeof(uint16_t), stats.posteriorHalfBytes)) {
+        stats.status = static_cast<int32_t>(FwbwGpuStatus::TooLargeForGpu);
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    stats.fullCells = fullCells;
+
+    uint64_t fp32SelectedBytes = 0;
+    uint64_t halfSelectedBytes = 0;
+    if (config.enableScoreHalfStorage != 0) {
+        if (!checkedAdd(fp32SelectedBytes, stats.scoreFp32Bytes, fp32SelectedBytes) ||
+            !checkedAdd(halfSelectedBytes, stats.scoreHalfBytes, halfSelectedBytes)) {
+            stats.status = static_cast<int32_t>(FwbwGpuStatus::TooLargeForGpu);
+            return FwbwGpuStatus::TooLargeForGpu;
+        }
+    }
+    if (config.enablePosteriorHalfStorage != 0) {
+        if (!checkedAdd(fp32SelectedBytes, stats.posteriorFp32Bytes, fp32SelectedBytes) ||
+            !checkedAdd(halfSelectedBytes, stats.posteriorHalfBytes, halfSelectedBytes)) {
+            stats.status = static_cast<int32_t>(FwbwGpuStatus::TooLargeForGpu);
+            return FwbwGpuStatus::TooLargeForGpu;
+        }
+    }
+    if (fp32SelectedBytes > halfSelectedBytes) {
+        stats.savedBytes = fp32SelectedBytes - halfSelectedBytes;
+        stats.savedRatio = static_cast<double>(stats.savedBytes) / static_cast<double>(fp32SelectedBytes);
+    }
+    stats.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus quantizeFwbwGpuFloatToHalfStorage(
+    const float* inputRowMajor,
+    uint64_t cellCount,
+    uint16_t* outputHalfBits,
+    uint64_t outputHalfCapacity
+) {
+    if (cellCount == 0) {
+        return FwbwGpuStatus::Ok;
+    }
+    if (inputRowMajor == nullptr || outputHalfBits == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (outputHalfCapacity < cellCount) {
+        return FwbwGpuStatus::BufferTooSmall;
+    }
+    for (uint64_t i = 0; i < cellCount; ++i) {
+        const float value = inputRowMajor[i];
+        if (!std::isfinite(value)) {
+            return FwbwGpuStatus::NumericError;
+        }
+        outputHalfBits[i] = fwbwGpuFloatToHalfBits(value);
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus dequantizeFwbwGpuHalfStorageToFloat(
+    const uint16_t* inputHalfBits,
+    uint64_t cellCount,
+    float* outputRowMajor,
+    uint64_t outputFloatCapacity
+) {
+    if (cellCount == 0) {
+        return FwbwGpuStatus::Ok;
+    }
+    if (inputHalfBits == nullptr || outputRowMajor == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (outputFloatCapacity < cellCount) {
+        return FwbwGpuStatus::BufferTooSmall;
+    }
+    for (uint64_t i = 0; i < cellCount; ++i) {
+        const float value = fwbwGpuHalfBitsToFloat(inputHalfBits[i]);
+        if (!std::isfinite(value)) {
+            return FwbwGpuStatus::NumericError;
+        }
+        outputRowMajor[i] = value;
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus measureFwbwGpuHalfStorageErrorCpu(
+    const float* referenceRowMajor,
+    const float* dequantizedRowMajor,
+    uint64_t cellCount,
+    double* outputMaxAbsErr,
+    double* outputMeanAbsErr,
+    double* outputRmsErr
+) {
+    if (outputMaxAbsErr == nullptr || outputMeanAbsErr == nullptr || outputRmsErr == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    *outputMaxAbsErr = 0.0;
+    *outputMeanAbsErr = 0.0;
+    *outputRmsErr = 0.0;
+    if (cellCount == 0) {
+        return FwbwGpuStatus::Ok;
+    }
+    if (referenceRowMajor == nullptr || dequantizedRowMajor == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    double sumAbs = 0.0;
+    double sumSq = 0.0;
+    double maxAbs = 0.0;
+    for (uint64_t i = 0; i < cellCount; ++i) {
+        const float ref = referenceRowMajor[i];
+        const float got = dequantizedRowMajor[i];
+        if (!std::isfinite(ref) || !std::isfinite(got)) {
+            return FwbwGpuStatus::NumericError;
+        }
+        const double absErr = std::abs(static_cast<double>(ref) - static_cast<double>(got));
+        maxAbs = std::max(maxAbs, absErr);
+        sumAbs += absErr;
+        sumSq += absErr * absErr;
+    }
+    *outputMaxAbsErr = maxAbs;
+    *outputMeanAbsErr = sumAbs / static_cast<double>(cellCount);
+    *outputRmsErr = std::sqrt(sumSq / static_cast<double>(cellCount));
+    return FwbwGpuStatus::Ok;
+}
+
+int32_t isFwbwGpuHalfStorageWithinBudget(
+    const FwbwGpuHalfStorageStats& stats,
+    const FwbwGpuHalfStorageErrorBudget& budget
+) {
+    if (stats.status != static_cast<int32_t>(FwbwGpuStatus::Ok)) {
+        return 0;
+    }
+    if (stats.scoreMaxAbsErr > budget.scoreMaxAbsErr ||
+        stats.scoreMeanAbsErr > budget.scoreMeanAbsErr ||
+        stats.scoreRmsErr > budget.scoreRmsErr ||
+        stats.posteriorMaxAbsErr > budget.posteriorMaxAbsErr ||
+        stats.posteriorMeanAbsErr > budget.posteriorMeanAbsErr ||
+        stats.posteriorRmsErr > budget.posteriorRmsErr ||
+        stats.probMaxAbsDiff > budget.probMaxAbsDiff ||
+        stats.probMaxRelDiff > budget.probMaxRelDiff ||
+        stats.maxPDelta > budget.maxPDelta ||
+        stats.macScoreDelta > budget.macScoreDelta) {
+        return 0;
+    }
+    if (budget.requireCigarSame != 0 && stats.cigarSame == 0) {
+        return 0;
+    }
+    return 1;
 }
 
 FwbwGpuStatus getFwbwGpuMacTrace2BitInfo(

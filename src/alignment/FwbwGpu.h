@@ -177,6 +177,56 @@ struct FwbwGpuMemoryPlan {
     int32_t status; // FwbwGpuStatus as int32_t.
 };
 
+// V6.2 explicit half-storage experimentation for prototype tests only. Public
+// headers intentionally expose IEEE-754 half values as uint16_t bit patterns,
+// never CUDA half types. Defaults keep dense FP32 storage/dispatch unchanged;
+// callers must opt in per explicit test/prototype path.
+struct FwbwGpuHalfStorageConfig {
+    int32_t enableScoreHalfStorage;
+    int32_t enablePosteriorHalfStorage;
+    int32_t enableInt16ScoreLutExperiment;
+    int32_t defaultFp32;
+};
+
+struct FwbwGpuHalfStorageErrorBudget {
+    double scoreMaxAbsErr;
+    double scoreMeanAbsErr;
+    double scoreRmsErr;
+    double posteriorMaxAbsErr;
+    double posteriorMeanAbsErr;
+    double posteriorRmsErr;
+    double probMaxAbsDiff;
+    double probMaxRelDiff;
+    double maxPDelta;
+    double macScoreDelta;
+    int32_t requireCigarSame;
+};
+
+struct FwbwGpuHalfStorageStats {
+    int32_t rows;
+    int32_t cols;
+    uint64_t fullCells;
+    uint64_t scoreFp32Bytes;
+    uint64_t scoreHalfBytes;
+    uint64_t posteriorFp32Bytes;
+    uint64_t posteriorHalfBytes;
+    uint64_t savedBytes;
+    double savedRatio;
+    double scoreMaxAbsErr;
+    double scoreMeanAbsErr;
+    double scoreRmsErr;
+    double posteriorMaxAbsErr;
+    double posteriorMeanAbsErr;
+    double posteriorRmsErr;
+    double probMaxAbsDiff;
+    double probMaxRelDiff;
+    double maxPDelta;
+    double macScoreDelta;
+    int32_t cigarSame;
+    int32_t defaultFp32;
+    int32_t status; // FwbwGpuStatus as int32_t.
+};
+
 // V5.1 optional diagonal-banding preparation only. This model describes a
 // single row/column diagonal band for explicit prototype calls; it is not
 // anchor multi-banding, adaptive expansion, or production/batch dispatch.
@@ -826,6 +876,49 @@ FwbwGpuStatus planFwbwGpuMemory(
     int32_t cols,
     const FwbwGpuMemoryPlanConfig& config,
     FwbwGpuMemoryPlan* outputPlan
+);
+
+FwbwGpuHalfStorageConfig defaultFwbwGpuHalfStorageConfig();
+
+FwbwGpuHalfStorageErrorBudget defaultFwbwGpuHalfStorageErrorBudget();
+
+uint16_t fwbwGpuFloatToHalfBits(float value);
+
+float fwbwGpuHalfBitsToFloat(uint16_t bits);
+
+FwbwGpuStatus planFwbwGpuHalfStorage(
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuHalfStorageConfig& config,
+    FwbwGpuHalfStorageStats* outputStats
+);
+
+FwbwGpuStatus quantizeFwbwGpuFloatToHalfStorage(
+    const float* inputRowMajor,
+    uint64_t cellCount,
+    uint16_t* outputHalfBits,
+    uint64_t outputHalfCapacity
+);
+
+FwbwGpuStatus dequantizeFwbwGpuHalfStorageToFloat(
+    const uint16_t* inputHalfBits,
+    uint64_t cellCount,
+    float* outputRowMajor,
+    uint64_t outputFloatCapacity
+);
+
+FwbwGpuStatus measureFwbwGpuHalfStorageErrorCpu(
+    const float* referenceRowMajor,
+    const float* dequantizedRowMajor,
+    uint64_t cellCount,
+    double* outputMaxAbsErr,
+    double* outputMeanAbsErr,
+    double* outputRmsErr
+);
+
+int32_t isFwbwGpuHalfStorageWithinBudget(
+    const FwbwGpuHalfStorageStats& stats,
+    const FwbwGpuHalfStorageErrorBudget& budget
 );
 
 FwbwGpuStatus runFwbwGpuBaseline(
