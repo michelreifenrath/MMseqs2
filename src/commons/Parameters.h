@@ -760,6 +760,14 @@ public:
     float temperature;
     int blocklen;
     int fwbwBacktraceMode;
+    std::string fwbwGpu;
+    std::string fwbwGpuMode;
+    std::string fwbwGpuBacktrace;
+    size_t fwbwGpuMaxCells;
+    size_t fwbwGpuBatchCells;
+    std::string fwbwGpuPrecision;
+    int fwbwGpuDebug;
+    int fwbwGpuFallback;
 
     // touchdb
     bool touchLock;
@@ -1157,6 +1165,14 @@ public:
     PARAMETER(PARAM_TEMPERATURE)
     PARAMETER(PARAM_BLOCKLEN)
     PARAMETER(PARAM_FWBW_BACKTRACE_MODE)
+    PARAMETER(PARAM_FWBW_GPU)
+    PARAMETER(PARAM_FWBW_GPU_MODE)
+    PARAMETER(PARAM_FWBW_GPU_BACKTRACE)
+    PARAMETER(PARAM_FWBW_GPU_MAX_CELLS)
+    PARAMETER(PARAM_FWBW_GPU_BATCH_CELLS)
+    PARAMETER(PARAM_FWBW_GPU_PRECISION)
+    PARAMETER(PARAM_FWBW_GPU_DEBUG)
+    PARAMETER(PARAM_FWBW_GPU_FALLBACK)
 
     // touchdb
     PARAMETER(PARAM_TOUCH_LOCK)

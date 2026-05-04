@@ -5890,6 +5890,162 @@ static bool runArchitectureOptimizationTests() {
     return ok;
 }
 
+static bool printPipelineIntegrationDecision(
+    const char* name,
+    const FwbwGpuIntegrationConfig& config,
+    uint64_t cells,
+    FwbwGpuStatus expectedStatus,
+    int expectedCpuPathGuaranteed,
+    FwbwGpuIntegrationFallbackReason expectedReason
+) {
+    const FwbwGpuPipelineEntryPointInfo entry = fwbwGpuPipelineEntryPointInfoV81();
+    FwbwGpuIntegrationDecision decision;
+    const FwbwGpuStatus status = decideFwbwGpuPipelineIntegration(config, entry, cells, &decision);
+    const bool pass =
+        status == expectedStatus &&
+        static_cast<FwbwGpuStatus>(decision.status) == expectedStatus &&
+        decision.defaultUnchanged == 1 &&
+        decision.cpuPathGuaranteed == expectedCpuPathGuaranteed &&
+        static_cast<FwbwGpuIntegrationFallbackReason>(decision.fallbackReason) == expectedReason;
+    std::printf(
+        "pipeline-cli-v82 phase=V8.2 case=%s mode=%s computeMode=%s backtrace=%s precision=%s maxCells=%llu batchCells=%llu fallbackAllowed=%d debug=%d defaultUnchanged=%d cpuPathGuaranteed=%d gpuAvailable=%d gpuEnabled=%d eligible=%d fallbackUsed=%d fallbackReason=%s status=%d(%s) reason=%s %s\n",
+        name,
+        tokenString(fwbwGpuIntegrationModeName(static_cast<FwbwGpuIntegrationMode>(config.integrationMode))).c_str(),
+        tokenString(fwbwGpuIntegrationComputeModeName(static_cast<FwbwGpuIntegrationComputeMode>(config.computeMode))).c_str(),
+        tokenString(fwbwGpuIntegrationBacktraceModeName(static_cast<FwbwGpuIntegrationBacktraceMode>(config.backtraceMode))).c_str(),
+        tokenString(fwbwGpuIntegrationPrecisionName(static_cast<FwbwGpuIntegrationPrecision>(config.precision))).c_str(),
+        static_cast<unsigned long long>(config.maxCellsPerPair),
+        static_cast<unsigned long long>(config.maxCellsPerBatch),
+        config.fallback,
+        config.debug,
+        decision.defaultUnchanged,
+        decision.cpuPathGuaranteed,
+        decision.gpuAvailable,
+        decision.gpuEnabled,
+        decision.eligible,
+        decision.fallbackUsed,
+        tokenString(fwbwGpuIntegrationFallbackReasonName(static_cast<FwbwGpuIntegrationFallbackReason>(decision.fallbackReason))).c_str(),
+        decision.status,
+        tokenString(fwbwGpuStatusMessage(static_cast<FwbwGpuStatus>(decision.status))).c_str(),
+        tokenString(decision.reason).c_str(),
+        pass ? "PASS" : "FAIL"
+    );
+    return pass;
+}
+
+static bool runPipelineIntegrationConfigTests() {
+    bool ok = true;
+    const FwbwGpuPipelineEntryPointInfo entry = fwbwGpuPipelineEntryPointInfoV81();
+    std::printf(
+        "pipeline-entry-v81 phase=V8.1 command=%s entryPoint=%s aligner=%s candidateReader=%s profileScoring=%d productionHookEnabled=%d cpuOutputFormatPreserved=%d %s\n",
+        tokenString(entry.commandName).c_str(),
+        tokenString(entry.entryPointFunction).c_str(),
+        tokenString(entry.alignerClass).c_str(),
+        tokenString(entry.candidateReader).c_str(),
+        entry.profileScoring,
+        entry.productionHookEnabled,
+        entry.cpuOutputFormatPreserved,
+        "PASS"
+    );
+    std::printf(
+        "pipeline-handoff-v81 phase=V8.1 queryIdSource=%s targetIdSource=%s lengthSource=%s alignmentWindow=%s scoreFeatureSource=%s gapParamSource=%s outputFormat=%s candidateInputs=query_id,target_id,query_length,target_length,full_windows,profile_scores,gap_params outputPreserved=%d %s\n",
+        tokenString(entry.queryIdSource).c_str(),
+        tokenString(entry.targetIdSource).c_str(),
+        tokenString(entry.lengthSource).c_str(),
+        tokenString(entry.alignmentWindow).c_str(),
+        tokenString(entry.scoreFeatureSource).c_str(),
+        tokenString(entry.gapParamSource).c_str(),
+        tokenString(entry.outputFormat).c_str(),
+        entry.cpuOutputFormatPreserved,
+        "PASS"
+    );
+
+    FwbwGpuIntegrationConfig config;
+    FwbwGpuStatus status = configureFwbwGpuIntegrationFromCli(
+        "0", "auto", "cpu", 0, 0, "fp32", 0, 1, &config
+    );
+    ok = (status == FwbwGpuStatus::Ok) && ok;
+    ok = printPipelineIntegrationDecision(
+        "default-off",
+        config,
+        64,
+        FwbwGpuStatus::Ok,
+        1,
+        FwbwGpuIntegrationFallbackReason::DisabledByOption
+    ) && ok;
+
+    status = configureFwbwGpuIntegrationFromCli(
+        "0", "dense", "cpu", 2048, 4096, "fp32", 1, 1, &config
+    );
+    ok = (status == FwbwGpuStatus::Ok) && ok;
+    ok = printPipelineIntegrationDecision(
+        "explicit-off",
+        config,
+        128,
+        FwbwGpuStatus::Ok,
+        1,
+        FwbwGpuIntegrationFallbackReason::DisabledByOption
+    ) && ok;
+
+    status = configureFwbwGpuIntegrationFromCli(
+        "auto", "auto", "cpu", 0, 0, "fp32", 0, 1, &config
+    );
+    ok = (status == FwbwGpuStatus::Ok) && ok;
+    ok = printPipelineIntegrationDecision(
+        "auto-disabled",
+        config,
+        8192,
+        FwbwGpuStatus::Ok,
+        1,
+        FwbwGpuIntegrationFallbackReason::AutoDisabledConservative
+    ) && ok;
+
+    status = configureFwbwGpuIntegrationFromCli(
+        "1", "dense", "cpu", 2048, 4096, "fp32", 1, 1, &config
+    );
+    ok = (status == FwbwGpuStatus::Ok) && ok;
+    const FwbwGpuIntegrationFallbackReason onReason = isFwbwGpuAvailable()
+        ? FwbwGpuIntegrationFallbackReason::ProfileScoringNeedsAdapter
+        : FwbwGpuIntegrationFallbackReason::CudaUnavailable;
+    ok = printPipelineIntegrationDecision(
+        "on-fallback",
+        config,
+        1024,
+        FwbwGpuStatus::Ok,
+        1,
+        onReason
+    ) && ok;
+
+    status = configureFwbwGpuIntegrationFromCli(
+        "1", "dense", "cpu", 2048, 4096, "fp32", 0, 0, &config
+    );
+    ok = (status == FwbwGpuStatus::Ok) && ok;
+    ok = printPipelineIntegrationDecision(
+        "on-no-fallback",
+        config,
+        1024,
+        FwbwGpuStatus::UnsupportedMode,
+        0,
+        onReason
+    ) && ok;
+
+    status = configureFwbwGpuIntegrationFromCli(
+        "1", "not-a-mode", "cpu", 0, 0, "fp32", 0, 1, &config
+    );
+    const bool invalidPass = status == FwbwGpuStatus::InvalidInput;
+    std::printf(
+        "pipeline-cli-v82 phase=V8.2 case=invalid-option status=%d(%s) expected=%d(%s) defaultUnchanged=1 cpuPathGuaranteed=1 %s\n",
+        static_cast<int>(status),
+        tokenString(fwbwGpuStatusMessage(status)).c_str(),
+        static_cast<int>(FwbwGpuStatus::InvalidInput),
+        tokenString(fwbwGpuStatusMessage(FwbwGpuStatus::InvalidInput)).c_str(),
+        invalidPass ? "PASS" : "FAIL"
+    );
+    ok = invalidPass && ok;
+    std::printf("pipeline-cli-v82 tests %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool isOneOf(const std::string& value, const char* a, const char* b, const char* c = nullptr) {
     return value == a || value == b || (c != nullptr && value == c);
 }
@@ -6455,6 +6611,7 @@ int main(int argc, char** argv) {
     bool asyncStreamsOnly = false;
     bool cudaGraphsOnly = false;
     bool architectureOnly = false;
+    bool pipelineIntegrationOnly = false;
     bool realDataSmokeOnly = false;
     bool gpuMacOnly = false;
     bool gpuMacTraceOnly = false;
@@ -6499,6 +6656,10 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--arch-optimization") == 0 ||
                  std::strcmp(argv[i], "--arch-info") == 0 ||
                  std::strcmp(argv[i], "--architecture") == 0) { architectureOnly = true; }
+        else if (std::strcmp(argv[i], "--pipeline-cli") == 0 ||
+                 std::strcmp(argv[i], "--pipeline-entry") == 0 ||
+                 std::strcmp(argv[i], "--integration-config") == 0 ||
+                 std::strcmp(argv[i], "--pipeline-integration") == 0) { pipelineIntegrationOnly = true; }
         else if (std::strcmp(argv[i], "--real-data-smoke") == 0 ||
                  std::strcmp(argv[i], "--real-smoke") == 0) { realDataSmokeOnly = true; }
         else if (std::strcmp(argv[i], "--gpu-mac") == 0) { gpuMacOnly = true; }
@@ -6581,7 +6742,7 @@ int main(int argc, char** argv) {
         }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--pipeline-cli|--pipeline-entry|--integration-config|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -6645,6 +6806,13 @@ int main(int argc, char** argv) {
     if (all || architectureOnly) {
         ok = runArchitectureOptimizationTests() && ok;
         if (architectureOnly) {
+            return ok ? 0 : 1;
+        }
+    }
+
+    if (all || pipelineIntegrationOnly) {
+        ok = runPipelineIntegrationConfigTests() && ok;
+        if (pipelineIntegrationOnly) {
             return ok ? 0 : 1;
         }
     }

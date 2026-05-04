@@ -331,6 +331,14 @@ Parameters::Parameters():
         PARAM_TEMPERATURE(PARAM_TEMPERATURE_ID, "--temperature", "Temperature", "Temperature for forward-backward", typeid(float), (void *) &temperature, "^(0\\.[0-9]+|[1-9][0-9]*\\.?[0-9]*)$", MMseqsParameter::COMMAND_EXPERT),
         PARAM_BLOCKLEN(PARAM_BLOCKLEN_ID, "--blocklen", "Block length", "Block length for forward-backward", typeid(int), (void *) &blocklen, "^[1-9]{1}[0-9]*$", MMseqsParameter::COMMAND_EXPERT),
         PARAM_FWBW_BACKTRACE_MODE(PARAM_FWBW_BACKTRACE_MODE_ID, "--fwbw-backtrace-mode", "Backtrace mode", "Backtrace mode 0: no backtrace, 1: local", typeid(int), (void *) &fwbwBacktraceMode, "^[01]$", MMseqsParameter::COMMAND_EXPERT),
+        PARAM_FWBW_GPU(PARAM_FWBW_GPU_ID, "--fwbw-gpu", "FwBw GPU integration", "FwBw GPU integration mode 0: off/CPU path, 1: explicit opt-in, auto: conservative selector", typeid(std::string), (void *) &fwbwGpu, "", MMseqsParameter::COMMAND_EXPERT),
+        PARAM_FWBW_GPU_MODE(PARAM_FWBW_GPU_MODE_ID, "--fwbw-gpu-mode", "FwBw GPU mode", "FwBw GPU compute mode: dense, banded, auto", typeid(std::string), (void *) &fwbwGpuMode, "", MMseqsParameter::COMMAND_EXPERT),
+        PARAM_FWBW_GPU_BACKTRACE(PARAM_FWBW_GPU_BACKTRACE_ID, "--fwbw-gpu-backtrace", "FwBw GPU backtrace", "FwBw GPU backtrace mode: cpu, gpu, auto", typeid(std::string), (void *) &fwbwGpuBacktrace, "", MMseqsParameter::COMMAND_EXPERT),
+        PARAM_FWBW_GPU_MAX_CELLS(PARAM_FWBW_GPU_MAX_CELLS_ID, "--fwbw-gpu-max-cells", "FwBw GPU max cells", "Maximum cells per candidate pair for FwBw GPU integration; 0 uses the conservative default", typeid(size_t), (void *) &fwbwGpuMaxCells, "^[0-9]{1}[0-9]*$", MMseqsParameter::COMMAND_EXPERT),
+        PARAM_FWBW_GPU_BATCH_CELLS(PARAM_FWBW_GPU_BATCH_CELLS_ID, "--fwbw-gpu-batch-cells", "FwBw GPU batch cells", "Maximum cells per FwBw GPU batch; 0 uses the conservative default", typeid(size_t), (void *) &fwbwGpuBatchCells, "^[0-9]{1}[0-9]*$", MMseqsParameter::COMMAND_EXPERT),
+        PARAM_FWBW_GPU_PRECISION(PARAM_FWBW_GPU_PRECISION_ID, "--fwbw-gpu-precision", "FwBw GPU precision", "FwBw GPU precision mode: fp32, mixed", typeid(std::string), (void *) &fwbwGpuPrecision, "", MMseqsParameter::COMMAND_EXPERT),
+        PARAM_FWBW_GPU_DEBUG(PARAM_FWBW_GPU_DEBUG_ID, "--fwbw-gpu-debug", "FwBw GPU debug", "Emit FwBw GPU integration selector diagnostics 0: off, 1: on", typeid(int), (void *) &fwbwGpuDebug, "^[0-1]{1}$", MMseqsParameter::COMMAND_EXPERT),
+        PARAM_FWBW_GPU_FALLBACK(PARAM_FWBW_GPU_FALLBACK_ID, "--fwbw-gpu-fallback", "FwBw GPU fallback", "Allow CPU fallback when FwBw GPU integration is unavailable 0: error, 1: fallback", typeid(int), (void *) &fwbwGpuFallback, "^[0-1]{1}$", MMseqsParameter::COMMAND_EXPERT),
         // touchdb
         PARAM_TOUCH_LOCK(PARAM_TOUCH_LOCK_ID, "--touch-lock", "Touch lock", "Lock touched database or database entries into memory. Process will not exit until killed.", typeid(bool), (void *) &touchLock, "", MMseqsParameter::COMMAND_EXPERT),
         // proteomecluster
@@ -1361,6 +1369,14 @@ Parameters::Parameters():
     fwbw.push_back(&PARAM_TEMPERATURE);
     fwbw.push_back(&PARAM_BLOCKLEN);
     fwbw.push_back(&PARAM_FWBW_BACKTRACE_MODE);
+    fwbw.push_back(&PARAM_FWBW_GPU);
+    fwbw.push_back(&PARAM_FWBW_GPU_MODE);
+    fwbw.push_back(&PARAM_FWBW_GPU_BACKTRACE);
+    fwbw.push_back(&PARAM_FWBW_GPU_MAX_CELLS);
+    fwbw.push_back(&PARAM_FWBW_GPU_BATCH_CELLS);
+    fwbw.push_back(&PARAM_FWBW_GPU_PRECISION);
+    fwbw.push_back(&PARAM_FWBW_GPU_DEBUG);
+    fwbw.push_back(&PARAM_FWBW_GPU_FALLBACK);
     fwbw.push_back(&PARAM_E);
     fwbw.push_back(&PARAM_MIN_SEQ_ID);
     fwbw.push_back(&PARAM_MIN_ALN_LEN);
@@ -2822,6 +2838,14 @@ void Parameters::setDefaults() {
     temperature = 1;
     blocklen = 16;
     fwbwBacktraceMode = 1;
+    fwbwGpu = "0";
+    fwbwGpuMode = "auto";
+    fwbwGpuBacktrace = "cpu";
+    fwbwGpuMaxCells = 0;
+    fwbwGpuBatchCells = 0;
+    fwbwGpuPrecision = "fp32";
+    fwbwGpuDebug = 0;
+    fwbwGpuFallback = 1;
 
     // touchdb
     touchLock = false;

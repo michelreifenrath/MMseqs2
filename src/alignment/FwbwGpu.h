@@ -251,6 +251,91 @@ struct FwbwGpuArchitectureChoice {
     char notes[FWBW_GPU_ARCH_NOTE_CAPACITY];
 };
 
+// V8.1/V8.2 conservative pipeline/CLI integration scaffolding. This is a
+// CPU-build-safe config and decision layer only: Foldseek/MMseqs2 fwbw defaults
+// remain CPU, --fwbw-gpu 0 guarantees the CPU path, and production GPU result
+// merge remains deferred until the V8.3 compatibility phase.
+static const int32_t FWBW_GPU_INTEGRATION_TEXT_CAPACITY = 128;
+static const int32_t FWBW_GPU_INTEGRATION_REASON_CAPACITY = 224;
+
+enum class FwbwGpuIntegrationMode : int32_t {
+    Off = 0,
+    On = 1,
+    Auto = 2
+};
+
+enum class FwbwGpuIntegrationComputeMode : int32_t {
+    Dense = 0,
+    Banded = 1,
+    Auto = 2
+};
+
+enum class FwbwGpuIntegrationBacktraceMode : int32_t {
+    Cpu = 0,
+    Gpu = 1,
+    Auto = 2
+};
+
+enum class FwbwGpuIntegrationPrecision : int32_t {
+    Fp32 = 0,
+    Mixed = 1
+};
+
+enum class FwbwGpuIntegrationFallbackReason : int32_t {
+    None = 0,
+    DisabledByOption = 1,
+    AutoDisabledConservative = 2,
+    CudaUnavailable = 3,
+    ProfileScoringNeedsAdapter = 4,
+    GpuBacktraceNotReady = 5,
+    MixedPrecisionNotReady = 6,
+    PairTooLarge = 7,
+    ResultMergeDeferred = 8,
+    InvalidConfig = 9
+};
+
+struct FwbwGpuPipelineEntryPointInfo {
+    char commandName[FWBW_GPU_INTEGRATION_TEXT_CAPACITY];
+    char entryPointFunction[FWBW_GPU_INTEGRATION_TEXT_CAPACITY];
+    char alignerClass[FWBW_GPU_INTEGRATION_TEXT_CAPACITY];
+    char candidateReader[FWBW_GPU_INTEGRATION_TEXT_CAPACITY];
+    char queryIdSource[FWBW_GPU_INTEGRATION_TEXT_CAPACITY];
+    char targetIdSource[FWBW_GPU_INTEGRATION_TEXT_CAPACITY];
+    char lengthSource[FWBW_GPU_INTEGRATION_TEXT_CAPACITY];
+    char alignmentWindow[FWBW_GPU_INTEGRATION_TEXT_CAPACITY];
+    char scoreFeatureSource[FWBW_GPU_INTEGRATION_TEXT_CAPACITY];
+    char gapParamSource[FWBW_GPU_INTEGRATION_TEXT_CAPACITY];
+    char outputFormat[FWBW_GPU_INTEGRATION_TEXT_CAPACITY];
+    int32_t profileScoring;
+    int32_t cpuOutputFormatPreserved;
+    int32_t productionHookEnabled;
+};
+
+struct FwbwGpuIntegrationConfig {
+    int32_t integrationMode; // FwbwGpuIntegrationMode as int32_t.
+    int32_t computeMode;    // FwbwGpuIntegrationComputeMode as int32_t.
+    int32_t backtraceMode;  // FwbwGpuIntegrationBacktraceMode as int32_t.
+    int32_t precision;      // FwbwGpuIntegrationPrecision as int32_t.
+    int32_t debug;
+    int32_t fallback;
+    uint64_t maxCellsPerPair;
+    uint64_t maxCellsPerBatch;
+};
+
+struct FwbwGpuIntegrationDecision {
+    int32_t status; // FwbwGpuStatus as int32_t.
+    int32_t requestedMode;
+    int32_t gpuEnabled;
+    int32_t gpuAvailable;
+    int32_t eligible;
+    int32_t fallbackUsed;
+    int32_t fallbackReason; // FwbwGpuIntegrationFallbackReason as int32_t.
+    int32_t cpuPathGuaranteed;
+    int32_t defaultUnchanged;
+    uint64_t candidateCells;
+    char reason[FWBW_GPU_INTEGRATION_REASON_CAPACITY];
+};
+
 // V6.1 host-only memory planning/instrumentation for explicit FwBw GPU
 // prototypes. This does not change dense, batch, Auto, or production dispatch.
 // The current serial FwBw kernel already uses the dense probability/output
@@ -1111,6 +1196,39 @@ FwbwGpuStatus chooseFwbwGpuArchitecturePath(
     const FwbwGpuArchitectureInfo& info,
     const FwbwGpuArchitecturePolicy& policy,
     FwbwGpuArchitectureChoice* outputChoice
+);
+
+FwbwGpuIntegrationConfig defaultFwbwGpuIntegrationConfig();
+
+FwbwGpuPipelineEntryPointInfo fwbwGpuPipelineEntryPointInfoV81();
+
+const char* fwbwGpuIntegrationModeName(FwbwGpuIntegrationMode mode);
+
+const char* fwbwGpuIntegrationComputeModeName(FwbwGpuIntegrationComputeMode mode);
+
+const char* fwbwGpuIntegrationBacktraceModeName(FwbwGpuIntegrationBacktraceMode mode);
+
+const char* fwbwGpuIntegrationPrecisionName(FwbwGpuIntegrationPrecision precision);
+
+const char* fwbwGpuIntegrationFallbackReasonName(FwbwGpuIntegrationFallbackReason reason);
+
+FwbwGpuStatus configureFwbwGpuIntegrationFromCli(
+    const char* fwbwGpu,
+    const char* fwbwGpuMode,
+    const char* fwbwGpuBacktrace,
+    uint64_t maxCellsPerPair,
+    uint64_t maxCellsPerBatch,
+    const char* fwbwGpuPrecision,
+    int32_t debug,
+    int32_t fallback,
+    FwbwGpuIntegrationConfig* outputConfig
+);
+
+FwbwGpuStatus decideFwbwGpuPipelineIntegration(
+    const FwbwGpuIntegrationConfig& config,
+    const FwbwGpuPipelineEntryPointInfo& entryPoint,
+    uint64_t candidateCells,
+    FwbwGpuIntegrationDecision* outputDecision
 );
 
 FwbwGpuStatus planFwbwGpuBatch(

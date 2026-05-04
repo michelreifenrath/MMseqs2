@@ -1,4 +1,5 @@
 #include "Fwbw.h"
+#include "FwbwGpu.h"
 #include "FwbwMac.h"
 #include "FwbwScore.h"
 #include "Debug.h"
@@ -1002,6 +1003,64 @@ int fwbw(int argc, const char **argv, const Command &command) {
         EXIT(EXIT_FAILURE);
     }
     SubstitutionMatrix subMat = SubstitutionMatrix(par.scoringMatrixFile.values.aminoacid().c_str(), 2.0, par.scoreBias); // Check : par.scoreBias = 0.0
+    FwbwGpuIntegrationConfig fwbwGpuConfig;
+    FwbwGpuStatus fwbwGpuConfigStatus = configureFwbwGpuIntegrationFromCli(
+        par.fwbwGpu.c_str(),
+        par.fwbwGpuMode.c_str(),
+        par.fwbwGpuBacktrace.c_str(),
+        static_cast<uint64_t>(par.fwbwGpuMaxCells),
+        static_cast<uint64_t>(par.fwbwGpuBatchCells),
+        par.fwbwGpuPrecision.c_str(),
+        par.fwbwGpuDebug,
+        par.fwbwGpuFallback,
+        &fwbwGpuConfig
+    );
+    if (fwbwGpuConfigStatus != FwbwGpuStatus::Ok) {
+        Debug(Debug::ERROR) << "Invalid FwBw GPU integration options. Use --fwbw-gpu 0|1|auto, --fwbw-gpu-mode dense|banded|auto, --fwbw-gpu-backtrace cpu|gpu|auto, --fwbw-gpu-precision fp32|mixed.\n";
+        EXIT(EXIT_FAILURE);
+    }
+
+    const FwbwGpuPipelineEntryPointInfo fwbwGpuEntry = fwbwGpuPipelineEntryPointInfoV81();
+    FwbwGpuIntegrationDecision fwbwGpuDecision;
+    const FwbwGpuStatus fwbwGpuDecisionStatus = decideFwbwGpuPipelineIntegration(
+        fwbwGpuConfig,
+        fwbwGpuEntry,
+        0,
+        &fwbwGpuDecision
+    );
+    const bool fwbwGpuOptionTouched =
+        par.PARAM_FWBW_GPU.wasSet ||
+        par.PARAM_FWBW_GPU_MODE.wasSet ||
+        par.PARAM_FWBW_GPU_BACKTRACE.wasSet ||
+        par.PARAM_FWBW_GPU_MAX_CELLS.wasSet ||
+        par.PARAM_FWBW_GPU_BATCH_CELLS.wasSet ||
+        par.PARAM_FWBW_GPU_PRECISION.wasSet ||
+        par.PARAM_FWBW_GPU_DEBUG.wasSet ||
+        par.PARAM_FWBW_GPU_FALLBACK.wasSet;
+    if (fwbwGpuDecisionStatus != FwbwGpuStatus::Ok) {
+        Debug(Debug::ERROR) << "FwBw GPU integration requested but unavailable without CPU fallback: "
+                            << fwbwGpuDecision.reason << ". CPU/default behavior is unchanged with --fwbw-gpu 0.\n";
+        EXIT(EXIT_FAILURE);
+    }
+    if (fwbwGpuConfig.debug != 0 ||
+        (fwbwGpuOptionTouched && fwbwGpuConfig.integrationMode != static_cast<int32_t>(FwbwGpuIntegrationMode::Off))) {
+        Debug(Debug::INFO) << "FwBw GPU integration selector mode="
+                           << fwbwGpuIntegrationModeName(static_cast<FwbwGpuIntegrationMode>(fwbwGpuConfig.integrationMode))
+                           << " computeMode="
+                           << fwbwGpuIntegrationComputeModeName(static_cast<FwbwGpuIntegrationComputeMode>(fwbwGpuConfig.computeMode))
+                           << " backtrace="
+                           << fwbwGpuIntegrationBacktraceModeName(static_cast<FwbwGpuIntegrationBacktraceMode>(fwbwGpuConfig.backtraceMode))
+                           << " precision="
+                           << fwbwGpuIntegrationPrecisionName(static_cast<FwbwGpuIntegrationPrecision>(fwbwGpuConfig.precision))
+                           << " gpuAvailable=" << fwbwGpuDecision.gpuAvailable
+                           << " gpuEnabled=" << fwbwGpuDecision.gpuEnabled
+                           << " cpuPathGuaranteed=" << fwbwGpuDecision.cpuPathGuaranteed
+                           << " fallbackUsed=" << fwbwGpuDecision.fallbackUsed
+                           << " fallbackReason="
+                           << fwbwGpuIntegrationFallbackReasonName(static_cast<FwbwGpuIntegrationFallbackReason>(fwbwGpuDecision.fallbackReason))
+                           << " entryPoint=" << fwbwGpuEntry.entryPointFunction
+                           << " note=" << fwbwGpuDecision.reason << "\n";
+    }
     
     const size_t flushSize = 100000000;
     size_t iterations = static_cast<int>(ceil(static_cast<double>(alnRes.getSize()) / static_cast<double>(flushSize)));
@@ -1052,6 +1111,12 @@ int fwbw(int argc, const char **argv, const Command &command) {
                     size_t targetLen = tdbr.getSeqLen(targetId);
 
                     dbSeq.mapSequence(targetId, targetKey, targetSeq, targetLen);
+                    // V8.1 handoff shape: one alnRes target-key candidate at a time
+                    // becomes (queryId, targetId, queryLen, targetLen), full-sequence
+                    // query/target windows, profile-BLOSUM scores from qSeq/dbSeq,
+                    // fwbw gap/temperature/MAC parameters, and Matcher::result_t
+                    // output. V8.1/V8.2 keeps this CPU path unless an explicit
+                    // --fwbw-gpu mode later passes a V8.3-compatible result merge.
                     //Init target & Resizing memory
                     fwbwaligner.initAlignment(dbSeq.numSequence, targetLen, queryLen); 
                     switch(par.fwbwBacktraceMode) {

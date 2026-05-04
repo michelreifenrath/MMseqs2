@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -52,6 +53,95 @@ void copyFixedString(char* dst, int32_t capacity, const char* src) {
     }
     const char* safe = src != nullptr ? src : "";
     std::snprintf(dst, static_cast<size_t>(capacity), "%s", safe);
+}
+
+bool tokenEquals(const char* lhs, const char* rhs) {
+    if (lhs == nullptr || rhs == nullptr) {
+        return false;
+    }
+    while (*lhs != '\0' && *rhs != '\0') {
+        const unsigned char l = static_cast<unsigned char>(*lhs);
+        const unsigned char r = static_cast<unsigned char>(*rhs);
+        if (std::tolower(l) != std::tolower(r)) {
+            return false;
+        }
+        ++lhs;
+        ++rhs;
+    }
+    return *lhs == '\0' && *rhs == '\0';
+}
+
+bool parseIntegrationMode(const char* value, FwbwGpuIntegrationMode& mode) {
+    if (value == nullptr || tokenEquals(value, "0") || tokenEquals(value, "off") ||
+        tokenEquals(value, "false") || tokenEquals(value, "cpu") || tokenEquals(value, "disabled")) {
+        mode = FwbwGpuIntegrationMode::Off;
+        return true;
+    }
+    if (tokenEquals(value, "1") || tokenEquals(value, "on") ||
+        tokenEquals(value, "true") || tokenEquals(value, "gpu") || tokenEquals(value, "enabled")) {
+        mode = FwbwGpuIntegrationMode::On;
+        return true;
+    }
+    if (tokenEquals(value, "auto")) {
+        mode = FwbwGpuIntegrationMode::Auto;
+        return true;
+    }
+    return false;
+}
+
+bool parseIntegrationComputeMode(const char* value, FwbwGpuIntegrationComputeMode& mode) {
+    if (value == nullptr || tokenEquals(value, "auto")) {
+        mode = FwbwGpuIntegrationComputeMode::Auto;
+        return true;
+    }
+    if (tokenEquals(value, "dense")) {
+        mode = FwbwGpuIntegrationComputeMode::Dense;
+        return true;
+    }
+    if (tokenEquals(value, "banded")) {
+        mode = FwbwGpuIntegrationComputeMode::Banded;
+        return true;
+    }
+    return false;
+}
+
+bool parseIntegrationBacktraceMode(const char* value, FwbwGpuIntegrationBacktraceMode& mode) {
+    if (value == nullptr || tokenEquals(value, "cpu")) {
+        mode = FwbwGpuIntegrationBacktraceMode::Cpu;
+        return true;
+    }
+    if (tokenEquals(value, "gpu")) {
+        mode = FwbwGpuIntegrationBacktraceMode::Gpu;
+        return true;
+    }
+    if (tokenEquals(value, "auto")) {
+        mode = FwbwGpuIntegrationBacktraceMode::Auto;
+        return true;
+    }
+    return false;
+}
+
+bool parseIntegrationPrecision(const char* value, FwbwGpuIntegrationPrecision& precision) {
+    if (value == nullptr || tokenEquals(value, "fp32")) {
+        precision = FwbwGpuIntegrationPrecision::Fp32;
+        return true;
+    }
+    if (tokenEquals(value, "mixed")) {
+        precision = FwbwGpuIntegrationPrecision::Mixed;
+        return true;
+    }
+    return false;
+}
+
+void setIntegrationDecision(
+    FwbwGpuIntegrationDecision& decision,
+    FwbwGpuStatus status,
+    FwbwGpuIntegrationFallbackReason fallbackReason,
+    const char* reason
+) {
+    decision.status = static_cast<int32_t>(status);
+    decision.fallbackReason = static_cast<int32_t>(fallbackReason);
+    copyFixedString(decision.reason, FWBW_GPU_INTEGRATION_REASON_CAPACITY, reason);
 }
 
 FwbwGpuArchitecturePath classifyFwbwGpuArchitecturePath(int32_t smMajor, int32_t smMinor) {
@@ -3370,6 +3460,202 @@ FwbwGpuArchitecturePolicy defaultFwbwGpuArchitecturePolicy() {
     policy.allowHopperDpxPrototype = 0;
     policy.preserveDefaultPath = 1;
     return policy;
+}
+
+FwbwGpuIntegrationConfig defaultFwbwGpuIntegrationConfig() {
+    const FwbwGpuLimits limits = getDefaultFwbwGpuLimits();
+    FwbwGpuIntegrationConfig config;
+    config.integrationMode = static_cast<int32_t>(FwbwGpuIntegrationMode::Off);
+    config.computeMode = static_cast<int32_t>(FwbwGpuIntegrationComputeMode::Auto);
+    config.backtraceMode = static_cast<int32_t>(FwbwGpuIntegrationBacktraceMode::Cpu);
+    config.precision = static_cast<int32_t>(FwbwGpuIntegrationPrecision::Fp32);
+    config.debug = 0;
+    config.fallback = 1;
+    config.maxCellsPerPair = limits.maxCellsPerPair;
+    config.maxCellsPerBatch = limits.maxCellsPerBatch;
+    return config;
+}
+
+FwbwGpuPipelineEntryPointInfo fwbwGpuPipelineEntryPointInfoV81() {
+    FwbwGpuPipelineEntryPointInfo info;
+    std::memset(&info, 0, sizeof(info));
+    copyFixedString(info.commandName, FWBW_GPU_INTEGRATION_TEXT_CAPACITY, "fwbw");
+    copyFixedString(info.entryPointFunction, FWBW_GPU_INTEGRATION_TEXT_CAPACITY, "src/alignment/Fwbw.cpp:fwbw");
+    copyFixedString(info.alignerClass, FWBW_GPU_INTEGRATION_TEXT_CAPACITY, "FwBwAligner");
+    copyFixedString(info.candidateReader, FWBW_GPU_INTEGRATION_TEXT_CAPACITY, "alnRes.getData");
+    copyFixedString(info.queryIdSource, FWBW_GPU_INTEGRATION_TEXT_CAPACITY, "qdbr.getId(alnRes.getDbKey)");
+    copyFixedString(info.targetIdSource, FWBW_GPU_INTEGRATION_TEXT_CAPACITY, "tdbr.getId(targetKey)");
+    copyFixedString(info.lengthSource, FWBW_GPU_INTEGRATION_TEXT_CAPACITY, "qdbr.getSeqLen/tdbr.getSeqLen");
+    copyFixedString(info.alignmentWindow, FWBW_GPU_INTEGRATION_TEXT_CAPACITY, "full-query-full-target");
+    copyFixedString(info.scoreFeatureSource, FWBW_GPU_INTEGRATION_TEXT_CAPACITY, "profile-BLOSUM-query-profile-target-AA");
+    copyFixedString(info.gapParamSource, FWBW_GPU_INTEGRATION_TEXT_CAPACITY, "fwbwGapopen/fwbwGapextend/temperature/mact/blocklen");
+    copyFixedString(info.outputFormat, FWBW_GPU_INTEGRATION_TEXT_CAPACITY, "Matcher::result_t->resultToBuffer");
+    info.profileScoring = 1;
+    info.cpuOutputFormatPreserved = 1;
+    info.productionHookEnabled = 0;
+    return info;
+}
+
+const char* fwbwGpuIntegrationModeName(FwbwGpuIntegrationMode mode) {
+    switch (mode) {
+        case FwbwGpuIntegrationMode::Off: return "off";
+        case FwbwGpuIntegrationMode::On: return "on";
+        case FwbwGpuIntegrationMode::Auto: return "auto";
+    }
+    return "unknown";
+}
+
+const char* fwbwGpuIntegrationComputeModeName(FwbwGpuIntegrationComputeMode mode) {
+    switch (mode) {
+        case FwbwGpuIntegrationComputeMode::Dense: return "dense";
+        case FwbwGpuIntegrationComputeMode::Banded: return "banded";
+        case FwbwGpuIntegrationComputeMode::Auto: return "auto";
+    }
+    return "unknown";
+}
+
+const char* fwbwGpuIntegrationBacktraceModeName(FwbwGpuIntegrationBacktraceMode mode) {
+    switch (mode) {
+        case FwbwGpuIntegrationBacktraceMode::Cpu: return "cpu";
+        case FwbwGpuIntegrationBacktraceMode::Gpu: return "gpu";
+        case FwbwGpuIntegrationBacktraceMode::Auto: return "auto";
+    }
+    return "unknown";
+}
+
+const char* fwbwGpuIntegrationPrecisionName(FwbwGpuIntegrationPrecision precision) {
+    switch (precision) {
+        case FwbwGpuIntegrationPrecision::Fp32: return "fp32";
+        case FwbwGpuIntegrationPrecision::Mixed: return "mixed";
+    }
+    return "unknown";
+}
+
+const char* fwbwGpuIntegrationFallbackReasonName(FwbwGpuIntegrationFallbackReason reason) {
+    switch (reason) {
+        case FwbwGpuIntegrationFallbackReason::None: return "none";
+        case FwbwGpuIntegrationFallbackReason::DisabledByOption: return "disabled_by_option";
+        case FwbwGpuIntegrationFallbackReason::AutoDisabledConservative: return "auto_disabled_conservative";
+        case FwbwGpuIntegrationFallbackReason::CudaUnavailable: return "cuda_unavailable";
+        case FwbwGpuIntegrationFallbackReason::ProfileScoringNeedsAdapter: return "profile_scoring_needs_adapter";
+        case FwbwGpuIntegrationFallbackReason::GpuBacktraceNotReady: return "gpu_backtrace_not_ready";
+        case FwbwGpuIntegrationFallbackReason::MixedPrecisionNotReady: return "mixed_precision_not_ready";
+        case FwbwGpuIntegrationFallbackReason::PairTooLarge: return "pair_too_large";
+        case FwbwGpuIntegrationFallbackReason::ResultMergeDeferred: return "result_merge_deferred";
+        case FwbwGpuIntegrationFallbackReason::InvalidConfig: return "invalid_config";
+    }
+    return "unknown";
+}
+
+FwbwGpuStatus configureFwbwGpuIntegrationFromCli(
+    const char* fwbwGpu,
+    const char* fwbwGpuMode,
+    const char* fwbwGpuBacktrace,
+    uint64_t maxCellsPerPair,
+    uint64_t maxCellsPerBatch,
+    const char* fwbwGpuPrecision,
+    int32_t debug,
+    int32_t fallback,
+    FwbwGpuIntegrationConfig* outputConfig
+) {
+    if (outputConfig == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    FwbwGpuIntegrationConfig config = defaultFwbwGpuIntegrationConfig();
+
+    FwbwGpuIntegrationMode integrationMode = FwbwGpuIntegrationMode::Off;
+    FwbwGpuIntegrationComputeMode computeMode = FwbwGpuIntegrationComputeMode::Auto;
+    FwbwGpuIntegrationBacktraceMode backtraceMode = FwbwGpuIntegrationBacktraceMode::Cpu;
+    FwbwGpuIntegrationPrecision precision = FwbwGpuIntegrationPrecision::Fp32;
+    if (!parseIntegrationMode(fwbwGpu, integrationMode) ||
+        !parseIntegrationComputeMode(fwbwGpuMode, computeMode) ||
+        !parseIntegrationBacktraceMode(fwbwGpuBacktrace, backtraceMode) ||
+        !parseIntegrationPrecision(fwbwGpuPrecision, precision) ||
+        debug < 0 || debug > 1 || fallback < 0 || fallback > 1) {
+        *outputConfig = config;
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    config.integrationMode = static_cast<int32_t>(integrationMode);
+    config.computeMode = static_cast<int32_t>(computeMode);
+    config.backtraceMode = static_cast<int32_t>(backtraceMode);
+    config.precision = static_cast<int32_t>(precision);
+    config.debug = debug;
+    config.fallback = fallback;
+    if (maxCellsPerPair != 0) {
+        config.maxCellsPerPair = maxCellsPerPair;
+    }
+    if (maxCellsPerBatch != 0) {
+        config.maxCellsPerBatch = maxCellsPerBatch;
+    }
+    if (config.maxCellsPerPair == 0 || config.maxCellsPerBatch == 0 ||
+        config.maxCellsPerBatch < config.maxCellsPerPair) {
+        *outputConfig = config;
+        return FwbwGpuStatus::InvalidInput;
+    }
+    *outputConfig = config;
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus decideFwbwGpuPipelineIntegration(
+    const FwbwGpuIntegrationConfig& config,
+    const FwbwGpuPipelineEntryPointInfo& entryPoint,
+    uint64_t candidateCells,
+    FwbwGpuIntegrationDecision* outputDecision
+) {
+    if (outputDecision == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    FwbwGpuIntegrationDecision decision;
+    std::memset(&decision, 0, sizeof(decision));
+    decision.requestedMode = config.integrationMode;
+    decision.gpuAvailable = isFwbwGpuAvailable() ? 1 : 0;
+    decision.cpuPathGuaranteed = 1;
+    decision.defaultUnchanged = 1;
+    decision.candidateCells = candidateCells;
+    setIntegrationDecision(decision, FwbwGpuStatus::Ok, FwbwGpuIntegrationFallbackReason::None, "none");
+
+    const FwbwGpuIntegrationMode mode = static_cast<FwbwGpuIntegrationMode>(config.integrationMode);
+    if (mode == FwbwGpuIntegrationMode::Off) {
+        setIntegrationDecision(decision, FwbwGpuStatus::Ok, FwbwGpuIntegrationFallbackReason::DisabledByOption, "disabled_by_option_cpu_path");
+        *outputDecision = decision;
+        return FwbwGpuStatus::Ok;
+    }
+
+    FwbwGpuIntegrationFallbackReason fallbackReason = FwbwGpuIntegrationFallbackReason::ResultMergeDeferred;
+    const char* reasonText = "production_result_merge_deferred_to_v8_3";
+    if (mode == FwbwGpuIntegrationMode::Auto) {
+        fallbackReason = FwbwGpuIntegrationFallbackReason::AutoDisabledConservative;
+        reasonText = "auto_disabled_in_v8_1_v8_2_scaffolding";
+    } else if (decision.gpuAvailable == 0) {
+        fallbackReason = FwbwGpuIntegrationFallbackReason::CudaUnavailable;
+        reasonText = "cuda_unavailable";
+    } else if (entryPoint.profileScoring != 0) {
+        fallbackReason = FwbwGpuIntegrationFallbackReason::ProfileScoringNeedsAdapter;
+        reasonText = "profile_scoring_handoff_needs_gpu_adapter";
+    } else if (config.backtraceMode == static_cast<int32_t>(FwbwGpuIntegrationBacktraceMode::Gpu)) {
+        fallbackReason = FwbwGpuIntegrationFallbackReason::GpuBacktraceNotReady;
+        reasonText = "gpu_backtrace_not_pipeline_ready";
+    } else if (config.precision == static_cast<int32_t>(FwbwGpuIntegrationPrecision::Mixed)) {
+        fallbackReason = FwbwGpuIntegrationFallbackReason::MixedPrecisionNotReady;
+        reasonText = "mixed_precision_not_pipeline_ready";
+    } else if (candidateCells != 0 && candidateCells > config.maxCellsPerPair) {
+        fallbackReason = FwbwGpuIntegrationFallbackReason::PairTooLarge;
+        reasonText = "candidate_exceeds_fwbw_gpu_max_cells";
+    } else if (entryPoint.productionHookEnabled == 0) {
+        fallbackReason = FwbwGpuIntegrationFallbackReason::ResultMergeDeferred;
+        reasonText = "production_result_merge_deferred_to_v8_3";
+    }
+
+    const bool fallbackAllowed = config.fallback != 0;
+    decision.gpuEnabled = 0;
+    decision.eligible = 0;
+    decision.fallbackUsed = fallbackAllowed ? 1 : 0;
+    decision.cpuPathGuaranteed = fallbackAllowed ? 1 : 0;
+    const FwbwGpuStatus status = fallbackAllowed ? FwbwGpuStatus::Ok : FwbwGpuStatus::UnsupportedMode;
+    setIntegrationDecision(decision, status, fallbackReason, reasonText);
+    *outputDecision = decision;
+    return status;
 }
 
 const char* fwbwGpuArchitecturePathName(FwbwGpuArchitecturePath path) {
