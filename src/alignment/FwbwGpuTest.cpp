@@ -5746,6 +5746,150 @@ static std::string currentGpuName() {
 #endif
 }
 
+static std::string tokenString(const char* value) {
+    std::string out = value != nullptr ? value : "";
+    if (out.empty()) {
+        return "none";
+    }
+    for (size_t i = 0; i < out.size(); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(out[i]);
+        if (std::isspace(ch) || out[i] == '=' || out[i] == '"' || out[i] == '\'' || out[i] == '\\') {
+            out[i] = '_';
+        }
+    }
+    return out;
+}
+
+static bool runArchitectureOptimizationTests() {
+    FwbwGpuArchitectureInfo info;
+    FwbwGpuStatus status = detectFwbwGpuArchitecture(&info);
+    FwbwGpuArchitecturePolicy defaultPolicy = defaultFwbwGpuArchitecturePolicy();
+    FwbwGpuArchitectureChoice defaultChoice;
+    FwbwGpuStatus defaultChoiceStatus = chooseFwbwGpuArchitecturePath(info, defaultPolicy, &defaultChoice);
+
+    FwbwGpuArchitecturePolicy optInPolicy = defaultPolicy;
+    optInPolicy.enablePrototypeHooks = 1;
+    optInPolicy.allowHopperDpxPrototype = 1;
+    FwbwGpuArchitectureChoice optInChoice;
+    FwbwGpuStatus optInChoiceStatus = chooseFwbwGpuArchitecturePath(info, optInPolicy, &optInChoice);
+
+    bool ok = true;
+    ok = expectStatus("arch-info-null-output", detectFwbwGpuArchitecture(nullptr), FwbwGpuStatus::InvalidInput) && ok;
+    ok = expectStatus("arch-choice-null-output", chooseFwbwGpuArchitecturePath(info, defaultPolicy, nullptr), FwbwGpuStatus::InvalidInput) && ok;
+
+    const bool cudaRuntimeAvailable = status == FwbwGpuStatus::Ok;
+    if (cudaRuntimeAvailable) {
+        ok = (info.cudaCompiled != 0 &&
+              info.cudaDeviceAvailable != 0 &&
+              info.smMajor > 0 &&
+              info.warpSize > 0 &&
+              info.defaultPathUnchanged != 0 &&
+              info.dpxUsed == 0 &&
+              defaultChoiceStatus == FwbwGpuStatus::Ok &&
+              optInChoiceStatus == FwbwGpuStatus::Ok) && ok;
+        if (info.smMajor >= 9) {
+            ok = (info.dpxEligible != 0 && optInChoice.dpxEligible != 0 && optInChoice.dpxUsed == 0) && ok;
+        } else {
+            ok = (info.dpxEligible == 0 && optInChoice.dpxUsed == 0) && ok;
+        }
+        if (info.smMajor == 8 && info.smMinor >= 9) {
+            ok = (std::strcmp(info.selectedPathName, "ada") == 0) && ok;
+        } else if (info.smMajor == 8) {
+            ok = (std::strcmp(info.selectedPathName, "ampere") == 0) && ok;
+        } else if (info.smMajor >= 9) {
+            ok = (std::strcmp(info.selectedPathName, "hopper-optional") == 0) && ok;
+        }
+    } else {
+        ok = (status == FwbwGpuStatus::CudaUnavailable &&
+              info.cudaDeviceAvailable == 0 &&
+              info.defaultPathUnchanged != 0 &&
+              std::strcmp(info.selectedPathName, "generic") == 0 &&
+              defaultChoiceStatus == FwbwGpuStatus::CudaUnavailable &&
+              optInChoiceStatus == FwbwGpuStatus::CudaUnavailable) && ok;
+    }
+
+    const int runtimeSmMajor = info.smMajor;
+    const int runtimeSmMinor = info.smMinor;
+    std::printf(
+        "arch-info-v75 phase=V7.5 status=%d(%s) cudaCompiled=%d cudaDeviceAvailable=%d deviceIndex=%d deviceName=%s runtimeSm=%d.%d selectedPath=%s compiledArchList=%s warpSize=%d sharedMemPerBlock=%d sharedMemPerMultiprocessor=%d cooperativeLaunch=%d dpxEligible=%d dpxUsed=%d defaultPathUnchanged=%d note=%s %s\n",
+        info.status,
+        tokenString(fwbwGpuStatusMessage(static_cast<FwbwGpuStatus>(info.status))).c_str(),
+        info.cudaCompiled,
+        info.cudaDeviceAvailable,
+        info.deviceIndex,
+        tokenString(info.deviceName).c_str(),
+        runtimeSmMajor,
+        runtimeSmMinor,
+        tokenString(info.selectedPathName).c_str(),
+        tokenString(info.compiledArchList).c_str(),
+        info.warpSize,
+        info.sharedMemPerBlock,
+        info.sharedMemPerMultiprocessor,
+        info.cooperativeLaunch,
+        info.dpxEligible,
+        info.dpxUsed,
+        info.defaultPathUnchanged,
+        tokenString(info.notes).c_str(),
+        ok ? "PASS" : "FAIL"
+    );
+
+    std::printf(
+        "arch-optimization-v75 phase=V7.5 policy=default prototypeHooks=%d hopperDpxOptIn=%d selectedPath=%s status=%d(%s) dpxEligible=%d dpxUsed=%d fallback=none defaultPathUnchanged=%d note=%s %s\n",
+        defaultPolicy.enablePrototypeHooks,
+        defaultPolicy.allowHopperDpxPrototype,
+        tokenString(defaultChoice.selectedPathName).c_str(),
+        defaultChoice.status,
+        tokenString(fwbwGpuStatusMessage(static_cast<FwbwGpuStatus>(defaultChoice.status))).c_str(),
+        defaultChoice.dpxEligible,
+        defaultChoice.dpxUsed,
+        defaultChoice.defaultPathUnchanged,
+        tokenString(defaultChoice.notes).c_str(),
+        ok ? "PASS" : "FAIL"
+    );
+
+    std::printf(
+        "arch-optimization-v75 phase=V7.5 policy=opt-in-test-only prototypeHooks=%d hopperDpxOptIn=%d selectedPath=%s status=%d(%s) dpxEligible=%d dpxUsed=%d fallback=default-serial-fwbw defaultPathUnchanged=%d note=%s %s\n",
+        optInPolicy.enablePrototypeHooks,
+        optInPolicy.allowHopperDpxPrototype,
+        tokenString(optInChoice.selectedPathName).c_str(),
+        optInChoice.status,
+        tokenString(fwbwGpuStatusMessage(static_cast<FwbwGpuStatus>(optInChoice.status))).c_str(),
+        optInChoice.dpxEligible,
+        optInChoice.dpxUsed,
+        optInChoice.defaultPathUnchanged,
+        tokenString(optInChoice.notes).c_str(),
+        ok ? "PASS" : "FAIL"
+    );
+
+    volatile int selectorSink = 0;
+    const int repeats = 9;
+    const int iterations = 10000;
+    std::vector<double> selectorUs;
+    selectorUs.reserve(repeats);
+    for (int r = 0; r < repeats; ++r) {
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < iterations; ++i) {
+            FwbwGpuArchitectureChoice choice;
+            const FwbwGpuStatus chooseStatus = chooseFwbwGpuArchitecturePath(info, optInPolicy, &choice);
+            selectorSink += choice.selectedPath + static_cast<int32_t>(chooseStatus);
+        }
+        const auto end = std::chrono::steady_clock::now();
+        selectorUs.push_back(elapsedMs(start, end) * 1000.0);
+    }
+    std::printf(
+        "arch-optimization-v75 phase=V7.5 benchmark=selector-only repeats=%d iterations=%d medianUs=%.6f p95Us=%.6f dpxEligible=%d dpxUsed=0 defaultPathUnchanged=1 note=host-policy-selector-only-no-kernel-speedup-claim sink=%d %s\n",
+        repeats,
+        iterations,
+        percentile(selectorUs, 0.50),
+        percentile(selectorUs, 0.95),
+        info.dpxEligible,
+        static_cast<int>(selectorSink),
+        ok ? "PASS" : "FAIL"
+    );
+    std::printf("arch-optimization-v75 tests %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool isOneOf(const std::string& value, const char* a, const char* b, const char* c = nullptr) {
     return value == a || value == b || (c != nullptr && value == c);
 }
@@ -6310,6 +6454,7 @@ int main(int argc, char** argv) {
     bool adaptiveBandOnly = false;
     bool asyncStreamsOnly = false;
     bool cudaGraphsOnly = false;
+    bool architectureOnly = false;
     bool realDataSmokeOnly = false;
     bool gpuMacOnly = false;
     bool gpuMacTraceOnly = false;
@@ -6351,6 +6496,9 @@ int main(int argc, char** argv) {
                  std::strcmp(argv[i], "--streams") == 0) { asyncStreamsOnly = true; }
         else if (std::strcmp(argv[i], "--cuda-graphs") == 0 ||
                  std::strcmp(argv[i], "--graphs") == 0) { cudaGraphsOnly = true; }
+        else if (std::strcmp(argv[i], "--arch-optimization") == 0 ||
+                 std::strcmp(argv[i], "--arch-info") == 0 ||
+                 std::strcmp(argv[i], "--architecture") == 0) { architectureOnly = true; }
         else if (std::strcmp(argv[i], "--real-data-smoke") == 0 ||
                  std::strcmp(argv[i], "--real-smoke") == 0) { realDataSmokeOnly = true; }
         else if (std::strcmp(argv[i], "--gpu-mac") == 0) { gpuMacOnly = true; }
@@ -6433,7 +6581,7 @@ int main(int argc, char** argv) {
         }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -6492,6 +6640,13 @@ int main(int argc, char** argv) {
     if (benchmarkV7Only) {
         ok = runBenchmarkV7(benchmarkV7) && ok;
         return ok ? 0 : 1;
+    }
+
+    if (all || architectureOnly) {
+        ok = runArchitectureOptimizationTests() && ok;
+        if (architectureOnly) {
+            return ok ? 0 : 1;
+        }
     }
 
     if (all || asyncStreamsOnly) {

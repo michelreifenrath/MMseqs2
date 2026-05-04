@@ -197,6 +197,60 @@ struct FwbwGpuGraphStats {
     double normalP95Ms;
 };
 
+// V7.5 architecture capability reporting and test-only path selection. These
+// helpers are explicit instrumentation only: dense/full-matrix, batch, Auto,
+// Foldseek/MMseqs2 CLI, and production dispatch keep their existing generic
+// serial FwBw GPU paths unless a caller opts into a prototype outside those
+// defaults. DPX is reported as Hopper-eligible but unused by current serial
+// FwBw kernels.
+static const int32_t FWBW_GPU_ARCH_TEXT_CAPACITY = 128;
+static const int32_t FWBW_GPU_ARCH_PATH_CAPACITY = 32;
+static const int32_t FWBW_GPU_ARCH_NOTE_CAPACITY = 192;
+
+enum class FwbwGpuArchitecturePath : int32_t {
+    Generic = 0,
+    Ampere = 1,
+    Ada = 2,
+    HopperOptional = 3
+};
+
+struct FwbwGpuArchitectureInfo {
+    int32_t status; // FwbwGpuStatus as int32_t.
+    int32_t cudaCompiled;
+    int32_t cudaDeviceAvailable;
+    int32_t deviceIndex;
+    int32_t smMajor;
+    int32_t smMinor;
+    int32_t warpSize;
+    int32_t sharedMemPerBlock;
+    int32_t sharedMemPerMultiprocessor;
+    int32_t cooperativeLaunch;
+    int32_t dpxEligible;
+    int32_t dpxUsed;
+    int32_t defaultPathUnchanged;
+    int32_t selectedPath; // FwbwGpuArchitecturePath as int32_t.
+    char deviceName[FWBW_GPU_ARCH_TEXT_CAPACITY];
+    char selectedPathName[FWBW_GPU_ARCH_PATH_CAPACITY];
+    char compiledArchList[FWBW_GPU_ARCH_TEXT_CAPACITY];
+    char notes[FWBW_GPU_ARCH_NOTE_CAPACITY];
+};
+
+struct FwbwGpuArchitecturePolicy {
+    int32_t enablePrototypeHooks;
+    int32_t allowHopperDpxPrototype;
+    int32_t preserveDefaultPath;
+};
+
+struct FwbwGpuArchitectureChoice {
+    int32_t status; // FwbwGpuStatus as int32_t.
+    int32_t selectedPath; // FwbwGpuArchitecturePath as int32_t.
+    int32_t dpxEligible;
+    int32_t dpxUsed;
+    int32_t defaultPathUnchanged;
+    char selectedPathName[FWBW_GPU_ARCH_PATH_CAPACITY];
+    char notes[FWBW_GPU_ARCH_NOTE_CAPACITY];
+};
+
 // V6.1 host-only memory planning/instrumentation for explicit FwBw GPU
 // prototypes. This does not change dense, batch, Auto, or production dispatch.
 // The current serial FwBw kernel already uses the dense probability/output
@@ -1046,6 +1100,18 @@ FwbwGpuExecutionConfig getDefaultFwbwGpuExecutionConfig();
 FwbwGpuStreamConfig defaultFwbwGpuStreamConfig();
 
 FwbwGpuGraphConfig defaultFwbwGpuGraphConfig();
+
+FwbwGpuArchitecturePolicy defaultFwbwGpuArchitecturePolicy();
+
+const char* fwbwGpuArchitecturePathName(FwbwGpuArchitecturePath path);
+
+FwbwGpuStatus detectFwbwGpuArchitecture(FwbwGpuArchitectureInfo* outputInfo);
+
+FwbwGpuStatus chooseFwbwGpuArchitecturePath(
+    const FwbwGpuArchitectureInfo& info,
+    const FwbwGpuArchitecturePolicy& policy,
+    FwbwGpuArchitectureChoice* outputChoice
+);
 
 FwbwGpuStatus planFwbwGpuBatch(
     const FwbwGpuParams& params,

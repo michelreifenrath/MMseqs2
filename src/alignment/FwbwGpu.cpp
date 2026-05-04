@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -13,6 +14,14 @@
 #ifdef HAVE_CUDA
 #include "FwbwGpuKernels.cuh"
 #include <cuda_runtime.h>
+#endif
+
+#ifndef FWBW_GPU_COMPILED_ARCH_LIST
+#ifdef HAVE_CUDA
+#define FWBW_GPU_COMPILED_ARCH_LIST "cuda-default"
+#else
+#define FWBW_GPU_COMPILED_ARCH_LIST "cpu-only"
+#endif
 #endif
 
 namespace {
@@ -36,6 +45,54 @@ static const uint8_t FWBW_GPU_MAC_STOP = FWBW_GPU_MAC_TRACE_CODE_STOP;
 static const uint8_t FWBW_GPU_MAC_M = FWBW_GPU_MAC_TRACE_CODE_M;
 static const uint8_t FWBW_GPU_MAC_I = FWBW_GPU_MAC_TRACE_CODE_I;
 static const uint8_t FWBW_GPU_MAC_D = FWBW_GPU_MAC_TRACE_CODE_D;
+
+void copyFixedString(char* dst, int32_t capacity, const char* src) {
+    if (dst == nullptr || capacity <= 0) {
+        return;
+    }
+    const char* safe = src != nullptr ? src : "";
+    std::snprintf(dst, static_cast<size_t>(capacity), "%s", safe);
+}
+
+FwbwGpuArchitecturePath classifyFwbwGpuArchitecturePath(int32_t smMajor, int32_t smMinor) {
+    if (smMajor >= 9) {
+        return FwbwGpuArchitecturePath::HopperOptional;
+    }
+    if (smMajor == 8 && smMinor >= 9) {
+        return FwbwGpuArchitecturePath::Ada;
+    }
+    if (smMajor == 8) {
+        return FwbwGpuArchitecturePath::Ampere;
+    }
+    return FwbwGpuArchitecturePath::Generic;
+}
+
+void clearArchitectureChoice(FwbwGpuArchitectureChoice& choice, FwbwGpuStatus status) {
+    std::memset(&choice, 0, sizeof(choice));
+    choice.status = static_cast<int32_t>(status);
+    choice.selectedPath = static_cast<int32_t>(FwbwGpuArchitecturePath::Generic);
+    choice.defaultPathUnchanged = 1;
+    copyFixedString(choice.selectedPathName, FWBW_GPU_ARCH_PATH_CAPACITY, fwbwGpuArchitecturePathName(FwbwGpuArchitecturePath::Generic));
+    copyFixedString(choice.notes, FWBW_GPU_ARCH_NOTE_CAPACITY, "generic CPU-safe fallback; no architecture-specific kernel hook selected");
+}
+
+void clearArchitectureInfo(FwbwGpuArchitectureInfo& info, FwbwGpuStatus status) {
+    std::memset(&info, 0, sizeof(info));
+    info.status = static_cast<int32_t>(status);
+#ifdef HAVE_CUDA
+    info.cudaCompiled = 1;
+#else
+    info.cudaCompiled = 0;
+#endif
+    info.cudaDeviceAvailable = 0;
+    info.deviceIndex = -1;
+    info.defaultPathUnchanged = 1;
+    info.selectedPath = static_cast<int32_t>(FwbwGpuArchitecturePath::Generic);
+    copyFixedString(info.deviceName, FWBW_GPU_ARCH_TEXT_CAPACITY, "none");
+    copyFixedString(info.selectedPathName, FWBW_GPU_ARCH_PATH_CAPACITY, fwbwGpuArchitecturePathName(FwbwGpuArchitecturePath::Generic));
+    copyFixedString(info.compiledArchList, FWBW_GPU_ARCH_TEXT_CAPACITY, FWBW_GPU_COMPILED_ARCH_LIST);
+    copyFixedString(info.notes, FWBW_GPU_ARCH_NOTE_CAPACITY, "CUDA unavailable; default dense/full-matrix paths unchanged");
+}
 
 bool isSupportedSimdWidth(int width) {
     return width == 0 || width == 4 || width == 8 || width == 16;
@@ -3305,6 +3362,118 @@ FwbwGpuGraphConfig defaultFwbwGpuGraphConfig() {
     config.measureNormalLaunches = 1;
     config.maxPinnedHostBytes = 0;
     return config;
+}
+
+FwbwGpuArchitecturePolicy defaultFwbwGpuArchitecturePolicy() {
+    FwbwGpuArchitecturePolicy policy;
+    policy.enablePrototypeHooks = 0;
+    policy.allowHopperDpxPrototype = 0;
+    policy.preserveDefaultPath = 1;
+    return policy;
+}
+
+const char* fwbwGpuArchitecturePathName(FwbwGpuArchitecturePath path) {
+    switch (path) {
+        case FwbwGpuArchitecturePath::Generic: return "generic";
+        case FwbwGpuArchitecturePath::Ampere: return "ampere";
+        case FwbwGpuArchitecturePath::Ada: return "ada";
+        case FwbwGpuArchitecturePath::HopperOptional: return "hopper-optional";
+    }
+    return "generic";
+}
+
+FwbwGpuStatus chooseFwbwGpuArchitecturePath(
+    const FwbwGpuArchitectureInfo& info,
+    const FwbwGpuArchitecturePolicy& policy,
+    FwbwGpuArchitectureChoice* outputChoice
+) {
+    if (outputChoice == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    clearArchitectureChoice(*outputChoice, static_cast<FwbwGpuStatus>(info.status));
+    outputChoice->dpxEligible = info.dpxEligible;
+    outputChoice->dpxUsed = 0;
+    outputChoice->defaultPathUnchanged = policy.preserveDefaultPath != 0 ? 1 : 0;
+
+    if (info.status != static_cast<int32_t>(FwbwGpuStatus::Ok)) {
+        outputChoice->selectedPath = static_cast<int32_t>(FwbwGpuArchitecturePath::Generic);
+        copyFixedString(outputChoice->selectedPathName, FWBW_GPU_ARCH_PATH_CAPACITY, fwbwGpuArchitecturePathName(FwbwGpuArchitecturePath::Generic));
+        copyFixedString(outputChoice->notes, FWBW_GPU_ARCH_NOTE_CAPACITY, "CUDA unavailable; architecture selector reports CPU-safe generic fallback");
+        return static_cast<FwbwGpuStatus>(info.status);
+    }
+
+    FwbwGpuArchitecturePath selected = classifyFwbwGpuArchitecturePath(info.smMajor, info.smMinor);
+    if (selected == FwbwGpuArchitecturePath::HopperOptional && policy.allowHopperDpxPrototype == 0) {
+        selected = FwbwGpuArchitecturePath::Generic;
+    }
+    outputChoice->status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    outputChoice->selectedPath = static_cast<int32_t>(selected);
+    copyFixedString(outputChoice->selectedPathName, FWBW_GPU_ARCH_PATH_CAPACITY, fwbwGpuArchitecturePathName(selected));
+
+    if (policy.enablePrototypeHooks == 0) {
+        copyFixedString(outputChoice->notes, FWBW_GPU_ARCH_NOTE_CAPACITY, "prototype hooks disabled; default serial FwBw GPU path remains unchanged");
+    } else if (info.dpxEligible != 0 && policy.allowHopperDpxPrototype != 0) {
+        copyFixedString(outputChoice->notes, FWBW_GPU_ARCH_NOTE_CAPACITY, "Hopper DPX eligible but current serial FwBw kernels do not use DPX");
+    } else {
+        copyFixedString(outputChoice->notes, FWBW_GPU_ARCH_NOTE_CAPACITY, "architecture-specific prototype hook selected for reporting only; no production dispatch change");
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus detectFwbwGpuArchitecture(FwbwGpuArchitectureInfo* outputInfo) {
+    if (outputInfo == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    clearArchitectureInfo(*outputInfo, FwbwGpuStatus::CudaUnavailable);
+
+#ifndef HAVE_CUDA
+    return FwbwGpuStatus::CudaUnavailable;
+#else
+    int count = 0;
+    cudaError_t err = cudaGetDeviceCount(&count);
+    if (err != cudaSuccess) {
+        cudaGetLastError();
+        return FwbwGpuStatus::CudaUnavailable;
+    }
+    if (count <= 0) {
+        return FwbwGpuStatus::CudaUnavailable;
+    }
+
+    int device = 0;
+    err = cudaGetDevice(&device);
+    if (err != cudaSuccess || device < 0 || device >= count) {
+        cudaGetLastError();
+        device = 0;
+    }
+
+    cudaDeviceProp prop;
+    err = cudaGetDeviceProperties(&prop, device);
+    if (err != cudaSuccess) {
+        cudaGetLastError();
+        return FwbwGpuStatus::CudaUnavailable;
+    }
+
+    outputInfo->status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    outputInfo->cudaCompiled = 1;
+    outputInfo->cudaDeviceAvailable = 1;
+    outputInfo->deviceIndex = device;
+    outputInfo->smMajor = prop.major;
+    outputInfo->smMinor = prop.minor;
+    outputInfo->warpSize = prop.warpSize;
+    outputInfo->sharedMemPerBlock = static_cast<int32_t>(prop.sharedMemPerBlock);
+    outputInfo->sharedMemPerMultiprocessor = static_cast<int32_t>(prop.sharedMemPerMultiprocessor);
+    outputInfo->cooperativeLaunch = prop.cooperativeLaunch != 0 ? 1 : 0;
+    outputInfo->dpxEligible = prop.major >= 9 ? 1 : 0;
+    outputInfo->dpxUsed = 0;
+    outputInfo->defaultPathUnchanged = 1;
+    const FwbwGpuArchitecturePath selected = classifyFwbwGpuArchitecturePath(prop.major, prop.minor);
+    outputInfo->selectedPath = static_cast<int32_t>(selected);
+    copyFixedString(outputInfo->deviceName, FWBW_GPU_ARCH_TEXT_CAPACITY, prop.name);
+    copyFixedString(outputInfo->selectedPathName, FWBW_GPU_ARCH_PATH_CAPACITY, fwbwGpuArchitecturePathName(selected));
+    copyFixedString(outputInfo->compiledArchList, FWBW_GPU_ARCH_TEXT_CAPACITY, FWBW_GPU_COMPILED_ARCH_LIST);
+    copyFixedString(outputInfo->notes, FWBW_GPU_ARCH_NOTE_CAPACITY, "runtime capability report only; default dense/full-matrix paths unchanged; DPX unused by current serial FwBw kernels");
+    return FwbwGpuStatus::Ok;
+#endif
 }
 
 FwbwGpuAdaptiveBandConfig defaultFwbwGpuAdaptiveBandConfig() {
