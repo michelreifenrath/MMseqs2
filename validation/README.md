@@ -1,4 +1,4 @@
-# FwBw GPU V10.3 Validation Harness
+# FwBw GPU V10.3b Validation Harness
 
 This directory contains the V10 validation harness for the FwBw GPU roadmap. It
 is intentionally small, deterministic, and opt-in. It does not change
@@ -22,8 +22,10 @@ Current coverage:
   including per-case posterior deltas, metadata/recomputed `maxP`/`posteriorMax`
   deltas, argmax cell deltas, local MAC-derived alignment range/CIGAR
   comparisons, and dataset-level top-k/rank summaries.
-- Explicit `not_available` sections for banding and mixed-precision quality loss
-  until those paths write stable comparable validation artifacts.
+- V10.3b explicit opt-in validation-only quality-loss variants for a
+  deterministic skipped single diagonal band and a host half-storage mixed
+  precision proxy. These write comparable posterior artifacts without changing
+  production defaults.
 
 Deferred V10 work:
 
@@ -42,6 +44,8 @@ Deferred V10 work:
 - `expected/cpu/`: CPU posterior artifacts. Generated files are ignored.
 - `gpu/`: GPU posterior artifacts when callers write directly under
   `validation/`. Generated files are ignored.
+- `variants/<variant>/cpu|gpu/`: opt-in V10.3b quality-loss posterior artifacts
+  for `banded` and `mixed`. Generated files are ignored.
 - `benchmarks/results/`: validation run summaries and future benchmark outputs.
   Generated files are ignored.
 - `scripts/`: generator, comparator, and orchestration entry points.
@@ -134,10 +138,26 @@ cannot be derived, the summary falls back to recomputed `posteriorMax` and marks
 the fallback in JSON.
 
 The sections `banding_quality_loss` and `mixed_precision_quality_loss` are
-present in every summary. They are currently `status: not_available` because the
-stable artifact schema records dense FP32 posterior artifacts only; existing
-banding and half-storage helpers emit focused diagnostics but not comparable
-per-case artifact pairs for dataset aggregation.
+present in every summary. Without explicit variant requests they report
+`status: not_available`. With `--quality-loss-variant banded`,
+`--quality-loss-variant mixed`, or `--quality-loss-variants banded,mixed`, the
+harness writes variant artifacts and reports validation-only deltas against the
+full dense CPU reference:
+
+- posterior `max_abs_diff`, `max_rel_diff`, `mean_abs_diff`, and `rms_diff`,
+- metadata `maxP` and recomputed `posteriorMax` deltas,
+- argmax-cell changes,
+- local MAC-derived range, length, CIGAR, and alignment-score deltas,
+- top-k overlap and Spearman rank impact when ranking scores are available.
+
+`status: pass` for these sections means the requested comparable artifacts were
+generated and measured for all selected cases. It is not a production quality
+threshold and it does not affect the dense CPU-vs-GPU hard gate. The `banded`
+variant uses the V5.1b skipped-cell single diagonal band validation prototype.
+The `mixed` variant uses the V6.2 host half-storage proxy: scores and posteriors
+are stored as host IEEE half, dequantized to FP32, and the existing FP32 compute
+path is used. This is validation-only and is not native CUDA `__half`
+accumulation or a production default.
 
 CPU-only quality smoke:
 
@@ -172,11 +192,42 @@ Artifacts are written as little-endian row-major float32:
 <out>/gpu/<case_id>/metadata.json
 ```
 
-Metadata records the case id, shape, dtype, byte order, layout, phase `V10.2`,
+Metadata records the case id, shape, dtype, byte order, layout, phase `V10.3b`,
 generator seed/pattern/source fields where available, and deterministic
-command/build/runtime summaries.
+command/build/runtime summaries. Dense/full remains the default
+`--validation-variant full` path. Variant artifacts are explicit opt-in:
 
-## Run V10.3 Harness
+```bash
+fwbw_gpu_baseline_test \
+  --validation-artifacts \
+  --validation-variant banded \
+  --validation-band-radius 4 \
+  --validation-output /tmp/fwbw-v103b-validation \
+  --validation-score-matrix /tmp/fwbw-v102-synth/<case>/score_matrix.float32.bin \
+  --validation-case-id <case> \
+  --validation-gpu 1 \
+  --rows 8 --cols 8 --params A
+
+fwbw_gpu_baseline_test \
+  --validation-artifacts \
+  --validation-variant mixed \
+  --validation-output /tmp/fwbw-v103b-validation \
+  --validation-score-matrix /tmp/fwbw-v102-synth/<case>/score_matrix.float32.bin \
+  --validation-case-id <case> \
+  --validation-gpu 1 \
+  --rows 8 --cols 8 --params A
+```
+
+Variant artifacts are written under:
+
+```text
+<out>/variants/banded/cpu/<case_id>/posterior.float32.bin
+<out>/variants/banded/gpu/<case_id>/posterior.float32.bin
+<out>/variants/mixed/cpu/<case_id>/posterior.float32.bin
+<out>/variants/mixed/gpu/<case_id>/posterior.float32.bin
+```
+
+## Run V10.3b Harness
 
 CPU-only orchestration smoke:
 
@@ -194,6 +245,17 @@ python3 validation/scripts/run_validation.py \
   --dataset SYNTH-SMOKE \
   --binary /path/to/fwbw_gpu_baseline_test \
   --out /tmp/fwbw-v103-validation
+```
+
+CPU+GPU smoke with both V10.3b quality-loss variants:
+
+```bash
+python3 validation/scripts/run_validation.py \
+  --dataset SYNTH-SMOKE \
+  --binary /path/to/fwbw_gpu_baseline_test \
+  --quality-loss-variants banded,mixed \
+  --validation-band-radius 4 \
+  --out /tmp/fwbw-v103b-validation
 ```
 
 This writes `validation_summary.json`, `artifact_compare_summary.json`, per-case

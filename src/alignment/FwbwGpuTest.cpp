@@ -1435,9 +1435,13 @@ struct ValidationArtifactOptions {
     std::string caseId;
     std::string dataset;
     std::string pattern;
+    std::string variant = "full";
     bool hasSeed = false;
     uint32_t seed = 0;
     bool runGpu = true;
+    int32_t bandDiagonalOffset = 0;
+    int32_t bandRadius = 4;
+    float bandOutsideScore = -80.0f;
 };
 
 static std::string pathJoin(const std::string& a, const std::string& b) {
@@ -1456,6 +1460,21 @@ static std::string baseName(const std::string& path) {
         return path;
     }
     return path.substr(slash + 1);
+}
+
+static bool stringEndsWith(const std::string& value, const std::string& suffix) {
+    return value.size() >= suffix.size() &&
+           value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+static std::string validationRoleFromDir(const std::string& roleDir) {
+    if (roleDir == "expected/cpu" || roleDir == "cpu" || stringEndsWith(roleDir, "/cpu")) {
+        return "cpu";
+    }
+    if (roleDir == "gpu" || stringEndsWith(roleDir, "/gpu")) {
+        return "gpu";
+    }
+    return roleDir;
 }
 
 static bool isSafeArtifactCaseId(const std::string& id) {
@@ -1656,6 +1675,7 @@ static bool writeValidationMetadata(
     out << "  \"command\": {\n";
     out << "    \"mode\": \"validation_artifacts\",\n";
     out << "    \"params\": \"" << validationJsonEscape(paramsName) << "\",\n";
+    out << "    \"variant\": \"" << validationJsonEscape(options.variant) << "\",\n";
     out << "    \"run_gpu\": " << (options.runGpu ? "true" : "false") << "\n";
     out << "  },\n";
     out << "  \"dataset\": \"" << validationJsonEscape(options.dataset) << "\",\n";
@@ -1679,7 +1699,12 @@ static bool writeValidationMetadata(
     out << "    \"name\": \"" << validationJsonEscape(paramsName) << "\",\n";
     out << "    \"temperature\": " << params.temperature << "\n";
     out << "  },\n";
-    out << "  \"phase\": \"V10.2\",\n";
+    out << "  \"phase\": \"V10.3b\",\n";
+    out << "  \"quality_loss_reference\": {\n";
+    out << "    \"artifact_role\": \"expected/cpu\",\n";
+    out << "    \"artifact_variant\": \"full\",\n";
+    out << "    \"relationship\": \"" << (options.variant == "full" ? "self" : "quality_loss_reference") << "\"\n";
+    out << "  },\n";
     out << "  \"role\": \"" << validationJsonEscape(role) << "\",\n";
     out << "  \"rows\": " << rows << ",\n";
     out << "  \"runtime\": {\n";
@@ -1696,6 +1721,26 @@ static bool writeValidationMetadata(
     out << "  \"shape\": {\n";
     out << "    \"cols\": " << cols << ",\n";
     out << "    \"rows\": " << rows << "\n";
+    out << "  },\n";
+    out << "  \"variant\": \"" << validationJsonEscape(options.variant) << "\",\n";
+    out << "  \"variant_parameters\": {\n";
+    if (options.variant == "banded") {
+        out << "    \"band\": {\n";
+        out << "      \"diagonal_offset\": " << options.bandDiagonalOffset << ",\n";
+        out << "      \"mode\": \"single_diagonal_skipped_cells\",\n";
+        out << "      \"outside_score_raw\": " << options.bandOutsideScore << ",\n";
+        out << "      \"radius\": " << options.bandRadius << "\n";
+        out << "    },\n";
+        out << "    \"compute_path\": \"V5.1b skipped-cell single diagonal band validation prototype\"\n";
+    } else if (options.variant == "mixed") {
+        out << "    \"compute_path\": \"V6.2 host half-storage validation proxy with FP32 dequantized compute\",\n";
+        out << "    \"posterior_storage\": \"float16_host_storage_dequantized_to_float32_artifact\",\n";
+        out << "    \"score_storage\": \"float16_host_storage_dequantized_to_float32_compute\"\n";
+    } else {
+        out << "    \"compute_path\": \"dense_full_fp32_reference\",\n";
+        out << "    \"posterior_storage\": \"float32\",\n";
+        out << "    \"score_storage\": \"float32\"\n";
+    }
     out << "  }\n";
     out << "}\n";
     if (!out) {
@@ -1729,7 +1774,7 @@ static bool writeValidationArtifact(
         return false;
     }
     const std::string metadataPath = pathJoin(caseDir, "metadata.json");
-    const std::string role = roleDir == "expected/cpu" ? "cpu" : "gpu";
+    const std::string role = validationRoleFromDir(roleDir);
     return writeValidationMetadata(
         metadataPath,
         options,
@@ -1769,6 +1814,18 @@ static int runValidationArtifactCase(
     const std::string& paramsName,
     const ValidationArtifactOptions& options
 ) {
+    if (options.variant != "full" && options.variant != "banded" && options.variant != "mixed") {
+        std::fprintf(stderr, "validation-artifacts unsupported variant=%s\n", options.variant.c_str());
+        return 2;
+    }
+    if (options.variant == "banded" && options.bandRadius < 0) {
+        std::fprintf(stderr, "validation-artifacts invalid band radius=%d\n", options.bandRadius);
+        return 2;
+    }
+    if (options.variant == "banded" && !std::isfinite(options.bandOutsideScore)) {
+        std::fprintf(stderr, "validation-artifacts invalid band outside score=%g\n", options.bandOutsideScore);
+        return 2;
+    }
     if (rows <= 0 || cols <= 0 || options.outputDir.empty() ||
         options.scoreMatrixPath.empty() || !isSafeArtifactCaseId(options.caseId)) {
         std::fprintf(stderr, "validation-artifacts invalid input rows=%d cols=%d case_id=%s output=%s score=%s\n",
@@ -1792,6 +1849,222 @@ static int runValidationArtifactCase(
     std::vector<float> scaled(raw.size(), 0.0f);
     for (size_t i = 0; i < raw.size(); ++i) {
         scaled[i] = raw[i] / pc.params.temperature;
+    }
+
+    if (options.variant == "banded") {
+        FwbwGpuDiagonalBand rawBand;
+        rawBand.mode = static_cast<int32_t>(FwbwGpuDiagonalBandMode::Single);
+        rawBand.diagonalOffset = options.bandDiagonalOffset;
+        rawBand.radius = options.bandRadius;
+        rawBand.outsideScore = options.bandOutsideScore;
+        FwbwGpuDiagonalBand scaledBand = rawBand;
+        scaledBand.outsideScore = rawBand.outsideScore / pc.params.temperature;
+
+        FwbwGpuDiagonalBandInfo cpuInfo;
+        const GpuOutput cpu = runCpuBandedSkippedReference(scaled, rows, cols, pc.params, scaledBand, &cpuInfo);
+        if (cpu.status != FwbwGpuStatus::Ok ||
+            cpu.result.status != static_cast<int32_t>(FwbwGpuStatus::Ok)) {
+            std::fprintf(stderr,
+                         "validation-artifacts banded CPU failed case=%s status=%d(%s) resultStatus=%d\n",
+                         options.caseId.c_str(),
+                         static_cast<int>(cpu.status),
+                         fwbwGpuStatusMessage(cpu.status),
+                         cpu.result.status);
+            return 1;
+        }
+
+        std::string cpuArtifact;
+        if (!writeValidationArtifact(
+                options.outputDir,
+                "variants/banded/cpu",
+                options,
+                cpu.prob,
+                rows,
+                cols,
+                paramsName,
+                pc.params,
+                cpu.result.maxP,
+                nullptr,
+                cpu.status,
+                cpuArtifact,
+                error)) {
+            std::fprintf(stderr, "validation-artifacts banded CPU write failed case=%s error=%s\n", options.caseId.c_str(), error.c_str());
+            return 2;
+        }
+
+        if (!options.runGpu) {
+            std::printf("validation-artifacts variant=banded case=%s cpu=pass gpu=skipped artifact_cpu=%s\n",
+                        options.caseId.c_str(), cpuArtifact.c_str());
+            return 0;
+        }
+
+        FwbwGpuDiagonalBandInfo gpuInfo;
+        const GpuOutput gpu = runGpuBandedSkipped(scaled, rows, cols, pc.params, scaledBand, &gpuInfo);
+        if (gpu.status != FwbwGpuStatus::Ok ||
+            gpu.result.status != static_cast<int32_t>(FwbwGpuStatus::Ok)) {
+            std::fprintf(stderr,
+                         "validation-artifacts banded GPU unavailable_or_failed case=%s status=%d(%s) resultStatus=%d cpu_artifact=%s\n",
+                         options.caseId.c_str(),
+                         static_cast<int>(gpu.status),
+                         fwbwGpuStatusMessage(gpu.status),
+                         gpu.result.status,
+                         cpuArtifact.c_str());
+            return gpu.status == FwbwGpuStatus::CudaUnavailable ? 3 : 1;
+        }
+
+        std::string gpuArtifact;
+        if (!writeValidationArtifact(
+                options.outputDir,
+                "variants/banded/gpu",
+                options,
+                gpu.prob,
+                rows,
+                cols,
+                paramsName,
+                pc.params,
+                gpu.result.maxP,
+                &gpu.result,
+                gpu.status,
+                gpuArtifact,
+                error)) {
+            std::fprintf(stderr, "validation-artifacts banded GPU write failed case=%s error=%s\n", options.caseId.c_str(), error.c_str());
+            return 2;
+        }
+
+        std::printf("validation-artifacts variant=banded case=%s cpu=pass gpu=pass artifact_cpu=%s artifact_gpu=%s band_radius=%d band_diagonal_offset=%d active_cells=%llu\n",
+                    options.caseId.c_str(),
+                    cpuArtifact.c_str(),
+                    gpuArtifact.c_str(),
+                    options.bandRadius,
+                    options.bandDiagonalOffset,
+                    static_cast<unsigned long long>(gpuInfo.activeCells));
+        return 0;
+    }
+
+    if (options.variant == "mixed") {
+        FwbwGpuHalfStorageConfig config = defaultFwbwGpuHalfStorageConfig();
+        config.enableScoreHalfStorage = 1;
+        config.enablePosteriorHalfStorage = 1;
+        FwbwGpuHalfStorageStats stats;
+        FwbwGpuStatus status = planFwbwGpuHalfStorage(rows, cols, config, &stats);
+        if (status != FwbwGpuStatus::Ok) {
+            std::fprintf(stderr,
+                         "validation-artifacts mixed half-storage plan failed case=%s status=%d(%s)\n",
+                         options.caseId.c_str(),
+                         static_cast<int>(status),
+                         fwbwGpuStatusMessage(status));
+            return 2;
+        }
+
+        std::vector<uint16_t> scoreHalf(static_cast<size_t>(cells), 0);
+        std::vector<float> scoreDequant(static_cast<size_t>(cells), 0.0f);
+        status = quantizeFwbwGpuFloatToHalfStorage(raw.data(), cells, scoreHalf.data(), scoreHalf.size());
+        if (status == FwbwGpuStatus::Ok) {
+            status = dequantizeFwbwGpuHalfStorageToFloat(scoreHalf.data(), cells, scoreDequant.data(), scoreDequant.size());
+        }
+        if (status != FwbwGpuStatus::Ok) {
+            std::fprintf(stderr,
+                         "validation-artifacts mixed score half-storage failed case=%s status=%d(%s)\n",
+                         options.caseId.c_str(),
+                         static_cast<int>(status),
+                         fwbwGpuStatusMessage(status));
+            return 2;
+        }
+
+        const CpuOutput cpuScoreHalf = runCpuReference(scoreDequant, rows, cols, pc.params);
+        std::vector<uint16_t> posteriorHalf(static_cast<size_t>(cells), 0);
+        std::vector<float> cpuPosteriorDequant(static_cast<size_t>(cells), 0.0f);
+        status = quantizeFwbwGpuFloatToHalfStorage(cpuScoreHalf.prob.data(), cells, posteriorHalf.data(), posteriorHalf.size());
+        if (status == FwbwGpuStatus::Ok) {
+            status = dequantizeFwbwGpuHalfStorageToFloat(posteriorHalf.data(), cells, cpuPosteriorDequant.data(), cpuPosteriorDequant.size());
+        }
+        if (status != FwbwGpuStatus::Ok) {
+            std::fprintf(stderr,
+                         "validation-artifacts mixed CPU posterior half-storage failed case=%s status=%d(%s)\n",
+                         options.caseId.c_str(),
+                         static_cast<int>(status),
+                         fwbwGpuStatusMessage(status));
+            return 2;
+        }
+
+        std::string cpuArtifact;
+        if (!writeValidationArtifact(
+                options.outputDir,
+                "variants/mixed/cpu",
+                options,
+                cpuPosteriorDequant,
+                rows,
+                cols,
+                paramsName,
+                pc.params,
+                cpuScoreHalf.maxP,
+                nullptr,
+                FwbwGpuStatus::Ok,
+                cpuArtifact,
+                error)) {
+            std::fprintf(stderr, "validation-artifacts mixed CPU write failed case=%s error=%s\n", options.caseId.c_str(), error.c_str());
+            return 2;
+        }
+
+        if (!options.runGpu) {
+            std::printf("validation-artifacts variant=mixed case=%s cpu=pass gpu=skipped artifact_cpu=%s\n",
+                        options.caseId.c_str(), cpuArtifact.c_str());
+            return 0;
+        }
+
+        std::vector<float> scaledDequant(scoreDequant.size(), 0.0f);
+        for (size_t i = 0; i < scoreDequant.size(); ++i) {
+            scaledDequant[i] = scoreDequant[i] / pc.params.temperature;
+        }
+        const GpuOutput gpuScoreHalf = runGpuBaseline(scaledDequant, rows, cols, pc.params);
+        if (gpuScoreHalf.status != FwbwGpuStatus::Ok ||
+            gpuScoreHalf.result.status != static_cast<int32_t>(FwbwGpuStatus::Ok)) {
+            std::fprintf(stderr,
+                         "validation-artifacts mixed GPU unavailable_or_failed case=%s status=%d(%s) resultStatus=%d cpu_artifact=%s\n",
+                         options.caseId.c_str(),
+                         static_cast<int>(gpuScoreHalf.status),
+                         fwbwGpuStatusMessage(gpuScoreHalf.status),
+                         gpuScoreHalf.result.status,
+                         cpuArtifact.c_str());
+            return gpuScoreHalf.status == FwbwGpuStatus::CudaUnavailable ? 3 : 1;
+        }
+
+        std::vector<float> gpuPosteriorDequant(static_cast<size_t>(cells), 0.0f);
+        status = quantizeFwbwGpuFloatToHalfStorage(gpuScoreHalf.prob.data(), cells, posteriorHalf.data(), posteriorHalf.size());
+        if (status == FwbwGpuStatus::Ok) {
+            status = dequantizeFwbwGpuHalfStorageToFloat(posteriorHalf.data(), cells, gpuPosteriorDequant.data(), gpuPosteriorDequant.size());
+        }
+        if (status != FwbwGpuStatus::Ok) {
+            std::fprintf(stderr,
+                         "validation-artifacts mixed GPU posterior half-storage failed case=%s status=%d(%s)\n",
+                         options.caseId.c_str(),
+                         static_cast<int>(status),
+                         fwbwGpuStatusMessage(status));
+            return 2;
+        }
+
+        std::string gpuArtifact;
+        if (!writeValidationArtifact(
+                options.outputDir,
+                "variants/mixed/gpu",
+                options,
+                gpuPosteriorDequant,
+                rows,
+                cols,
+                paramsName,
+                pc.params,
+                gpuScoreHalf.result.maxP,
+                &gpuScoreHalf.result,
+                gpuScoreHalf.status,
+                gpuArtifact,
+                error)) {
+            std::fprintf(stderr, "validation-artifacts mixed GPU write failed case=%s error=%s\n", options.caseId.c_str(), error.c_str());
+            return 2;
+        }
+
+        std::printf("validation-artifacts variant=mixed case=%s cpu=pass gpu=pass artifact_cpu=%s artifact_gpu=%s score_storage=host-half posterior_storage=host-half\n",
+                    options.caseId.c_str(), cpuArtifact.c_str(), gpuArtifact.c_str());
+        return 0;
     }
 
     const CpuOutput cpu = runCpuReference(raw, rows, cols, pc.params);
@@ -8383,6 +8656,23 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (std::strcmp(argv[i], "--validation-variant") == 0) {
+            validationArtifacts.variant = argValue(i, argc, argv);
+        }
+        else if (std::strcmp(argv[i], "--validation-band-radius") == 0) {
+            validationArtifacts.bandRadius = std::atoi(argValue(i, argc, argv));
+        }
+        else if (std::strcmp(argv[i], "--validation-band-diagonal-offset") == 0 ||
+                 std::strcmp(argv[i], "--validation-band-offset") == 0) {
+            validationArtifacts.bandDiagonalOffset = std::atoi(argValue(i, argc, argv));
+        }
+        else if (std::strcmp(argv[i], "--validation-band-outside-score") == 0) {
+            validationArtifacts.bandOutsideScore = static_cast<float>(std::atof(argValue(i, argc, argv)));
+        }
+        else if (std::strcmp(argv[i], "--validation-mixed-precision") == 0 ||
+                 std::strcmp(argv[i], "--validation-half-storage") == 0) {
+            validationArtifacts.variant = "mixed";
+        }
         else if (std::strcmp(argv[i], "--validation-cpu-only") == 0 ||
                  std::strcmp(argv[i], "--validation-no-gpu") == 0) { validationArtifacts.runGpu = false; }
         else if (std::strcmp(argv[i], "--benchmark-json") == 0 ||
@@ -8461,7 +8751,7 @@ int main(int argc, char** argv) {
         }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--device-selection-v9|--gpu-devices-v9|--candidate-sharding-v9|--gpu-sharding-v9|--db-residency-v9|--database-residency-v9|--db-chunking-v9|--pipeline-cli|--pipeline-entry|--integration-config|--pipeline-result-merge|--result-merge-v83|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--validation-artifacts --validation-output DIR --validation-score-matrix PATH --validation-case-id ID --rows N --cols N [--validation-dataset NAME] [--validation-pattern NAME] [--validation-seed N] [--validation-gpu 0|1] [--params A|B|C]|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--device-selection-v9|--gpu-devices-v9|--candidate-sharding-v9|--gpu-sharding-v9|--db-residency-v9|--database-residency-v9|--db-chunking-v9|--pipeline-cli|--pipeline-entry|--integration-config|--pipeline-result-merge|--result-merge-v83|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--validation-artifacts --validation-output DIR --validation-score-matrix PATH --validation-case-id ID --rows N --cols N [--validation-dataset NAME] [--validation-pattern NAME] [--validation-seed N] [--validation-gpu 0|1] [--validation-variant full|banded|mixed] [--validation-band-radius N] [--validation-band-diagonal-offset N] [--validation-mixed-precision] [--params A|B|C]|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);

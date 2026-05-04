@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the V10.3 validation harness without changing production behavior."""
+"""Run the V10.3b validation harness without changing production behavior."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ import quality_metrics  # noqa: E402
 
 
 DEFAULT_REGRESSION_ARTIFACT_LIMIT = 30
+QUALITY_LOSS_VARIANTS = ("banded", "mixed")
 
 
 def timestamp() -> str:
@@ -62,12 +63,16 @@ def nvidia_smi_status() -> Dict[str, object]:
     return {"status": "available" if devices else "no_devices", "devices": devices}
 
 
-def expected_cpu_artifact(out_dir: Path, case_id: str) -> Path:
-    return out_dir / "expected" / "cpu" / case_id / "posterior.float32.bin"
+def expected_cpu_artifact(out_dir: Path, case_id: str, variant: str = "full") -> Path:
+    if variant == "full":
+        return out_dir / "expected" / "cpu" / case_id / "posterior.float32.bin"
+    return out_dir / "variants" / variant / "cpu" / case_id / "posterior.float32.bin"
 
 
-def expected_gpu_artifact(out_dir: Path, case_id: str) -> Path:
-    return out_dir / "gpu" / case_id / "posterior.float32.bin"
+def expected_gpu_artifact(out_dir: Path, case_id: str, variant: str = "full") -> Path:
+    if variant == "full":
+        return out_dir / "gpu" / case_id / "posterior.float32.bin"
+    return out_dir / "variants" / variant / "gpu" / case_id / "posterior.float32.bin"
 
 
 def metadata_for(path: Path) -> Optional[Path]:
@@ -140,6 +145,29 @@ def write_json(path: Path, payload: Dict[str, object]) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def normalize_quality_loss_variants(args: argparse.Namespace) -> List[str]:
+    requested: List[str] = []
+    raw_values: List[str] = []
+    if getattr(args, "quality_loss_variant", None):
+        raw_values.extend(args.quality_loss_variant)
+    if getattr(args, "quality_loss_variants", None):
+        raw_values.extend(str(args.quality_loss_variants).split(","))
+    if getattr(args, "validation_mixed_precision", False):
+        raw_values.append("mixed")
+
+    for raw in raw_values:
+        value = raw.strip().lower()
+        if not value:
+            continue
+        values = list(QUALITY_LOSS_VARIANTS) if value == "all" else [value]
+        for item in values:
+            if item not in QUALITY_LOSS_VARIANTS:
+                raise ValueError(f"unsupported quality-loss variant {item!r}; expected banded, mixed, or all")
+            if item not in requested:
+                requested.append(item)
+    return requested
+
+
 def run_artifact_generation(
     out_dir: Path,
     generated_dir: Path,
@@ -147,8 +175,12 @@ def run_artifact_generation(
     binary: Path,
     run_gpu: bool,
     params: str,
+    variant: str = "full",
+    band_radius: int = 4,
+    band_diagonal_offset: int = 0,
+    band_outside_score: float = -80.0,
 ) -> Dict[str, object]:
-    log_dir = out_dir / "artifact_generation_logs"
+    log_dir = out_dir / "artifact_generation_logs" if variant == "full" else out_dir / "artifact_generation_logs" / variant
     log_dir.mkdir(parents=True, exist_ok=True)
     results: List[Dict[str, object]] = []
     cpu_artifacts = 0
@@ -182,6 +214,8 @@ def run_artifact_generation(
             str(record.get("seed", 0)),
             "--validation-gpu",
             "1" if run_gpu else "0",
+            "--validation-variant",
+            variant,
             "--rows",
             str(rows),
             "--cols",
@@ -189,6 +223,15 @@ def run_artifact_generation(
             "--params",
             params,
         ]
+        if variant == "banded":
+            cmd.extend([
+                "--validation-band-radius",
+                str(band_radius),
+                "--validation-band-diagonal-offset",
+                str(band_diagonal_offset),
+                "--validation-band-outside-score",
+                str(band_outside_score),
+            ])
         proc = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         case_log = log_dir / f"{cid}.log"
         case_log.write_text(
@@ -199,8 +242,8 @@ def run_artifact_generation(
             encoding="utf-8",
         )
 
-        cpu_exists = expected_cpu_artifact(out_dir, cid).exists()
-        gpu_exists = expected_gpu_artifact(out_dir, cid).exists()
+        cpu_exists = expected_cpu_artifact(out_dir, cid, variant).exists()
+        gpu_exists = expected_gpu_artifact(out_dir, cid, variant).exists()
         cpu_artifacts += int(cpu_exists)
         gpu_artifacts += int(gpu_exists)
 
@@ -213,11 +256,12 @@ def run_artifact_generation(
         results.append(
             {
                 "case_id": cid,
+                "variant": variant,
                 "status": status,
                 "returncode": proc.returncode,
                 "log": str(case_log),
-                "cpu_artifact": str(expected_cpu_artifact(out_dir, cid)) if cpu_exists else None,
-                "gpu_artifact": str(expected_gpu_artifact(out_dir, cid)) if gpu_exists else None,
+                "cpu_artifact": str(expected_cpu_artifact(out_dir, cid, variant)) if cpu_exists else None,
+                "gpu_artifact": str(expected_gpu_artifact(out_dir, cid, variant)) if gpu_exists else None,
             }
         )
         if gpu_unavailable:
@@ -231,6 +275,7 @@ def run_artifact_generation(
         status = "pass"
     return {
         "status": status,
+        "variant": variant,
         "run_gpu": run_gpu,
         "cases_requested": len(records),
         "cases_attempted": len(results),
@@ -337,6 +382,21 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=f"limit cases used for artifact generation/comparison; SYNTH-REGRESSION defaults to {DEFAULT_REGRESSION_ARTIFACT_LIMIT}",
     )
+    parser.add_argument(
+        "--quality-loss-variant",
+        action="append",
+        choices=("banded", "mixed", "all"),
+        help="explicitly generate one validation-only quality-loss variant; may be repeated",
+    )
+    parser.add_argument(
+        "--quality-loss-variants",
+        default="",
+        help="comma-separated validation-only quality-loss variants to generate: banded,mixed,all",
+    )
+    parser.add_argument("--validation-band-radius", type=int, default=4, help="single diagonal band radius for banded quality-loss artifacts")
+    parser.add_argument("--validation-band-diagonal-offset", type=int, default=0, help="single diagonal band offset for banded quality-loss artifacts")
+    parser.add_argument("--validation-band-outside-score", type=float, default=-80.0, help="raw outside-band score sentinel recorded for banded artifacts")
+    parser.add_argument("--validation-mixed-precision", action="store_true", help="shorthand for --quality-loss-variant mixed")
     return parser.parse_args()
 
 
@@ -347,6 +407,14 @@ def main() -> int:
         return 2
     if args.artifact_limit is not None and args.artifact_limit <= 0:
         print("--artifact-limit must be positive when provided", file=sys.stderr)
+        return 2
+    if args.validation_band_radius < 0:
+        print("--validation-band-radius must be non-negative", file=sys.stderr)
+        return 2
+    try:
+        quality_loss_variants = normalize_quality_loss_variants(args)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
         return 2
 
     out_dir = args.out.resolve()
@@ -371,9 +439,15 @@ def main() -> int:
             "missing_gpu_artifacts": len(artifact_records),
         }
         write_json(out_dir / "artifact_compare_summary.json", artifact_compare)
-        quality_summary = quality_metrics.write_quality_summary(out_dir, artifact_records, artifact_compare, args.dataset)
+        quality_summary = quality_metrics.write_quality_summary(
+            out_dir,
+            artifact_records,
+            artifact_compare,
+            args.dataset,
+            quality_loss_variants=quality_loss_variants,
+        )
         summary = {
-            "phase": "V10.3",
+            "phase": "V10.3b",
             "status": "blocked_missing_gpu",
             "dataset": args.dataset,
             "out_dir": str(out_dir),
@@ -387,6 +461,7 @@ def main() -> int:
             "binary": bin_status,
             "gpu_probe": gpu_probe,
             "artifact_compare": artifact_compare,
+            "quality_loss_variants_requested": quality_loss_variants,
             "quality_metrics": {
                 "status": quality_summary.get("status"),
                 "summary": str(out_dir / "quality_metrics_summary.json"),
@@ -404,6 +479,7 @@ def main() -> int:
     artifact_generation: Dict[str, object]
     artifact_compare: Dict[str, object]
     cpu_reference: Dict[str, object]
+    variant_generation: Dict[str, object] = {}
     if bin_status["status"] != "available":
         artifact_generation = {
             "status": "skipped_missing_binary" if args.skip_gpu else "blocked_missing_binary",
@@ -486,11 +562,48 @@ def main() -> int:
             }
             artifact_compare = compare_available_artifacts(out_dir, artifact_records)
 
+    if quality_loss_variants:
+        if bin_status["status"] != "available":
+            for variant in quality_loss_variants:
+                variant_generation[variant] = {
+                    "status": "skipped_missing_binary" if args.skip_gpu else "blocked_missing_binary",
+                    "variant": variant,
+                    "cases_requested": len(artifact_records),
+                }
+        elif artifact_generation.get("status") != "pass":
+            for variant in quality_loss_variants:
+                variant_generation[variant] = {
+                    "status": "skipped_full_artifact_generation_not_pass",
+                    "variant": variant,
+                    "full_artifact_generation_status": artifact_generation.get("status"),
+                    "cases_requested": len(artifact_records),
+                }
+        else:
+            for variant in quality_loss_variants:
+                variant_generation[variant] = run_artifact_generation(
+                    out_dir,
+                    generated_dir,
+                    artifact_records,
+                    Path(str(bin_status["path"])),
+                    (not args.skip_gpu) and gpu_probe.get("status") == "available",
+                    args.params,
+                    variant=variant,
+                    band_radius=args.validation_band_radius,
+                    band_diagonal_offset=args.validation_band_diagonal_offset,
+                    band_outside_score=args.validation_band_outside_score,
+                )
+
     try:
-        quality_summary = quality_metrics.write_quality_summary(out_dir, artifact_records, artifact_compare, args.dataset)
+        quality_summary = quality_metrics.write_quality_summary(
+            out_dir,
+            artifact_records,
+            artifact_compare,
+            args.dataset,
+            quality_loss_variants=quality_loss_variants,
+        )
     except Exception as exc:  # noqa: BLE001 - persist validation failures in JSON.
         quality_summary = {
-            "phase": "V10.3",
+            "phase": "V10.3b",
             "status": "fail",
             "dataset": args.dataset,
             "out_dir": str(out_dir),
@@ -516,12 +629,18 @@ def main() -> int:
     else:
         overall_status = "fail_artifact_compare"
         exit_code = 1
+    if any(item.get("status") == "fail" for item in variant_generation.values()):
+        overall_status = "fail_quality_loss_variant_generation"
+        exit_code = 1
+    elif exit_code == 0 and any(str(item.get("status", "")).startswith("blocked") for item in variant_generation.values()):
+        overall_status = "blocked_quality_loss_variant_generation"
+        exit_code = 3
     if quality_summary.get("status") == "fail":
         overall_status = "fail_quality_metrics"
         exit_code = 1
 
     summary = {
-        "phase": "V10.3",
+        "phase": "V10.3b",
         "status": overall_status,
         "dataset": args.dataset,
         "out_dir": str(out_dir),
@@ -546,6 +665,7 @@ def main() -> int:
         },
         "binary": bin_status,
         "artifact_generation": artifact_generation,
+        "quality_loss_variant_generation": variant_generation,
         "cpu_reference": cpu_reference,
         "gpu": gpu_status,
         "artifact_compare": artifact_compare,
@@ -557,6 +677,7 @@ def main() -> int:
             "banding_quality_loss": quality_summary.get("banding_quality_loss"),
             "mixed_precision_quality_loss": quality_summary.get("mixed_precision_quality_loss"),
         },
+        "quality_loss_variants_requested": quality_loss_variants,
         "deferred": [
             "external RCSB/CATH/SCOPe/ECOD/AFDB downloads",
             "full real-data regression corpus",

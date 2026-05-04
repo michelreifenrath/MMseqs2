@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build V10.3 quality metrics from FwBw CPU/GPU validation artifacts."""
+"""Build V10.3b quality metrics from FwBw CPU/GPU validation artifacts."""
 
 from __future__ import annotations
 
@@ -39,12 +39,16 @@ def write_json(path: Path, payload: Dict[str, object]) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def expected_cpu_artifact(out_dir: Path, case_id: str) -> Path:
-    return out_dir / "expected" / "cpu" / case_id / "posterior.float32.bin"
+def expected_cpu_artifact(out_dir: Path, case_id: str, variant: str = "full") -> Path:
+    if variant == "full":
+        return out_dir / "expected" / "cpu" / case_id / "posterior.float32.bin"
+    return out_dir / "variants" / variant / "cpu" / case_id / "posterior.float32.bin"
 
 
-def expected_gpu_artifact(out_dir: Path, case_id: str) -> Path:
-    return out_dir / "gpu" / case_id / "posterior.float32.bin"
+def expected_gpu_artifact(out_dir: Path, case_id: str, variant: str = "full") -> Path:
+    if variant == "full":
+        return out_dir / "gpu" / case_id / "posterior.float32.bin"
+    return out_dir / "variants" / variant / "gpu" / case_id / "posterior.float32.bin"
 
 
 def metadata_for_artifact(path: Path) -> Optional[Path]:
@@ -303,6 +307,22 @@ def numeric_delta(cpu_value: object, gpu_value: object) -> Dict[str, object]:
     }
 
 
+def reference_variant_numeric_delta(reference_value: object, variant_value: object) -> Dict[str, object]:
+    reference_num = numeric(reference_value)
+    variant_num = numeric(variant_value)
+    if reference_num is None or variant_num is None:
+        return {"status": "not_available", "reason": "one or both values are not numeric"}
+    diff = variant_num - reference_num
+    return {
+        "status": "available",
+        "reference": reference_num,
+        "variant": variant_num,
+        "diff": diff,
+        "abs_diff": abs(diff),
+        "equal": diff == 0.0,
+    }
+
+
 def int_field_delta(cpu: Dict[str, object], gpu: Dict[str, object], field: str) -> Dict[str, object]:
     cpu_value = cpu.get(field)
     gpu_value = gpu.get(field)
@@ -314,6 +334,20 @@ def int_field_delta(cpu: Dict[str, object], gpu: Dict[str, object], field: str) 
         "gpu": gpu_value,
         "delta": gpu_value - cpu_value,
         "equal": cpu_value == gpu_value,
+    }
+
+
+def reference_variant_int_field_delta(reference: Dict[str, object], variant: Dict[str, object], field: str) -> Dict[str, object]:
+    reference_value = reference.get(field)
+    variant_value = variant.get(field)
+    if not isinstance(reference_value, int) or not isinstance(variant_value, int):
+        return {"status": "not_available", "reason": f"{field} is unavailable"}
+    return {
+        "status": "available",
+        "reference": reference_value,
+        "variant": variant_value,
+        "delta": variant_value - reference_value,
+        "equal": reference_value == variant_value,
     }
 
 
@@ -364,11 +398,29 @@ def compare_metrics_subset(report: Dict[str, object]) -> Dict[str, object]:
     return {field: metrics.get(field) for field in fields if field in metrics}
 
 
+def posterior_delta_metrics(
+    reference_values: Sequence[float],
+    variant_values: Sequence[float],
+    rows: int,
+    cols: int,
+) -> Dict[str, object]:
+    metrics = compare_cpu_gpu.compare_values(
+        reference_values,
+        variant_values,
+        math.inf,
+        math.inf,
+    )
+    metrics["shape"] = [rows, cols]
+    metrics["hard_gate"] = False
+    metrics["status"] = "pass" if metrics.get("num_nan", 0) == 0 and metrics.get("num_inf", 0) == 0 else "fail"
+    return metrics
+
+
 def unavailable_metrics() -> Dict[str, object]:
     return {
         "production_alignment_score": {
             "status": "not_available",
-            "reason": "V10.3 validation artifacts contain posterior matrices and metadata, not production pipeline result scores/e-values/bitscores/LoLscores.",
+            "reason": "V10.3b validation artifacts contain posterior matrices and metadata, not production pipeline result scores/e-values/bitscores/LoLscores.",
         },
         "sequence_identity": {
             "status": "not_available",
@@ -523,6 +575,154 @@ def build_case_metrics(
             "status": "fail",
             "cpu_artifact": str(cpu_path),
             "gpu_artifact": str(gpu_path),
+            "error": str(exc),
+        }
+
+
+def build_quality_loss_case(out_dir: Path, record: Dict[str, object], variant: str) -> Dict[str, object]:
+    cid = str(record["id"])
+    shape = shape_tuple(record)
+    base = {
+        "case_id": cid,
+        "dataset": record.get("dataset"),
+        "pattern": record.get("pattern"),
+        "seed": record.get("seed"),
+        "shape": list(shape) if shape else None,
+        "reference_variant": "full",
+        "variant": variant,
+        "hard_gate": False,
+    }
+    if shape is None:
+        return {**base, "status": "fail", "error": "manifest record is missing a valid shape"}
+
+    rows, cols = shape
+    reference_path = expected_cpu_artifact(out_dir, cid)
+    variant_path = expected_gpu_artifact(out_dir, cid, variant)
+    variant_cpu_path = expected_cpu_artifact(out_dir, cid, variant)
+    if not reference_path.exists() or not variant_path.exists():
+        missing = []
+        if not reference_path.exists():
+            missing.append("full dense reference CPU artifact")
+        if not variant_path.exists():
+            missing.append(f"{variant} GPU artifact")
+        return {
+            **base,
+            "status": "not_available",
+            "reason": "missing " + " and ".join(missing),
+            "reference_artifact": str(reference_path) if reference_path.exists() else None,
+            "variant_artifact": str(variant_path) if variant_path.exists() else None,
+            "variant_cpu_artifact": str(variant_cpu_path) if variant_cpu_path.exists() else None,
+        }
+
+    try:
+        reference_values = compare_cpu_gpu.read_float32(reference_path)
+        variant_values = compare_cpu_gpu.read_float32(variant_path)
+        if len(reference_values) != rows * cols or len(variant_values) != rows * cols:
+            raise ValueError(f"artifact shape mismatch for {cid}")
+        reference_meta = read_metadata_for_artifact(reference_path)
+        variant_meta = read_metadata_for_artifact(variant_path)
+        reference_summary = matrix_summary(reference_values, rows, cols)
+        variant_summary = matrix_summary(variant_values, rows, cols)
+        posterior_delta = posterior_delta_metrics(reference_values, variant_values, rows, cols)
+
+        reference_mact = metadata_mact(reference_meta)
+        variant_mact = metadata_mact(variant_meta)
+        mact = reference_mact if reference_mact is not None else variant_mact
+        if mact is None:
+            reference_mac = {"status": "not_available", "reason": "metadata params.mact is unavailable"}
+            variant_mac = {"status": "not_available", "reason": "metadata params.mact is unavailable"}
+        else:
+            reference_mac = compute_mac_alignment(reference_values, rows, cols, mact, MAC_LOCAL_MODE)
+            variant_mac = compute_mac_alignment(variant_values, rows, cols, mact, MAC_LOCAL_MODE)
+
+        if reference_mac.get("status") == "available" and variant_mac.get("status") == "available":
+            field_deltas = {
+                field: reference_variant_int_field_delta(reference_mac, variant_mac, field)
+                for field in ("qStart", "qEnd", "tStart", "tEnd", "alignment_length")
+            }
+            reference_cigar = str(reference_mac.get("cigar", ""))
+            variant_cigar = str(variant_mac.get("cigar", ""))
+            alignment = {
+                "status": "available",
+                "hard_gate": False,
+                "method": f"local MAC derived from full dense reference and {variant} posterior artifacts using metadata params.mact",
+                "reference": reference_mac,
+                "variant": variant_mac,
+                "deltas": {
+                    "alignment_score": reference_variant_numeric_delta(reference_mac.get("alignment_score"), variant_mac.get("alignment_score")),
+                    "posteriorMax": reference_variant_numeric_delta(reference_mac.get("posteriorMax"), variant_mac.get("posteriorMax")),
+                    "fields": field_deltas,
+                    "range_equal": all(field_deltas[field].get("equal") is True for field in ("qStart", "qEnd", "tStart", "tEnd")),
+                    "cigar": {
+                        "reference": reference_cigar,
+                        "variant": variant_cigar,
+                        "equal": reference_cigar == variant_cigar,
+                        "reference_length": len(reference_cigar),
+                        "variant_length": len(variant_cigar),
+                    },
+                },
+            }
+            ranking_scores = {
+                "status": "available",
+                "source": "mac_alignment_score",
+                "fallback": False,
+                "reference": reference_mac.get("alignment_score"),
+                "variant": variant_mac.get("alignment_score"),
+            }
+        else:
+            alignment = {
+                "status": "not_available",
+                "hard_gate": False,
+                "reason": "MAC alignment derivation could not be computed from one or both artifacts",
+                "reference": reference_mac,
+                "variant": variant_mac,
+            }
+            if reference_summary.get("posteriorMax") is not None and variant_summary.get("posteriorMax") is not None:
+                ranking_scores = {
+                    "status": "available",
+                    "source": "posteriorMax",
+                    "fallback": True,
+                    "fallback_reason": "MAC alignment score is unavailable for this case",
+                    "reference": reference_summary.get("posteriorMax"),
+                    "variant": variant_summary.get("posteriorMax"),
+                }
+            else:
+                ranking_scores = {
+                    "status": "not_available",
+                    "reason": "neither MAC alignment score nor posteriorMax is available for both artifacts",
+                }
+
+        status = "pass" if posterior_delta.get("status") == "pass" else "fail"
+        return {
+            **base,
+            "status": status,
+            "reference_artifact": str(reference_path),
+            "variant_artifact": str(variant_path),
+            "variant_cpu_artifact": str(variant_cpu_path) if variant_cpu_path.exists() else None,
+            "posterior_delta": posterior_delta,
+            "posterior_summary": {
+                "hard_gate": False,
+                "reference": {**reference_summary, "metadata_maxP": metadata_max_p(reference_meta)},
+                "variant": {**variant_summary, "metadata_maxP": metadata_max_p(variant_meta)},
+                "deltas": {
+                    "metadata_maxP": reference_variant_numeric_delta(metadata_max_p(reference_meta), metadata_max_p(variant_meta)),
+                    "recomputed_posteriorMax": reference_variant_numeric_delta(reference_summary.get("posteriorMax"), variant_summary.get("posteriorMax")),
+                    "argmax_cell": compare_argmax(reference_summary, variant_summary),
+                },
+            },
+            "derived_mac_alignment": alignment,
+            "ranking_scores": ranking_scores,
+            "variant_metadata": {
+                "variant_parameters": variant_meta.get("variant_parameters"),
+                "quality_loss_reference": variant_meta.get("quality_loss_reference"),
+            },
+        }
+    except Exception as exc:  # noqa: BLE001 - persist validation failures in JSON.
+        return {
+            **base,
+            "status": "fail",
+            "reference_artifact": str(reference_path),
+            "variant_artifact": str(variant_path),
             "error": str(exc),
         }
 
@@ -765,18 +965,234 @@ def rank_metrics(cases: Sequence[Dict[str, object]]) -> Dict[str, object]:
     }
 
 
-def quality_loss_sections() -> Dict[str, object]:
+def rank_metrics_quality_loss(cases: Sequence[Dict[str, object]]) -> Dict[str, object]:
+    available = []
+    for case in cases:
+        ranking = case.get("ranking_scores")
+        if not isinstance(ranking, dict) or ranking.get("status") != "available":
+            continue
+        reference_score = finite_numeric(ranking.get("reference"))
+        variant_score = finite_numeric(ranking.get("variant"))
+        if reference_score is not None and variant_score is not None:
+            available.append((str(case["case_id"]), str(ranking.get("source")), bool(ranking.get("fallback")), reference_score, variant_score))
+
+    if not available:
+        return {
+            "status": "not_available",
+            "reason": "no cases have both reference and variant ranking scores",
+            "top_k_overlap": [],
+            "spearman": {"status": "not_available", "reason": "no rankable cases"},
+        }
+
+    sources = {item[1] for item in available}
+    score_source = "mixed"
+    fallback = any(item[2] for item in available)
+    if len(sources) == 1:
+        score_source = next(iter(sources))
+
+    reference_scores = {cid: reference_score for cid, _, _, reference_score, _ in available}
+    variant_scores = {cid: variant_score for cid, _, _, _, variant_score in available}
+    reference_order = sorted_score_ids(reference_scores)
+    variant_order = sorted_score_ids(variant_scores)
+    top_k = []
+    for k in TOP_K_VALUES:
+        if len(available) < k:
+            top_k.append({
+                "k": k,
+                "status": "not_available",
+                "reason": f"only {len(available)} rankable cases are available",
+            })
+            continue
+        reference_top = reference_order[:k]
+        variant_top = variant_order[:k]
+        overlap = sorted(set(reference_top) & set(variant_top))
+        top_k.append({
+            "k": k,
+            "status": "available",
+            "reference_top": reference_top,
+            "variant_top": variant_top,
+            "overlap": overlap,
+            "overlap_count": len(overlap),
+            "overlap_fraction": float(len(overlap)) / float(k),
+        })
+
     return {
-        "banding_quality_loss": {
-            "status": "not_available",
-            "reason": "The stable V10.2/V10.3 validation artifact schema currently records dense FP32 CPU/GPU posterior artifacts only. Existing banding helpers emit focused stdout diagnostics, but do not yet write comparable dense-vs-banded artifact pairs through run_validation.py.",
-            "required_follow_up": "Add opt-in validation artifacts for banded variants before reporting dataset-level banding quality loss.",
+        "status": "available",
+        "candidate_count": len(available),
+        "ranking_score": {
+            "source": score_source,
+            "fallback_used": fallback,
+            "preferred_source": "mac_alignment_score",
+            "fallback_source": "posteriorMax",
+            "description": "Quality-loss candidates are ranked by derived local MAC alignment score when available; posteriorMax is used only when MAC derivation is unavailable.",
         },
-        "mixed_precision_quality_loss": {
-            "status": "not_available",
-            "reason": "The stable validation artifact schema currently records dense FP32 posterior artifacts only. Existing half-storage helpers are focused test diagnostics, not stable per-case validation artifacts for dataset aggregation.",
-            "required_follow_up": "Add opt-in validation artifacts for mixed/half precision variants before reporting dataset-level mixed-precision quality loss.",
+        "top_k_overlap": top_k,
+        "spearman": spearman_rank_correlation(reference_scores, variant_scores),
+    }
+
+
+def aggregate_quality_loss_cases(cases: Sequence[Dict[str, object]]) -> Dict[str, object]:
+    posterior_reports = [case.get("posterior_delta") for case in cases if isinstance(case.get("posterior_delta"), dict)]
+
+    def sum_int(field: str) -> int:
+        total = 0
+        for report in posterior_reports:
+            assert isinstance(report, dict)
+            value = report.get(field)
+            if isinstance(value, int):
+                total += value
+        return total
+
+    metadata_max_p_diffs = finite_values(
+        case.get("posterior_summary", {}).get("deltas", {}).get("metadata_maxP", {}).get("abs_diff")
+        for case in cases
+        if isinstance(case.get("posterior_summary"), dict)
+    )
+    posterior_max_diffs = finite_values(
+        case.get("posterior_summary", {}).get("deltas", {}).get("recomputed_posteriorMax", {}).get("abs_diff")
+        for case in cases
+        if isinstance(case.get("posterior_summary"), dict)
+    )
+
+    argmax_available = 0
+    argmax_equal = 0
+    for case in cases:
+        posterior_summary = case.get("posterior_summary")
+        if not isinstance(posterior_summary, dict):
+            continue
+        argmax = posterior_summary.get("deltas", {}).get("argmax_cell", {})
+        if isinstance(argmax, dict) and argmax.get("status") == "available":
+            argmax_available += 1
+            argmax_equal += int(argmax.get("equal") is True)
+
+    alignment_available = 0
+    range_equal = 0
+    cigar_equal = 0
+    score_abs_diffs: List[float] = []
+    aln_len_abs_diffs: List[float] = []
+    for case in cases:
+        alignment = case.get("derived_mac_alignment")
+        if not isinstance(alignment, dict) or alignment.get("status") != "available":
+            continue
+        alignment_available += 1
+        deltas = alignment.get("deltas", {})
+        if not isinstance(deltas, dict):
+            continue
+        range_equal += int(deltas.get("range_equal") is True)
+        cigar = deltas.get("cigar")
+        if isinstance(cigar, dict):
+            cigar_equal += int(cigar.get("equal") is True)
+        score_delta = deltas.get("alignment_score")
+        if isinstance(score_delta, dict):
+            score_abs = finite_numeric(score_delta.get("abs_diff"))
+            if score_abs is not None:
+                score_abs_diffs.append(score_abs)
+        fields = deltas.get("fields")
+        if isinstance(fields, dict):
+            aln_len = fields.get("alignment_length")
+            if isinstance(aln_len, dict):
+                delta = numeric(aln_len.get("delta"))
+                if delta is not None:
+                    aln_len_abs_diffs.append(abs(delta))
+
+    return {
+        "case_status_counts": status_counts(cases),
+        "posterior_delta": {
+            "hard_gate": False,
+            "cases": len(posterior_reports),
+            "max_abs_diff_max": max(finite_values(report.get("max_abs_diff") for report in posterior_reports), default=None),
+            "max_rel_diff_max": max(finite_values(report.get("max_rel_diff") for report in posterior_reports), default=None),
+            "mean_abs_diff_max": max(finite_values(report.get("mean_abs_diff") for report in posterior_reports), default=None),
+            "rms_diff_max": max(finite_values(report.get("rms_diff") for report in posterior_reports), default=None),
+            "num_nan_total": sum_int("num_nan"),
+            "num_inf_total": sum_int("num_inf"),
+            "reference_nan_total": sum_int("cpu_nan"),
+            "variant_nan_total": sum_int("gpu_nan"),
+            "reference_inf_total": sum_int("cpu_inf"),
+            "variant_inf_total": sum_int("gpu_inf"),
         },
+        "posterior_summary_deltas": {
+            "hard_gate": False,
+            "metadata_maxP_abs_diff_max": max(metadata_max_p_diffs, default=None),
+            "recomputed_posteriorMax_abs_diff_max": max(posterior_max_diffs, default=None),
+            "argmax_available": argmax_available,
+            "argmax_equal": argmax_equal,
+            "argmax_different": argmax_available - argmax_equal,
+        },
+        "derived_mac_alignment_deltas": {
+            "hard_gate": False,
+            "available": alignment_available,
+            "alignment_score_abs_diff_max": max(score_abs_diffs, default=None),
+            "alignment_length_abs_diff_max": max(aln_len_abs_diffs, default=None),
+            "range_equal": range_equal,
+            "range_different": alignment_available - range_equal,
+            "cigar_equal": cigar_equal,
+            "cigar_different": alignment_available - cigar_equal,
+        },
+    }
+
+
+def quality_loss_section(
+    out_dir: Path,
+    manifest_records: Sequence[Dict[str, object]],
+    variant: str,
+    requested: bool,
+) -> Dict[str, object]:
+    title = "banding" if variant == "banded" else "mixed/half-storage"
+    if not requested:
+        return {
+            "status": "not_available",
+            "hard_gate": False,
+            "requested": False,
+            "reason": f"{title} quality-loss artifacts were not requested for this validation run.",
+            "request": f"Run with --quality-loss-variant {variant} to generate validation-only {variant} artifacts.",
+        }
+
+    per_case = [build_quality_loss_case(out_dir, record, variant) for record in manifest_records]
+    counts = status_counts(per_case)
+    pass_count = counts.get("pass", 0)
+    fail_count = counts.get("fail", 0)
+    if fail_count:
+        status = "fail"
+    elif pass_count == len(per_case):
+        status = "pass"
+    elif pass_count:
+        status = "fail"
+    else:
+        status = "not_available"
+
+    section: Dict[str, object] = {
+        "status": status,
+        "hard_gate": False,
+        "requested": True,
+        "variant": variant,
+        "reference_variant": "full",
+        "reference_artifact_role": "expected/cpu",
+        "variant_artifact_role": "variants/{}/gpu".format(variant),
+        "case_status_counts": counts,
+        "cases": len(per_case),
+        "per_case_reports_dir": str(out_dir / "quality_metrics" / "quality_loss" / variant / "cases"),
+        "per_case": per_case,
+    }
+    if status == "not_available":
+        section["reason"] = f"No comparable {variant} GPU artifacts were available against the full dense CPU reference."
+        section["required_follow_up"] = "Confirm the validation binary supports this variant and rerun without --skip-gpu on a CUDA build."
+    else:
+        section["aggregate"] = aggregate_quality_loss_cases(per_case)
+        section["dataset_rank_impact"] = rank_metrics_quality_loss(per_case)
+        section["interpretation"] = "Measured as validation-only deltas against the full dense CPU reference; these metrics are informational and are not a production/default hard gate."
+    return section
+
+
+def quality_loss_sections(
+    out_dir: Path,
+    manifest_records: Sequence[Dict[str, object]],
+    quality_loss_variants: Optional[Sequence[str]],
+) -> Dict[str, object]:
+    requested = set(quality_loss_variants or [])
+    return {
+        "banding_quality_loss": quality_loss_section(out_dir, manifest_records, "banded", "banded" in requested),
+        "mixed_precision_quality_loss": quality_loss_section(out_dir, manifest_records, "mixed", "mixed" in requested),
     }
 
 
@@ -785,6 +1201,7 @@ def build_quality_summary(
     manifest_records: Sequence[Dict[str, object]],
     artifact_compare: Dict[str, object],
     dataset: str,
+    quality_loss_variants: Optional[Sequence[str]] = None,
 ) -> Dict[str, object]:
     report_map = reports_by_case(artifact_compare)
     per_case = [build_case_metrics(out_dir, record, report_map.get(str(record["id"]))) for record in manifest_records]
@@ -816,8 +1233,12 @@ def build_quality_summary(
         "mixed_precision_quality_loss.status",
     ]
 
+    quality_loss = quality_loss_sections(out_dir, manifest_records, quality_loss_variants)
+    if any(section.get("status") == "fail" for section in quality_loss.values() if isinstance(section, dict)):
+        status = "fail"
+
     summary = {
-        "phase": "V10.3",
+        "phase": "V10.3b",
         "status": status,
         "dataset": dataset,
         "out_dir": str(out_dir),
@@ -833,7 +1254,7 @@ def build_quality_summary(
         },
         "aggregate": aggregate_case_metrics(per_case),
         "dataset_rank_metrics": rank_metrics(per_case),
-        **quality_loss_sections(),
+        **quality_loss,
         "per_case_reports_dir": str(out_dir / "quality_metrics" / "cases"),
         "per_case": per_case,
     }
@@ -845,12 +1266,25 @@ def write_quality_summary(
     manifest_records: Sequence[Dict[str, object]],
     artifact_compare: Dict[str, object],
     dataset: str,
+    quality_loss_variants: Optional[Sequence[str]] = None,
 ) -> Dict[str, object]:
-    summary = build_quality_summary(out_dir, manifest_records, artifact_compare, dataset)
+    summary = build_quality_summary(out_dir, manifest_records, artifact_compare, dataset, quality_loss_variants)
     case_dir = out_dir / "quality_metrics" / "cases"
     for case in summary["per_case"]:
         if isinstance(case, dict):
             write_json(case_dir / f"{case['case_id']}.json", case)
+    for section_name in ("banding_quality_loss", "mixed_precision_quality_loss"):
+        section = summary.get(section_name)
+        if not isinstance(section, dict):
+            continue
+        variant = section.get("variant")
+        per_case = section.get("per_case")
+        if not isinstance(variant, str) or not isinstance(per_case, list):
+            continue
+        variant_case_dir = out_dir / "quality_metrics" / "quality_loss" / variant / "cases"
+        for case in per_case:
+            if isinstance(case, dict) and "case_id" in case:
+                write_json(variant_case_dir / f"{case['case_id']}.json", case)
     write_json(out_dir / "quality_metrics_summary.json", summary)
     return summary
 
@@ -884,6 +1318,21 @@ def self_test() -> Dict[str, object]:
             }
             write_json(cpu_path.parent / "metadata.json", cpu_meta)
             write_json(gpu_path.parent / "metadata.json", gpu_meta)
+            for variant, delta in (("banded", 0.0002), ("mixed", -0.0001)):
+                variant_values = [max(0.0, value + delta) for value in cpu_values]
+                variant_path = expected_gpu_artifact(out_dir, cid, variant)
+                variant_path.parent.mkdir(parents=True, exist_ok=True)
+                compare_cpu_gpu.write_float32(variant_path, variant_values)
+                variant_meta = {
+                    "id": cid,
+                    "shape": {"rows": 2, "cols": 2},
+                    "maxP": max(variant_values),
+                    "params": {"mact": 0.0},
+                    "variant": variant,
+                    "variant_parameters": {"self_test": True},
+                    "quality_loss_reference": {"artifact_variant": "full", "artifact_role": "expected/cpu"},
+                }
+                write_json(variant_path.parent / "metadata.json", variant_meta)
 
         reports = [
             compare_cpu_gpu.compare_artifacts(
@@ -898,13 +1347,15 @@ def self_test() -> Dict[str, object]:
             for record in records
         ]
         artifact_compare = {"status": "pass", "compared": len(reports), "reports": reports}
-        summary = write_quality_summary(out_dir, records, artifact_compare, "SELF-TEST")
+        summary = write_quality_summary(out_dir, records, artifact_compare, "SELF-TEST", ("banded", "mixed"))
         if summary["status"] != "pass":
             raise AssertionError(f"quality self-test status {summary['status']}")
         if summary["dataset_rank_metrics"]["status"] != "available":
             raise AssertionError("rank metrics unavailable in quality self-test")
-        if summary["banding_quality_loss"]["status"] != "not_available":
-            raise AssertionError("banding quality section missing not_available status")
+        if summary["banding_quality_loss"]["status"] != "pass":
+            raise AssertionError("banding quality section missing pass status")
+        if summary["mixed_precision_quality_loss"]["status"] != "pass":
+            raise AssertionError("mixed quality section missing pass status")
         summary["self_test"] = True
         return summary
 
@@ -916,6 +1367,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--artifact-compare-summary", type=Path, help="artifact_compare_summary.json path")
     parser.add_argument("--dataset", default="SYNTH-SMOKE")
     parser.add_argument("--json-output", type=Path, help="optional path for quality_metrics_summary.json")
+    parser.add_argument("--quality-loss-variants", default="", help="comma-separated requested variants to summarize: banded,mixed")
     parser.add_argument("--self-test", action="store_true", help="run CUDA-free quality metric smoke test")
     return parser.parse_args()
 
@@ -936,7 +1388,8 @@ def main() -> int:
         raise SystemExit("--out, --manifest, and --artifact-compare-summary are required unless --self-test is used")
     records = load_manifest(args.manifest)
     artifact_compare = json.loads(args.artifact_compare_summary.read_text(encoding="utf-8"))
-    summary = write_quality_summary(args.out, records, artifact_compare, args.dataset)
+    quality_loss_variants = [item.strip() for item in args.quality_loss_variants.split(",") if item.strip()]
+    summary = write_quality_summary(args.out, records, artifact_compare, args.dataset, quality_loss_variants)
     output = args.json_output or (args.out / "quality_metrics_summary.json")
     if output != args.out / "quality_metrics_summary.json":
         write_json(output, summary)
