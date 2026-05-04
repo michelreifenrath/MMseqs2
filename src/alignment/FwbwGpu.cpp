@@ -48,6 +48,9 @@ static const uint8_t FWBW_GPU_MAC_M = FWBW_GPU_MAC_TRACE_CODE_M;
 static const uint8_t FWBW_GPU_MAC_I = FWBW_GPU_MAC_TRACE_CODE_I;
 static const uint8_t FWBW_GPU_MAC_D = FWBW_GPU_MAC_TRACE_CODE_D;
 
+bool checkedAdd(uint64_t lhs, uint64_t rhs, uint64_t& out);
+bool checkedMul(uint64_t lhs, uint64_t rhs, uint64_t& out);
+
 void copyFixedString(char* dst, int32_t capacity, const char* src) {
     if (dst == nullptr || capacity <= 0) {
         return;
@@ -186,6 +189,141 @@ void clearDeviceDiscovery(FwbwGpuDeviceDiscovery& discovery, FwbwGpuStatus statu
         clearDeviceProperties(discovery.devices[i], -1);
     }
     copyFixedString(discovery.notes, FWBW_GPU_DEVICE_SELECTION_TEXT_CAPACITY, notes);
+}
+
+void clearCandidateShardInput(FwbwGpuCandidateShardInput& input, FwbwGpuStatus status) {
+    std::memset(&input, 0, sizeof(input));
+    input.candidateId = -1;
+    input.originalIndex = -1;
+    input.totalCells = FWBW_GPU_UNKNOWN_CELL_COUNT;
+    input.status = static_cast<int32_t>(status);
+}
+
+void clearCandidateShardDevice(FwbwGpuCandidateShardDevice& device, int32_t deviceId, FwbwGpuStatus status) {
+    std::memset(&device, 0, sizeof(device));
+    device.deviceId = deviceId;
+    device.runtimeDeviceCount = -1;
+    device.selected = 0;
+    device.simulated = 0;
+    device.computeWeight = 1.0;
+    device.memoryWeight = 1.0;
+    device.combinedWeight = 1.0;
+    device.status = static_cast<int32_t>(status);
+}
+
+void clearCandidateShardAssignment(FwbwGpuCandidateShardAssignment& assignment, FwbwGpuStatus status) {
+    std::memset(&assignment, 0, sizeof(assignment));
+    assignment.candidateId = -1;
+    assignment.originalIndex = -1;
+    assignment.inputIndex = -1;
+    assignment.shardIndex = -1;
+    assignment.deviceId = -1;
+    assignment.shardCandidateIndex = -1;
+    assignment.status = static_cast<int32_t>(status);
+}
+
+void clearCandidateShardInfo(FwbwGpuCandidateShardInfo& shard, int32_t shardIndex, int32_t deviceId) {
+    std::memset(&shard, 0, sizeof(shard));
+    shard.shardIndex = shardIndex;
+    shard.deviceId = deviceId;
+    shard.computeWeight = 1.0;
+    shard.memoryWeight = 1.0;
+    shard.combinedWeight = 1.0;
+}
+
+void clearCandidateShardPlan(FwbwGpuCandidateShardPlan& plan, FwbwGpuStatus status) {
+    std::memset(&plan, 0, sizeof(plan));
+    plan.status = static_cast<int32_t>(status);
+    plan.deterministic = 1;
+    plan.mergeOrderPreserved = 1;
+    plan.defaultUnchanged = 1;
+    plan.productionDispatchUnchanged = 1;
+    copyFixedString(
+        plan.notes,
+        FWBW_GPU_CANDIDATE_SHARD_NOTE_CAPACITY,
+        "V9.2 candidate_sharding_planner_only; default_dense_full_matrix_and_production_dispatch_unchanged"
+    );
+}
+
+void clearCandidateShardMergeStats(FwbwGpuCandidateShardMergeStats& stats, FwbwGpuStatus status) {
+    std::memset(&stats, 0, sizeof(stats));
+    stats.status = static_cast<int32_t>(status);
+    stats.deterministicOrder = 1;
+    stats.productionMergeDeferred = 1;
+    stats.v83CompatibleMetadata = 1;
+    stats.defaultUnchanged = 1;
+}
+
+FwbwGpuCandidateShardingConfig normalizeCandidateShardingConfig(const FwbwGpuCandidateShardingConfig& input) {
+    FwbwGpuCandidateShardingConfig config = input;
+    const FwbwGpuCandidateShardingConfig defaults = defaultFwbwGpuCandidateShardingConfig();
+    if (config.memoryBudgetPermille <= 0 || config.memoryBudgetPermille > 1000) {
+        config.memoryBudgetPermille = defaults.memoryBudgetPermille;
+    }
+    if (config.scoreBytesPerCell == 0) {
+        config.scoreBytesPerCell = defaults.scoreBytesPerCell;
+    }
+    if (config.probabilityBytesPerCell == 0) {
+        config.probabilityBytesPerCell = defaults.probabilityBytesPerCell;
+    }
+    if (config.includeBacktraceMatrix != 0 && config.backtraceBytesPerCell == 0) {
+        config.backtraceBytesPerCell = defaults.backtraceBytesPerCell;
+    }
+    if (config.resultBytesPerCandidate == 0) {
+        config.resultBytesPerCandidate = defaults.resultBytesPerCandidate;
+    }
+    if (!std::isfinite(config.maxRelativeDeviceWeight) || config.maxRelativeDeviceWeight < 1.0) {
+        config.maxRelativeDeviceWeight = defaults.maxRelativeDeviceWeight;
+    }
+    return config;
+}
+
+uint64_t conservativeCandidateShardMemoryBudget(uint64_t totalGlobalMemBytes, const FwbwGpuCandidateShardingConfig& inputConfig) {
+    if (totalGlobalMemBytes == 0) {
+        return 0;
+    }
+    const FwbwGpuCandidateShardingConfig config = normalizeCandidateShardingConfig(inputConfig);
+    const uint64_t whole = totalGlobalMemBytes / 1000ULL;
+    const uint64_t remainder = totalGlobalMemBytes % 1000ULL;
+    const uint64_t budget =
+        whole * static_cast<uint64_t>(config.memoryBudgetPermille) +
+        (remainder * static_cast<uint64_t>(config.memoryBudgetPermille)) / 1000ULL;
+    if (budget > config.memoryReserveBytes) {
+        return budget - config.memoryReserveBytes;
+    }
+    return budget / 2ULL;
+}
+
+bool candidateShardEstimatedBytes(const FwbwGpuCandidateShardInput& input, uint64_t& out) {
+    uint64_t total = 0;
+    if (!checkedAdd(total, input.estimatedScoreBytes, total) ||
+        !checkedAdd(total, input.estimatedProbabilityBytes, total) ||
+        !checkedAdd(total, input.estimatedBacktraceBytes, total) ||
+        !checkedAdd(total, input.estimatedResultBytes, total)) {
+        return false;
+    }
+    out = total;
+    return true;
+}
+
+double candidateShardRatioSqrt(double value, double baseline) {
+    if (!(value > 0.0) || !(baseline > 0.0) || !std::isfinite(value) || !std::isfinite(baseline)) {
+        return 1.0;
+    }
+    return std::sqrt(value / baseline);
+}
+
+double cappedCandidateShardWeight(double value, double cap) {
+    if (!std::isfinite(value) || !(value > 0.0)) {
+        value = 1.0;
+    }
+    if (value < 0.25) {
+        value = 0.25;
+    }
+    if (value > cap) {
+        value = cap;
+    }
+    return value;
 }
 
 bool parseIntegrationMode(const char* value, FwbwGpuIntegrationMode& mode) {
@@ -4085,6 +4223,521 @@ FwbwGpuStatus discoverFwbwGpuDevices(FwbwGpuDeviceDiscovery* outputDiscovery) {
     copyFixedString(outputDiscovery->notes, FWBW_GPU_DEVICE_SELECTION_TEXT_CAPACITY, "V9.1 runtime_discovery_only; default_dense_full_matrix_and_production_dispatch_unchanged");
     return FwbwGpuStatus::Ok;
 #endif
+}
+
+FwbwGpuCandidateShardingConfig defaultFwbwGpuCandidateShardingConfig() {
+    FwbwGpuCandidateShardingConfig config;
+    config.memoryBudgetPermille = 650;
+    config.memoryReserveBytes = 512ULL * 1024ULL * 1024ULL;
+    config.includeScoreMatrix = 1;
+    config.includeProbabilityMatrix = 1;
+    config.includeBacktraceMatrix = 0;
+    config.scoreBytesPerCell = static_cast<uint32_t>(sizeof(float));
+    config.probabilityBytesPerCell = static_cast<uint32_t>(sizeof(float));
+    config.backtraceBytesPerCell = static_cast<uint32_t>(sizeof(uint8_t));
+    config.resultBytesPerCandidate = static_cast<uint32_t>(sizeof(FwbwGpuResult));
+    config.maxRelativeDeviceWeight = 2.0;
+    return config;
+}
+
+FwbwGpuStatus estimateFwbwGpuCandidateShardInput(
+    int32_t candidateId,
+    int32_t originalIndex,
+    int32_t rowLen,
+    int32_t colLen,
+    const FwbwGpuCandidateShardingConfig& inputConfig,
+    FwbwGpuCandidateShardInput* outputInput
+) {
+    if (outputInput == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    clearCandidateShardInput(*outputInput, FwbwGpuStatus::InvalidInput);
+    outputInput->candidateId = candidateId;
+    outputInput->originalIndex = originalIndex;
+    outputInput->rowLen = rowLen;
+    outputInput->colLen = colLen;
+    const FwbwGpuCandidateShardingConfig config = normalizeCandidateShardingConfig(inputConfig);
+
+    if (rowLen <= 0 || colLen <= 0 || originalIndex < 0) {
+        outputInput->status = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    uint64_t cells = 0;
+    if (!checkedMul(static_cast<uint64_t>(rowLen), static_cast<uint64_t>(colLen), cells)) {
+        outputInput->status = static_cast<int32_t>(FwbwGpuStatus::TooLargeForGpu);
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    outputInput->totalCells = cells;
+
+    if (config.includeScoreMatrix != 0 &&
+        !checkedMul(cells, static_cast<uint64_t>(config.scoreBytesPerCell), outputInput->estimatedScoreBytes)) {
+        outputInput->status = static_cast<int32_t>(FwbwGpuStatus::TooLargeForGpu);
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    if (config.includeProbabilityMatrix != 0 &&
+        !checkedMul(cells, static_cast<uint64_t>(config.probabilityBytesPerCell), outputInput->estimatedProbabilityBytes)) {
+        outputInput->status = static_cast<int32_t>(FwbwGpuStatus::TooLargeForGpu);
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    if (config.includeBacktraceMatrix != 0 &&
+        !checkedMul(cells, static_cast<uint64_t>(config.backtraceBytesPerCell), outputInput->estimatedBacktraceBytes)) {
+        outputInput->status = static_cast<int32_t>(FwbwGpuStatus::TooLargeForGpu);
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    outputInput->estimatedResultBytes = config.resultBytesPerCandidate;
+    outputInput->status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus buildFwbwGpuCandidateShardDevicesFromSelection(
+    const FwbwGpuDeviceDiscovery& discovery,
+    const FwbwGpuDeviceSelection& selection,
+    const FwbwGpuCandidateShardingConfig& inputConfig,
+    FwbwGpuCandidateShardDevice* outputDevices,
+    int32_t outputCapacity,
+    int32_t* outputDeviceCount
+) {
+    if (outputDeviceCount == nullptr || outputCapacity < 0 ||
+        (outputCapacity > 0 && outputDevices == nullptr)) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    *outputDeviceCount = 0;
+    const FwbwGpuStatus discoveryStatus = static_cast<FwbwGpuStatus>(discovery.status);
+    if (discoveryStatus != FwbwGpuStatus::Ok) {
+        return discoveryStatus;
+    }
+    const FwbwGpuStatus selectionStatus = static_cast<FwbwGpuStatus>(selection.status);
+    if (selectionStatus != FwbwGpuStatus::Ok) {
+        return selectionStatus;
+    }
+    if (selection.selectedDeviceCount <= 0) {
+        return FwbwGpuStatus::CudaUnavailable;
+    }
+    if (outputCapacity < selection.selectedDeviceCount) {
+        return FwbwGpuStatus::BufferTooSmall;
+    }
+
+    const FwbwGpuCandidateShardingConfig config = normalizeCandidateShardingConfig(inputConfig);
+    uint64_t minBudget = std::numeric_limits<uint64_t>::max();
+    int32_t minMultiprocessors = std::numeric_limits<int32_t>::max();
+    for (int32_t i = 0; i < selection.selectedDeviceCount; ++i) {
+        const int32_t selectedDeviceId = selection.deviceIds[i];
+        const FwbwGpuDeviceProperties* properties = nullptr;
+        for (int32_t j = 0; j < discovery.storedDeviceCount; ++j) {
+            if (discovery.devices[j].deviceId == selectedDeviceId) {
+                properties = &discovery.devices[j];
+                break;
+            }
+        }
+        if (properties == nullptr) {
+            return FwbwGpuStatus::InvalidInput;
+        }
+
+        FwbwGpuCandidateShardDevice& device = outputDevices[i];
+        clearCandidateShardDevice(device, selectedDeviceId, FwbwGpuStatus::Ok);
+        device.runtimeDeviceCount = discovery.runtimeDeviceCount;
+        device.selected = 1;
+        device.simulated = 0;
+        device.totalGlobalMemBytes = properties->totalGlobalMemBytes;
+        device.memoryBudgetBytes = conservativeCandidateShardMemoryBudget(properties->totalGlobalMemBytes, config);
+        device.multiprocessorCount = properties->multiprocessorCount;
+        device.computeCapabilityMajor = properties->computeCapabilityMajor;
+        device.computeCapabilityMinor = properties->computeCapabilityMinor;
+        if (device.memoryBudgetBytes == 0 || device.multiprocessorCount <= 0) {
+            device.status = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+            return FwbwGpuStatus::InvalidInput;
+        }
+        minBudget = std::min(minBudget, device.memoryBudgetBytes);
+        minMultiprocessors = std::min(minMultiprocessors, device.multiprocessorCount);
+        ++(*outputDeviceCount);
+    }
+
+    const double cap = normalizeCandidateShardingConfig(config).maxRelativeDeviceWeight;
+    for (int32_t i = 0; i < *outputDeviceCount; ++i) {
+        FwbwGpuCandidateShardDevice& device = outputDevices[i];
+        device.computeWeight = candidateShardRatioSqrt(
+            static_cast<double>(device.multiprocessorCount),
+            static_cast<double>(minMultiprocessors)
+        );
+        device.memoryWeight = candidateShardRatioSqrt(
+            static_cast<double>(device.memoryBudgetBytes),
+            static_cast<double>(minBudget)
+        );
+        device.combinedWeight = cappedCandidateShardWeight(
+            0.5 * device.computeWeight + 0.5 * device.memoryWeight,
+            cap
+        );
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus planFwbwGpuCandidateShards(
+    const FwbwGpuCandidateShardInput* candidates,
+    int32_t candidateCount,
+    const FwbwGpuCandidateShardDevice* devices,
+    int32_t deviceCount,
+    const FwbwGpuCandidateShardingConfig& inputConfig,
+    FwbwGpuCandidateShardAssignment* outputAssignments,
+    int32_t outputAssignmentCapacity,
+    FwbwGpuCandidateShardInfo* outputShards,
+    int32_t outputShardCapacity,
+    FwbwGpuCandidateShardPlan* outputPlan
+) {
+    if (outputPlan == nullptr || candidateCount < 0 || deviceCount < 0 ||
+        outputAssignmentCapacity < 0 || outputShardCapacity < 0 ||
+        (candidateCount > 0 && candidates == nullptr) ||
+        (candidateCount > 0 && outputAssignments == nullptr) ||
+        (outputShardCapacity > 0 && outputShards == nullptr)) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    FwbwGpuCandidateShardPlan& plan = *outputPlan;
+    clearCandidateShardPlan(plan, FwbwGpuStatus::Ok);
+    plan.candidateCount = candidateCount;
+    if (candidateCount == 0) {
+        return FwbwGpuStatus::Ok;
+    }
+    if (outputAssignmentCapacity < candidateCount) {
+        plan.status = static_cast<int32_t>(FwbwGpuStatus::BufferTooSmall);
+        return FwbwGpuStatus::BufferTooSmall;
+    }
+    if (deviceCount <= 0 || devices == nullptr) {
+        for (int32_t i = 0; i < candidateCount; ++i) {
+            clearCandidateShardAssignment(outputAssignments[i], FwbwGpuStatus::CudaUnavailable);
+            outputAssignments[i].candidateId = candidates[i].candidateId;
+            outputAssignments[i].originalIndex = candidates[i].originalIndex;
+            outputAssignments[i].inputIndex = i;
+            outputAssignments[i].totalCells = candidates[i].totalCells;
+        }
+        plan.fallbackCandidates = candidateCount;
+        plan.status = static_cast<int32_t>(FwbwGpuStatus::CudaUnavailable);
+        copyFixedString(plan.notes, FWBW_GPU_CANDIDATE_SHARD_NOTE_CAPACITY, "V9.2 candidate_sharding_no_selected_devices; production_dispatch_unchanged");
+        return FwbwGpuStatus::CudaUnavailable;
+    }
+
+    const FwbwGpuCandidateShardingConfig config = normalizeCandidateShardingConfig(inputConfig);
+
+    struct PlannerDevice {
+        FwbwGpuCandidateShardDevice device;
+        FwbwGpuCandidateShardInfo shard;
+    };
+
+    std::vector<PlannerDevice> plannerDevices;
+    plannerDevices.reserve(static_cast<size_t>(deviceCount));
+    uint64_t minBudget = std::numeric_limits<uint64_t>::max();
+    int32_t minMultiprocessors = std::numeric_limits<int32_t>::max();
+    FwbwGpuStatus deviceStatus = FwbwGpuStatus::Ok;
+    for (int32_t i = 0; i < deviceCount; ++i) {
+        const FwbwGpuCandidateShardDevice& inputDevice = devices[i];
+        if (static_cast<FwbwGpuStatus>(inputDevice.status) != FwbwGpuStatus::Ok) {
+            deviceStatus = static_cast<FwbwGpuStatus>(inputDevice.status);
+            continue;
+        }
+        FwbwGpuCandidateShardDevice device = inputDevice;
+        if (device.memoryBudgetBytes == 0 && device.totalGlobalMemBytes > 0) {
+            device.memoryBudgetBytes = conservativeCandidateShardMemoryBudget(device.totalGlobalMemBytes, config);
+        }
+        if (device.memoryBudgetBytes == 0) {
+            deviceStatus = FwbwGpuStatus::InvalidInput;
+            continue;
+        }
+        if (device.multiprocessorCount <= 0) {
+            device.multiprocessorCount = 1;
+        }
+        minBudget = std::min(minBudget, device.memoryBudgetBytes);
+        minMultiprocessors = std::min(minMultiprocessors, device.multiprocessorCount);
+        PlannerDevice plannerDevice;
+        plannerDevice.device = device;
+        clearCandidateShardInfo(
+            plannerDevice.shard,
+            static_cast<int32_t>(plannerDevices.size()),
+            device.deviceId
+        );
+        plannerDevice.shard.memoryBudgetBytes = device.memoryBudgetBytes;
+        plannerDevices.push_back(plannerDevice);
+    }
+
+    if (plannerDevices.empty()) {
+        plan.fallbackCandidates = candidateCount;
+        plan.status = static_cast<int32_t>(deviceStatus);
+        return deviceStatus;
+    }
+    if (outputShardCapacity < static_cast<int32_t>(plannerDevices.size())) {
+        plan.status = static_cast<int32_t>(FwbwGpuStatus::BufferTooSmall);
+        return FwbwGpuStatus::BufferTooSmall;
+    }
+
+    const double cap = config.maxRelativeDeviceWeight;
+    uint64_t maxDeviceBudget = 0;
+    for (size_t i = 0; i < plannerDevices.size(); ++i) {
+        PlannerDevice& plannerDevice = plannerDevices[i];
+        plannerDevice.device.computeWeight = candidateShardRatioSqrt(
+            static_cast<double>(plannerDevice.device.multiprocessorCount),
+            static_cast<double>(minMultiprocessors)
+        );
+        plannerDevice.device.memoryWeight = candidateShardRatioSqrt(
+            static_cast<double>(plannerDevice.device.memoryBudgetBytes),
+            static_cast<double>(minBudget)
+        );
+        plannerDevice.device.combinedWeight = cappedCandidateShardWeight(
+            0.5 * plannerDevice.device.computeWeight + 0.5 * plannerDevice.device.memoryWeight,
+            cap
+        );
+        plannerDevice.shard.computeWeight = plannerDevice.device.computeWeight;
+        plannerDevice.shard.memoryWeight = plannerDevice.device.memoryWeight;
+        plannerDevice.shard.combinedWeight = plannerDevice.device.combinedWeight;
+        maxDeviceBudget = std::max(maxDeviceBudget, plannerDevice.device.memoryBudgetBytes);
+        plan.totalWeight += plannerDevice.device.combinedWeight;
+    }
+    plan.deviceCount = static_cast<int32_t>(plannerDevices.size());
+
+    struct CandidateWork {
+        int32_t inputIndex;
+        int32_t candidateId;
+        int32_t originalIndex;
+        uint64_t totalCells;
+        uint64_t estimatedBytes;
+    };
+
+    std::vector<CandidateWork> work;
+    work.reserve(static_cast<size_t>(candidateCount));
+    FwbwGpuStatus hardStatus = FwbwGpuStatus::Ok;
+    for (int32_t i = 0; i < candidateCount; ++i) {
+        const FwbwGpuCandidateShardInput& candidate = candidates[i];
+        FwbwGpuCandidateShardAssignment& assignment = outputAssignments[i];
+        clearCandidateShardAssignment(assignment, FwbwGpuStatus::Ok);
+        assignment.candidateId = candidate.candidateId;
+        assignment.originalIndex = candidate.originalIndex;
+        assignment.inputIndex = i;
+        assignment.totalCells = candidate.totalCells;
+
+        uint64_t computedCells = 0;
+        FwbwGpuStatus candidateStatus = static_cast<FwbwGpuStatus>(candidate.status);
+        if (candidate.rowLen <= 0 || candidate.colLen <= 0 || candidate.originalIndex < 0) {
+            candidateStatus = FwbwGpuStatus::InvalidInput;
+        } else if (!checkedMul(static_cast<uint64_t>(candidate.rowLen), static_cast<uint64_t>(candidate.colLen), computedCells)) {
+            candidateStatus = FwbwGpuStatus::TooLargeForGpu;
+        } else if (candidate.totalCells != computedCells) {
+            candidateStatus = FwbwGpuStatus::InvalidInput;
+        }
+
+        uint64_t estimatedBytes = 0;
+        if (candidateStatus == FwbwGpuStatus::Ok && !candidateShardEstimatedBytes(candidate, estimatedBytes)) {
+            candidateStatus = FwbwGpuStatus::TooLargeForGpu;
+        }
+        assignment.estimatedBytes = estimatedBytes;
+        if (candidateStatus == FwbwGpuStatus::Ok && estimatedBytes > maxDeviceBudget) {
+            candidateStatus = FwbwGpuStatus::TooLargeForGpu;
+        }
+        if (computedCells > 0) {
+            uint64_t nextTotal = 0;
+            if (checkedAdd(plan.totalCells, computedCells, nextTotal)) {
+                plan.totalCells = nextTotal;
+            } else {
+                candidateStatus = FwbwGpuStatus::TooLargeForGpu;
+            }
+        }
+
+        if (candidateStatus != FwbwGpuStatus::Ok) {
+            assignment.status = static_cast<int32_t>(candidateStatus);
+            plan.fallbackCandidates++;
+            if (candidateStatus == FwbwGpuStatus::InvalidInput) {
+                plan.invalidCandidates++;
+                hardStatus = FwbwGpuStatus::InvalidInput;
+            } else if (candidateStatus == FwbwGpuStatus::TooLargeForGpu) {
+                plan.tooLargeCandidates++;
+            }
+            if (computedCells > 0) {
+                uint64_t nextFallback = 0;
+                if (checkedAdd(plan.fallbackCells, computedCells, nextFallback)) {
+                    plan.fallbackCells = nextFallback;
+                }
+            }
+            continue;
+        }
+
+        CandidateWork item;
+        item.inputIndex = i;
+        item.candidateId = candidate.candidateId;
+        item.originalIndex = candidate.originalIndex;
+        item.totalCells = computedCells;
+        item.estimatedBytes = estimatedBytes;
+        work.push_back(item);
+    }
+
+    std::sort(work.begin(), work.end(), [](const CandidateWork& first, const CandidateWork& second) {
+        if (first.totalCells != second.totalCells) {
+            return first.totalCells > second.totalCells;
+        }
+        if (first.estimatedBytes != second.estimatedBytes) {
+            return first.estimatedBytes > second.estimatedBytes;
+        }
+        if (first.originalIndex != second.originalIndex) {
+            return first.originalIndex < second.originalIndex;
+        }
+        if (first.candidateId != second.candidateId) {
+            return first.candidateId < second.candidateId;
+        }
+        return first.inputIndex < second.inputIndex;
+    });
+
+    for (size_t w = 0; w < work.size(); ++w) {
+        const CandidateWork& item = work[w];
+        int32_t bestShard = -1;
+        double bestProjected = 0.0;
+        for (size_t d = 0; d < plannerDevices.size(); ++d) {
+            const PlannerDevice& plannerDevice = plannerDevices[d];
+            if (item.estimatedBytes > plannerDevice.device.memoryBudgetBytes) {
+                continue;
+            }
+            const double projected =
+                (static_cast<double>(plannerDevice.shard.totalCells) + static_cast<double>(item.totalCells)) /
+                plannerDevice.device.combinedWeight;
+            bool better = bestShard < 0 || projected < bestProjected - 1.0e-9;
+            if (!better && bestShard >= 0 && std::fabs(projected - bestProjected) <= 1.0e-9) {
+                const PlannerDevice& best = plannerDevices[static_cast<size_t>(bestShard)];
+                if (plannerDevice.shard.totalCells < best.shard.totalCells) {
+                    better = true;
+                } else if (plannerDevice.shard.totalCells == best.shard.totalCells &&
+                           plannerDevice.shard.candidateCount < best.shard.candidateCount) {
+                    better = true;
+                } else if (plannerDevice.shard.totalCells == best.shard.totalCells &&
+                           plannerDevice.shard.candidateCount == best.shard.candidateCount &&
+                           plannerDevice.device.deviceId < best.device.deviceId) {
+                    better = true;
+                }
+            }
+            if (better) {
+                bestShard = static_cast<int32_t>(d);
+                bestProjected = projected;
+            }
+        }
+
+        FwbwGpuCandidateShardAssignment& assignment = outputAssignments[item.inputIndex];
+        if (bestShard < 0) {
+            assignment.status = static_cast<int32_t>(FwbwGpuStatus::TooLargeForGpu);
+            plan.fallbackCandidates++;
+            plan.tooLargeCandidates++;
+            uint64_t nextFallback = 0;
+            if (checkedAdd(plan.fallbackCells, item.totalCells, nextFallback)) {
+                plan.fallbackCells = nextFallback;
+            }
+            continue;
+        }
+
+        PlannerDevice& selected = plannerDevices[static_cast<size_t>(bestShard)];
+        assignment.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+        assignment.shardIndex = bestShard;
+        assignment.deviceId = selected.device.deviceId;
+        assignment.shardCandidateIndex = selected.shard.candidateCount;
+        assignment.totalCells = item.totalCells;
+        assignment.estimatedBytes = item.estimatedBytes;
+        selected.shard.candidateCount++;
+        selected.shard.totalCells += item.totalCells;
+        selected.shard.estimatedBytes += item.estimatedBytes;
+        selected.shard.maxCandidateBytes = std::max(selected.shard.maxCandidateBytes, item.estimatedBytes);
+        plan.eligibleCandidates++;
+        plan.assignedCells += item.totalCells;
+    }
+
+    plan.maxShardCells = 0;
+    plan.minShardCells = plannerDevices.empty() ? 0 : std::numeric_limits<uint64_t>::max();
+    plan.maxLoadRatio = 0.0;
+    plan.minLoadRatio = plannerDevices.empty() ? 0.0 : std::numeric_limits<double>::max();
+    for (size_t i = 0; i < plannerDevices.size(); ++i) {
+        PlannerDevice& plannerDevice = plannerDevices[i];
+        if (plannerDevice.shard.candidateCount > 0) {
+            plan.assignedDeviceCount++;
+        }
+        plan.maxShardCells = std::max(plan.maxShardCells, plannerDevice.shard.totalCells);
+        plan.minShardCells = std::min(plan.minShardCells, plannerDevice.shard.totalCells);
+        plannerDevice.shard.targetCells = plan.totalWeight > 0.0
+            ? static_cast<double>(plan.assignedCells) * plannerDevice.device.combinedWeight / plan.totalWeight
+            : 0.0;
+        plannerDevice.shard.loadRatio = plannerDevice.shard.targetCells > 0.0
+            ? static_cast<double>(plannerDevice.shard.totalCells) / plannerDevice.shard.targetCells
+            : 0.0;
+        plan.maxLoadRatio = std::max(plan.maxLoadRatio, plannerDevice.shard.loadRatio);
+        plan.minLoadRatio = std::min(plan.minLoadRatio, plannerDevice.shard.loadRatio);
+        outputShards[i] = plannerDevice.shard;
+    }
+    if (plan.minShardCells == std::numeric_limits<uint64_t>::max()) {
+        plan.minShardCells = 0;
+    }
+    if (plan.minLoadRatio == std::numeric_limits<double>::max()) {
+        plan.minLoadRatio = 0.0;
+    }
+    plan.imbalanceRatio = plan.minLoadRatio > 0.0
+        ? plan.maxLoadRatio / plan.minLoadRatio
+        : plan.maxLoadRatio;
+
+    plan.status = static_cast<int32_t>(hardStatus);
+    return hardStatus;
+}
+
+FwbwGpuStatus buildFwbwGpuCandidateShardMergeMetadata(
+    const FwbwGpuCandidateShardAssignment* assignments,
+    int32_t assignmentCount,
+    FwbwGpuCandidateShardMergeEntry* outputEntries,
+    int32_t outputCapacity,
+    FwbwGpuCandidateShardMergeStats* outputStats
+) {
+    if (assignmentCount < 0 || outputCapacity < 0 ||
+        (assignmentCount > 0 && assignments == nullptr) ||
+        (outputCapacity > 0 && outputEntries == nullptr)) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    FwbwGpuCandidateShardMergeStats localStats;
+    FwbwGpuCandidateShardMergeStats& stats = outputStats != nullptr ? *outputStats : localStats;
+    clearCandidateShardMergeStats(stats, FwbwGpuStatus::Ok);
+    stats.inputAssignments = assignmentCount;
+    stats.outputEntries = assignmentCount;
+
+    std::vector<int32_t> order(static_cast<size_t>(assignmentCount));
+    for (int32_t i = 0; i < assignmentCount; ++i) {
+        order[static_cast<size_t>(i)] = i;
+        if (assignments[i].status == static_cast<int32_t>(FwbwGpuStatus::Ok)) {
+            stats.assignedEntries++;
+        } else {
+            stats.fallbackEntries++;
+        }
+    }
+    std::sort(order.begin(), order.end(), [assignments](int32_t lhs, int32_t rhs) {
+        const FwbwGpuCandidateShardAssignment& first = assignments[lhs];
+        const FwbwGpuCandidateShardAssignment& second = assignments[rhs];
+        if (first.originalIndex != second.originalIndex) {
+            return first.originalIndex < second.originalIndex;
+        }
+        if (first.candidateId != second.candidateId) {
+            return first.candidateId < second.candidateId;
+        }
+        return first.inputIndex < second.inputIndex;
+    });
+
+    const int32_t writable = std::min(assignmentCount, outputCapacity);
+    for (int32_t i = 0; i < writable; ++i) {
+        const FwbwGpuCandidateShardAssignment& assignment = assignments[order[static_cast<size_t>(i)]];
+        FwbwGpuCandidateShardMergeEntry& entry = outputEntries[i];
+        std::memset(&entry, 0, sizeof(entry));
+        entry.candidateId = assignment.candidateId;
+        entry.originalIndex = assignment.originalIndex;
+        entry.inputIndex = assignment.inputIndex;
+        entry.shardIndex = assignment.shardIndex;
+        entry.deviceId = assignment.deviceId;
+        entry.shardCandidateIndex = assignment.shardCandidateIndex;
+        entry.resultGatherIndex = i;
+        entry.pipelineInputIndex = assignment.originalIndex;
+        entry.status = assignment.status;
+    }
+
+    const FwbwGpuStatus status = outputCapacity >= assignmentCount
+        ? FwbwGpuStatus::Ok
+        : FwbwGpuStatus::BufferTooSmall;
+    stats.status = static_cast<int32_t>(status);
+    return status;
 }
 
 FwbwGpuStatus configureFwbwGpuIntegrationFromCli(

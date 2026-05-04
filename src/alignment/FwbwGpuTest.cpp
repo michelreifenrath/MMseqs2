@@ -6458,6 +6458,395 @@ static bool runDeviceSelectionTests() {
     return ok;
 }
 
+static FwbwGpuCandidateShardDevice makeSimulatedShardDevice(
+    int32_t deviceId,
+    uint64_t memoryBudgetBytes,
+    int32_t multiprocessorCount
+) {
+    FwbwGpuCandidateShardDevice device;
+    std::memset(&device, 0, sizeof(device));
+    device.deviceId = deviceId;
+    device.runtimeDeviceCount = 0;
+    device.selected = 1;
+    device.simulated = 1;
+    device.totalGlobalMemBytes = memoryBudgetBytes;
+    device.memoryBudgetBytes = memoryBudgetBytes;
+    device.multiprocessorCount = multiprocessorCount;
+    device.computeCapabilityMajor = 8;
+    device.computeCapabilityMinor = 9;
+    device.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    return device;
+}
+
+static FwbwGpuCandidateShardInput makeShardCandidate(
+    const FwbwGpuCandidateShardingConfig& config,
+    int32_t candidateId,
+    int32_t originalIndex,
+    int32_t rowLen,
+    int32_t colLen
+) {
+    FwbwGpuCandidateShardInput input;
+    const FwbwGpuStatus status = estimateFwbwGpuCandidateShardInput(
+        candidateId,
+        originalIndex,
+        rowLen,
+        colLen,
+        config,
+        &input
+    );
+    input.status = static_cast<int32_t>(status);
+    return input;
+}
+
+static bool runShardPlan(
+    const std::vector<FwbwGpuCandidateShardInput>& candidates,
+    const std::vector<FwbwGpuCandidateShardDevice>& devices,
+    const FwbwGpuCandidateShardingConfig& config,
+    std::vector<FwbwGpuCandidateShardAssignment>& assignments,
+    std::vector<FwbwGpuCandidateShardInfo>& shards,
+    FwbwGpuCandidateShardPlan& plan,
+    FwbwGpuStatus expectedStatus
+) {
+    assignments.assign(candidates.size(), FwbwGpuCandidateShardAssignment());
+    shards.assign(devices.size(), FwbwGpuCandidateShardInfo());
+    const FwbwGpuStatus status = planFwbwGpuCandidateShards(
+        candidates.data(),
+        static_cast<int32_t>(candidates.size()),
+        devices.data(),
+        static_cast<int32_t>(devices.size()),
+        config,
+        assignments.data(),
+        static_cast<int32_t>(assignments.size()),
+        shards.data(),
+        static_cast<int32_t>(shards.size()),
+        &plan
+    );
+    return status == expectedStatus && static_cast<FwbwGpuStatus>(plan.status) == expectedStatus;
+}
+
+static bool sameShardAssignments(
+    const std::vector<FwbwGpuCandidateShardAssignment>& first,
+    const std::vector<FwbwGpuCandidateShardAssignment>& second
+) {
+    if (first.size() != second.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < first.size(); ++i) {
+        if (first[i].candidateId != second[i].candidateId ||
+            first[i].originalIndex != second[i].originalIndex ||
+            first[i].shardIndex != second[i].shardIndex ||
+            first[i].deviceId != second[i].deviceId ||
+            first[i].shardCandidateIndex != second[i].shardCandidateIndex ||
+            first[i].status != second[i].status) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool runCandidateShardingTests() {
+    bool ok = true;
+    const FwbwGpuCandidateShardingConfig config = defaultFwbwGpuCandidateShardingConfig();
+    const uint64_t budget = 256ULL * 1024ULL * 1024ULL;
+
+    {
+        std::vector<FwbwGpuCandidateShardDevice> devices;
+        devices.push_back(makeSimulatedShardDevice(0, budget, 64));
+        std::vector<FwbwGpuCandidateShardInput> candidates;
+        candidates.push_back(makeShardCandidate(config, 100, 0, 60, 100));
+        candidates.push_back(makeShardCandidate(config, 101, 1, 30, 100));
+        candidates.push_back(makeShardCandidate(config, 102, 2, 20, 50));
+        std::vector<FwbwGpuCandidateShardAssignment> assignments;
+        std::vector<FwbwGpuCandidateShardInfo> shards;
+        FwbwGpuCandidateShardPlan plan;
+        bool pass = runShardPlan(candidates, devices, config, assignments, shards, plan, FwbwGpuStatus::Ok);
+        for (size_t i = 0; i < assignments.size(); ++i) {
+            pass = pass &&
+                   assignments[i].status == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+                   assignments[i].shardIndex == 0 &&
+                   assignments[i].deviceId == 0 &&
+                   assignments[i].originalIndex == static_cast<int32_t>(i);
+        }
+        pass = pass &&
+               plan.deviceCount == 1 &&
+               plan.eligibleCandidates == 3 &&
+               plan.fallbackCandidates == 0 &&
+               plan.assignedCells == plan.totalCells &&
+               shards[0].candidateCount == 3 &&
+               shards[0].totalCells == plan.totalCells &&
+               plan.defaultUnchanged == 1 &&
+               plan.productionDispatchUnchanged == 1;
+        std::printf(
+            "candidate-sharding-v92 phase=V9.2 case=single-device status=%d(%s) shards=%d assignedCells=%llu totalCells=%llu defaultUnchanged=%d productionDispatchUnchanged=%d %s\n",
+            plan.status,
+            tokenString(fwbwGpuStatusMessage(static_cast<FwbwGpuStatus>(plan.status))).c_str(),
+            plan.deviceCount,
+            static_cast<unsigned long long>(plan.assignedCells),
+            static_cast<unsigned long long>(plan.totalCells),
+            plan.defaultUnchanged,
+            plan.productionDispatchUnchanged,
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
+        std::vector<FwbwGpuCandidateShardDevice> devices;
+        devices.push_back(makeSimulatedShardDevice(0, budget, 64));
+        devices.push_back(makeSimulatedShardDevice(1, budget, 64));
+        std::vector<FwbwGpuCandidateShardInput> candidates;
+        candidates.push_back(makeShardCandidate(config, 200, 0, 60, 100));
+        candidates.push_back(makeShardCandidate(config, 201, 1, 30, 100));
+        candidates.push_back(makeShardCandidate(config, 202, 2, 30, 100));
+        std::vector<FwbwGpuCandidateShardAssignment> assignments;
+        std::vector<FwbwGpuCandidateShardInfo> shards;
+        FwbwGpuCandidateShardPlan plan;
+        bool pass = runShardPlan(candidates, devices, config, assignments, shards, plan, FwbwGpuStatus::Ok);
+        pass = pass &&
+               shards[0].totalCells == 6000ULL &&
+               shards[1].totalCells == 6000ULL &&
+               shards[0].candidateCount != shards[1].candidateCount &&
+               plan.imbalanceRatio <= 1.000001;
+        std::printf(
+            "candidate-sharding-v92 phase=V9.2 case=two-device-cell-balance shard0Cells=%llu shard1Cells=%llu shard0Pairs=%d shard1Pairs=%d imbalance=%.6f pairCountBalancedOnly=0 %s\n",
+            static_cast<unsigned long long>(shards[0].totalCells),
+            static_cast<unsigned long long>(shards[1].totalCells),
+            shards[0].candidateCount,
+            shards[1].candidateCount,
+            plan.imbalanceRatio,
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
+        std::vector<FwbwGpuCandidateShardDevice> devices;
+        for (int32_t i = 0; i < 4; ++i) {
+            devices.push_back(makeSimulatedShardDevice(i, budget, 64));
+        }
+        std::vector<FwbwGpuCandidateShardInput> candidates;
+        candidates.push_back(makeShardCandidate(config, 300, 0, 80, 100));
+        for (int32_t i = 0; i < 4; ++i) {
+            candidates.push_back(makeShardCandidate(config, 301 + i, 1 + i, 40, 100));
+        }
+        for (int32_t i = 0; i < 4; ++i) {
+            candidates.push_back(makeShardCandidate(config, 305 + i, 5 + i, 20, 100));
+        }
+        std::vector<FwbwGpuCandidateShardAssignment> assignments;
+        std::vector<FwbwGpuCandidateShardInfo> shards;
+        FwbwGpuCandidateShardPlan plan;
+        bool pass = runShardPlan(candidates, devices, config, assignments, shards, plan, FwbwGpuStatus::Ok);
+        for (size_t i = 0; i < shards.size(); ++i) {
+            pass = pass && shards[i].totalCells == 8000ULL;
+        }
+        pass = pass && plan.assignedDeviceCount == 4 && plan.imbalanceRatio <= 1.000001;
+        std::printf(
+            "candidate-sharding-v92 phase=V9.2 case=four-device-cell-balance cells=%llu,%llu,%llu,%llu pairs=%d,%d,%d,%d imbalance=%.6f %s\n",
+            static_cast<unsigned long long>(shards[0].totalCells),
+            static_cast<unsigned long long>(shards[1].totalCells),
+            static_cast<unsigned long long>(shards[2].totalCells),
+            static_cast<unsigned long long>(shards[3].totalCells),
+            shards[0].candidateCount,
+            shards[1].candidateCount,
+            shards[2].candidateCount,
+            shards[3].candidateCount,
+            plan.imbalanceRatio,
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
+        std::vector<FwbwGpuCandidateShardDevice> devices;
+        devices.push_back(makeSimulatedShardDevice(0, 64ULL * 1024ULL * 1024ULL, 64));
+        devices.push_back(makeSimulatedShardDevice(1, 128ULL * 1024ULL * 1024ULL, 256));
+        std::vector<FwbwGpuCandidateShardInput> candidates;
+        for (int32_t i = 0; i < 5; ++i) {
+            candidates.push_back(makeShardCandidate(config, 400 + i, i, 60, 100));
+        }
+        std::vector<FwbwGpuCandidateShardAssignment> assignments;
+        std::vector<FwbwGpuCandidateShardInfo> shards;
+        FwbwGpuCandidateShardPlan plan;
+        bool pass = runShardPlan(candidates, devices, config, assignments, shards, plan, FwbwGpuStatus::Ok);
+        pass = pass &&
+               shards[1].combinedWeight > shards[0].combinedWeight &&
+               shards[1].totalCells > shards[0].totalCells &&
+               shards[1].candidateCount > shards[0].candidateCount &&
+               shards[1].combinedWeight <= config.maxRelativeDeviceWeight + 1.0e-9;
+        std::printf(
+            "candidate-sharding-v92 phase=V9.2 case=heterogeneous-weight slowCells=%llu fastCells=%llu slowWeight=%.6f fastWeight=%.6f weightCap=%.2f %s\n",
+            static_cast<unsigned long long>(shards[0].totalCells),
+            static_cast<unsigned long long>(shards[1].totalCells),
+            shards[0].combinedWeight,
+            shards[1].combinedWeight,
+            config.maxRelativeDeviceWeight,
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
+        std::vector<FwbwGpuCandidateShardDevice> devices;
+        devices.push_back(makeSimulatedShardDevice(0, 1024ULL, 64));
+        std::vector<FwbwGpuCandidateShardInput> candidates;
+        candidates.push_back(makeShardCandidate(config, 500, 0, 32, 32));
+        std::vector<FwbwGpuCandidateShardAssignment> assignments;
+        std::vector<FwbwGpuCandidateShardInfo> shards;
+        FwbwGpuCandidateShardPlan plan;
+        bool pass = runShardPlan(candidates, devices, config, assignments, shards, plan, FwbwGpuStatus::Ok);
+        pass = pass &&
+               assignments[0].status == static_cast<int32_t>(FwbwGpuStatus::TooLargeForGpu) &&
+               assignments[0].shardIndex == -1 &&
+               plan.fallbackCandidates == 1 &&
+               plan.tooLargeCandidates == 1;
+        std::printf(
+            "candidate-sharding-v92 phase=V9.2 case=too-large-fallback estimatedBytes=%llu budgetBytes=%llu status=%d(%s) fallback=%d %s\n",
+            static_cast<unsigned long long>(assignments[0].estimatedBytes),
+            static_cast<unsigned long long>(devices[0].memoryBudgetBytes),
+            assignments[0].status,
+            tokenString(fwbwGpuStatusMessage(static_cast<FwbwGpuStatus>(assignments[0].status))).c_str(),
+            plan.fallbackCandidates,
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
+        std::vector<FwbwGpuCandidateShardDevice> devices;
+        devices.push_back(makeSimulatedShardDevice(0, budget, 64));
+        std::vector<FwbwGpuCandidateShardInput> candidates;
+        candidates.push_back(makeShardCandidate(config, 510, 0, -1, 32));
+        std::vector<FwbwGpuCandidateShardAssignment> assignments;
+        std::vector<FwbwGpuCandidateShardInfo> shards;
+        FwbwGpuCandidateShardPlan plan;
+        bool pass = runShardPlan(candidates, devices, config, assignments, shards, plan, FwbwGpuStatus::InvalidInput);
+        pass = pass &&
+               assignments[0].status == static_cast<int32_t>(FwbwGpuStatus::InvalidInput) &&
+               plan.invalidCandidates == 1 &&
+               plan.fallbackCandidates == 1;
+        std::printf(
+            "candidate-sharding-v92 phase=V9.2 case=malformed-invalid status=%d(%s) invalid=%d fallback=%d %s\n",
+            assignments[0].status,
+            tokenString(fwbwGpuStatusMessage(static_cast<FwbwGpuStatus>(assignments[0].status))).c_str(),
+            plan.invalidCandidates,
+            plan.fallbackCandidates,
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
+        std::vector<FwbwGpuCandidateShardDevice> devices;
+        devices.push_back(makeSimulatedShardDevice(0, budget, 64));
+        devices.push_back(makeSimulatedShardDevice(1, budget, 64));
+        std::vector<FwbwGpuCandidateShardInput> candidates;
+        candidates.push_back(makeShardCandidate(config, 601, 2, 40, 100));
+        candidates.push_back(makeShardCandidate(config, 602, 0, 40, 100));
+        candidates.push_back(makeShardCandidate(config, 603, 1, 40, 100));
+        std::vector<FwbwGpuCandidateShardAssignment> assignmentsA;
+        std::vector<FwbwGpuCandidateShardInfo> shardsA;
+        FwbwGpuCandidateShardPlan planA;
+        std::vector<FwbwGpuCandidateShardAssignment> assignmentsB;
+        std::vector<FwbwGpuCandidateShardInfo> shardsB;
+        FwbwGpuCandidateShardPlan planB;
+        bool pass = runShardPlan(candidates, devices, config, assignmentsA, shardsA, planA, FwbwGpuStatus::Ok);
+        pass = runShardPlan(candidates, devices, config, assignmentsB, shardsB, planB, FwbwGpuStatus::Ok) && pass;
+        pass = sameShardAssignments(assignmentsA, assignmentsB) && pass;
+
+        std::vector<FwbwGpuCandidateShardMergeEntry> mergeEntries(assignmentsA.size());
+        FwbwGpuCandidateShardMergeStats mergeStats;
+        const FwbwGpuStatus mergeStatus = buildFwbwGpuCandidateShardMergeMetadata(
+            assignmentsA.data(),
+            static_cast<int32_t>(assignmentsA.size()),
+            mergeEntries.data(),
+            static_cast<int32_t>(mergeEntries.size()),
+            &mergeStats
+        );
+        pass = pass &&
+               mergeStatus == FwbwGpuStatus::Ok &&
+               mergeStats.v83CompatibleMetadata == 1 &&
+               mergeStats.productionMergeDeferred == 1 &&
+               mergeEntries[0].candidateId == 602 &&
+               mergeEntries[1].candidateId == 603 &&
+               mergeEntries[2].candidateId == 601 &&
+               mergeEntries[0].pipelineInputIndex == 0 &&
+               mergeEntries[1].pipelineInputIndex == 1 &&
+               mergeEntries[2].pipelineInputIndex == 2;
+        std::printf(
+            "candidate-sharding-v92 phase=V9.2 case=deterministic-merge repeatStable=%d mergeOrder=%d,%d,%d gatherSlots=%d,%d,%d v83Compatible=%d productionMergeDeferred=%d %s\n",
+            sameShardAssignments(assignmentsA, assignmentsB) ? 1 : 0,
+            mergeEntries[0].candidateId,
+            mergeEntries[1].candidateId,
+            mergeEntries[2].candidateId,
+            mergeEntries[0].resultGatherIndex,
+            mergeEntries[1].resultGatherIndex,
+            mergeEntries[2].resultGatherIndex,
+            mergeStats.v83CompatibleMetadata,
+            mergeStats.productionMergeDeferred,
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
+        FwbwGpuDeviceDiscovery discovery;
+        std::memset(&discovery, 0, sizeof(discovery));
+        discovery.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+        discovery.cudaCompiled = 1;
+        discovery.runtimeDeviceCount = 2;
+        discovery.storedDeviceCount = 2;
+        discovery.defaultUnchanged = 1;
+        discovery.productionDispatchUnchanged = 1;
+        discovery.devices[0].deviceId = 0;
+        discovery.devices[0].totalGlobalMemBytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+        discovery.devices[0].multiprocessorCount = 64;
+        discovery.devices[0].computeCapabilityMajor = 8;
+        discovery.devices[0].computeCapabilityMinor = 0;
+        discovery.devices[1].deviceId = 1;
+        discovery.devices[1].totalGlobalMemBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+        discovery.devices[1].multiprocessorCount = 128;
+        discovery.devices[1].computeCapabilityMajor = 8;
+        discovery.devices[1].computeCapabilityMinor = 9;
+        FwbwGpuDeviceSelection selection;
+        const FwbwGpuStatus selectionStatus = parseFwbwGpuDeviceSelection("0,1", 2, &selection);
+        std::vector<FwbwGpuCandidateShardDevice> builtDevices(2);
+        int32_t builtCount = 0;
+        const FwbwGpuStatus buildStatus = buildFwbwGpuCandidateShardDevicesFromSelection(
+            discovery,
+            selection,
+            config,
+            builtDevices.data(),
+            static_cast<int32_t>(builtDevices.size()),
+            &builtCount
+        );
+        const bool pass =
+            selectionStatus == FwbwGpuStatus::Ok &&
+            buildStatus == FwbwGpuStatus::Ok &&
+            builtCount == 2 &&
+            builtDevices[0].deviceId == 0 &&
+            builtDevices[1].deviceId == 1 &&
+            builtDevices[0].memoryBudgetBytes > 0 &&
+            builtDevices[1].memoryBudgetBytes > builtDevices[0].memoryBudgetBytes &&
+            builtDevices[1].combinedWeight > builtDevices[0].combinedWeight;
+        std::printf(
+            "candidate-sharding-v92 phase=V9.2 case=v91-selection-capacity selected=%d built=%d budgetBytes=%llu,%llu weights=%.6f,%.6f status=%d(%s) %s\n",
+            selection.selectedDeviceCount,
+            builtCount,
+            static_cast<unsigned long long>(builtDevices[0].memoryBudgetBytes),
+            static_cast<unsigned long long>(builtDevices[1].memoryBudgetBytes),
+            builtDevices[0].combinedWeight,
+            builtDevices[1].combinedWeight,
+            static_cast<int>(buildStatus),
+            tokenString(fwbwGpuStatusMessage(buildStatus)).c_str(),
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    std::printf("candidate-sharding-v92 tests %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool isOneOf(const std::string& value, const char* a, const char* b, const char* c = nullptr) {
     return value == a || value == b || (c != nullptr && value == c);
 }
@@ -7024,6 +7413,7 @@ int main(int argc, char** argv) {
     bool cudaGraphsOnly = false;
     bool architectureOnly = false;
     bool deviceSelectionOnly = false;
+    bool candidateShardingOnly = false;
     bool pipelineIntegrationOnly = false;
     bool resultMergeOnly = false;
     bool realDataSmokeOnly = false;
@@ -7073,6 +7463,10 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--device-selection-v9") == 0 ||
                  std::strcmp(argv[i], "--gpu-devices-v9") == 0 ||
                  std::strcmp(argv[i], "--gpu-device-discovery") == 0) { deviceSelectionOnly = true; }
+        else if (std::strcmp(argv[i], "--candidate-sharding-v9") == 0 ||
+                 std::strcmp(argv[i], "--gpu-sharding-v9") == 0 ||
+                 std::strcmp(argv[i], "--candidate-sharding-v92") == 0 ||
+                 std::strcmp(argv[i], "--gpu-sharding-v92") == 0) { candidateShardingOnly = true; }
         else if (std::strcmp(argv[i], "--pipeline-cli") == 0 ||
                  std::strcmp(argv[i], "--pipeline-entry") == 0 ||
                  std::strcmp(argv[i], "--integration-config") == 0 ||
@@ -7162,7 +7556,7 @@ int main(int argc, char** argv) {
         }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--device-selection-v9|--gpu-devices-v9|--pipeline-cli|--pipeline-entry|--integration-config|--pipeline-result-merge|--result-merge-v83|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--device-selection-v9|--gpu-devices-v9|--candidate-sharding-v9|--gpu-sharding-v9|--pipeline-cli|--pipeline-entry|--integration-config|--pipeline-result-merge|--result-merge-v83|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -7226,6 +7620,13 @@ int main(int argc, char** argv) {
     if (all || deviceSelectionOnly) {
         ok = runDeviceSelectionTests() && ok;
         if (deviceSelectionOnly) {
+            return ok ? 0 : 1;
+        }
+    }
+
+    if (all || candidateShardingOnly) {
+        ok = runCandidateShardingTests() && ok;
+        if (candidateShardingOnly) {
             return ok ? 0 : 1;
         }
     }

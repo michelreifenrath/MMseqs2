@@ -416,6 +416,131 @@ struct FwbwGpuDeviceDiscovery {
     char notes[FWBW_GPU_DEVICE_SELECTION_TEXT_CAPACITY];
 };
 
+// V9.2 CPU-build-safe candidate sharding/planning scaffolding. These helpers
+// model how candidate pairs can be distributed across selected GPUs by
+// expected cell work and conservative memory budgets. They are diagnostics and
+// planner metadata only: no production dispatch, serialization, sorting,
+// top-k, e-value, bitscore, LoLscore, or default CPU behavior is changed.
+static const int32_t FWBW_GPU_CANDIDATE_SHARD_NOTE_CAPACITY = 224;
+
+struct FwbwGpuCandidateShardingConfig {
+    int32_t memoryBudgetPermille;     // Conservative usable VRAM fraction, default 650.
+    uint64_t memoryReserveBytes;      // Extra per-device reserve before planning.
+    int32_t includeScoreMatrix;       // Non-zero estimates score bytes.
+    int32_t includeProbabilityMatrix; // Non-zero estimates dense posterior bytes.
+    int32_t includeBacktraceMatrix;   // Non-zero estimates dense backtrace bytes.
+    uint32_t scoreBytesPerCell;
+    uint32_t probabilityBytesPerCell;
+    uint32_t backtraceBytesPerCell;
+    uint32_t resultBytesPerCandidate;
+    double maxRelativeDeviceWeight;   // Caps heterogeneous weighting; default 2.0.
+};
+
+struct FwbwGpuCandidateShardInput {
+    int32_t candidateId;              // Stable caller/candidate id.
+    int32_t originalIndex;            // Original order before sharding.
+    int32_t rowLen;
+    int32_t colLen;
+    uint64_t totalCells;
+    uint64_t estimatedScoreBytes;
+    uint64_t estimatedProbabilityBytes;
+    uint64_t estimatedBacktraceBytes;
+    uint64_t estimatedResultBytes;
+    int32_t status;                   // FwbwGpuStatus; Ok, InvalidInput, or TooLargeForGpu.
+};
+
+struct FwbwGpuCandidateShardDevice {
+    int32_t deviceId;
+    int32_t runtimeDeviceCount;
+    int32_t selected;
+    int32_t simulated;
+    uint64_t totalGlobalMemBytes;
+    uint64_t memoryBudgetBytes;
+    int32_t multiprocessorCount;
+    int32_t computeCapabilityMajor;
+    int32_t computeCapabilityMinor;
+    double computeWeight;
+    double memoryWeight;
+    double combinedWeight;
+    int32_t status;                   // FwbwGpuStatus as int32_t.
+};
+
+struct FwbwGpuCandidateShardAssignment {
+    int32_t candidateId;
+    int32_t originalIndex;
+    int32_t inputIndex;
+    int32_t shardIndex;               // -1 for CPU fallback/not assigned.
+    int32_t deviceId;                 // -1 for CPU fallback/not assigned.
+    int32_t shardCandidateIndex;      // Per-device local gather slot, -1 when not assigned.
+    int32_t status;                   // FwbwGpuStatus as int32_t.
+    uint64_t totalCells;
+    uint64_t estimatedBytes;
+};
+
+struct FwbwGpuCandidateShardInfo {
+    int32_t shardIndex;
+    int32_t deviceId;
+    int32_t candidateCount;
+    uint64_t totalCells;
+    uint64_t estimatedBytes;
+    uint64_t maxCandidateBytes;
+    uint64_t memoryBudgetBytes;
+    double computeWeight;
+    double memoryWeight;
+    double combinedWeight;
+    double targetCells;
+    double loadRatio;
+};
+
+struct FwbwGpuCandidateShardPlan {
+    int32_t status;                   // FwbwGpuStatus as int32_t.
+    int32_t candidateCount;
+    int32_t eligibleCandidates;
+    int32_t fallbackCandidates;
+    int32_t invalidCandidates;
+    int32_t tooLargeCandidates;
+    int32_t deviceCount;
+    int32_t assignedDeviceCount;
+    int32_t deterministic;
+    int32_t mergeOrderPreserved;
+    int32_t defaultUnchanged;
+    int32_t productionDispatchUnchanged;
+    uint64_t totalCells;
+    uint64_t assignedCells;
+    uint64_t fallbackCells;
+    uint64_t maxShardCells;
+    uint64_t minShardCells;
+    double totalWeight;
+    double maxLoadRatio;
+    double minLoadRatio;
+    double imbalanceRatio;
+    char notes[FWBW_GPU_CANDIDATE_SHARD_NOTE_CAPACITY];
+};
+
+struct FwbwGpuCandidateShardMergeEntry {
+    int32_t candidateId;
+    int32_t originalIndex;
+    int32_t inputIndex;
+    int32_t shardIndex;
+    int32_t deviceId;
+    int32_t shardCandidateIndex;
+    int32_t resultGatherIndex;        // Original-order slot for later V8.3-compatible merge.
+    int32_t pipelineInputIndex;       // Preserved original index for result-field mapping.
+    int32_t status;                   // FwbwGpuStatus as int32_t.
+};
+
+struct FwbwGpuCandidateShardMergeStats {
+    int32_t status;                   // FwbwGpuStatus as int32_t.
+    int32_t inputAssignments;
+    int32_t outputEntries;
+    int32_t assignedEntries;
+    int32_t fallbackEntries;
+    int32_t deterministicOrder;
+    int32_t productionMergeDeferred;
+    int32_t v83CompatibleMetadata;
+    int32_t defaultUnchanged;
+};
+
 // V6.1 host-only memory planning/instrumentation for explicit FwBw GPU
 // prototypes. This does not change dense, batch, Auto, or production dispatch.
 // The current serial FwBw kernel already uses the dense probability/output
@@ -1414,6 +1539,47 @@ FwbwGpuStatus configureFwbwGpuDeviceSelectionFromCli(
 );
 
 FwbwGpuStatus discoverFwbwGpuDevices(FwbwGpuDeviceDiscovery* outputDiscovery);
+
+FwbwGpuCandidateShardingConfig defaultFwbwGpuCandidateShardingConfig();
+
+FwbwGpuStatus estimateFwbwGpuCandidateShardInput(
+    int32_t candidateId,
+    int32_t originalIndex,
+    int32_t rowLen,
+    int32_t colLen,
+    const FwbwGpuCandidateShardingConfig& config,
+    FwbwGpuCandidateShardInput* outputInput
+);
+
+FwbwGpuStatus buildFwbwGpuCandidateShardDevicesFromSelection(
+    const FwbwGpuDeviceDiscovery& discovery,
+    const FwbwGpuDeviceSelection& selection,
+    const FwbwGpuCandidateShardingConfig& config,
+    FwbwGpuCandidateShardDevice* outputDevices,
+    int32_t outputCapacity,
+    int32_t* outputDeviceCount
+);
+
+FwbwGpuStatus planFwbwGpuCandidateShards(
+    const FwbwGpuCandidateShardInput* candidates,
+    int32_t candidateCount,
+    const FwbwGpuCandidateShardDevice* devices,
+    int32_t deviceCount,
+    const FwbwGpuCandidateShardingConfig& config,
+    FwbwGpuCandidateShardAssignment* outputAssignments,
+    int32_t outputAssignmentCapacity,
+    FwbwGpuCandidateShardInfo* outputShards,
+    int32_t outputShardCapacity,
+    FwbwGpuCandidateShardPlan* outputPlan
+);
+
+FwbwGpuStatus buildFwbwGpuCandidateShardMergeMetadata(
+    const FwbwGpuCandidateShardAssignment* assignments,
+    int32_t assignmentCount,
+    FwbwGpuCandidateShardMergeEntry* outputEntries,
+    int32_t outputCapacity,
+    FwbwGpuCandidateShardMergeStats* outputStats
+);
 
 FwbwGpuStatus configureFwbwGpuIntegrationFromCli(
     const char* fwbwGpu,
