@@ -1099,6 +1099,274 @@ static bool runAsyncStreamingTests() {
     return ok;
 }
 
+static const char* graphUpdateModeName(int32_t mode) {
+    switch (static_cast<FwbwGpuGraphUpdateMode>(mode)) {
+        case FwbwGpuGraphUpdateMode::None: return "none";
+        case FwbwGpuGraphUpdateMode::FixedShapeExecUpdate: return "fixed-shape-exec-update";
+    }
+    return "unknown";
+}
+
+static bool graphResultsOk(const std::vector<FwbwGpuResult>& results) {
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (results[i].status != static_cast<int32_t>(FwbwGpuStatus::Ok)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool printCudaGraphNegativeStatus(const char* name, FwbwGpuStatus got, FwbwGpuStatus expected) {
+    const bool pass = got == expected;
+    std::printf("cuda-graphs-v74-negative %s status=%d(%s) expected=%d(%s) %s\n",
+                name,
+                static_cast<int>(got), fwbwGpuStatusMessage(got),
+                static_cast<int>(expected), fwbwGpuStatusMessage(expected),
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+static bool runCudaGraphTests(int repeats) {
+    ParamsCase pc = makeParams("A");
+    struct Spec {
+        int rows;
+        int cols;
+        const char* scoreMode;
+        uint32_t seed;
+    };
+    const Spec specs[] = {
+        {8, 8, "diagonal", 7401},
+        {16, 17, "random_uniform", 7402},
+        {32, 24, "anchors", 7403},
+        {48, 40, "mostly_bad", 7404}
+    };
+
+    std::vector<FwbwGpuPair> pairs;
+    std::vector<float> scaledFlat;
+    std::vector<AsyncStreamCaseData> cases;
+    uint64_t totalCells = 0;
+    for (size_t i = 0; i < sizeof(specs) / sizeof(specs[0]); ++i) {
+        const uint64_t cells = cellsFor(specs[i].rows, specs[i].cols);
+        const std::vector<float> raw = makeScores(specs[i].rows, specs[i].cols, specs[i].scoreMode, specs[i].seed);
+        std::vector<float> scaled(raw.size(), 0.0f);
+        for (size_t j = 0; j < raw.size(); ++j) {
+            scaled[j] = raw[j] / pc.params.temperature;
+            scaledFlat.push_back(scaled[j]);
+        }
+        pairs.push_back(makePair(static_cast<int32_t>(740 + i), specs[i].rows, specs[i].cols, totalCells, totalCells));
+
+        AsyncStreamCaseData item;
+        item.rows = specs[i].rows;
+        item.cols = specs[i].cols;
+        item.offset = totalCells;
+        item.cpu = runCpuReference(raw, specs[i].rows, specs[i].cols, pc.params);
+        if (isFwbwGpuAvailable()) {
+            item.serial = runGpuBaseline(scaled, specs[i].rows, specs[i].cols, pc.params);
+        }
+        cases.push_back(item);
+        totalCells += cells;
+    }
+
+    bool ok = true;
+    FwbwGpuGraphConfig invalid = defaultFwbwGpuGraphConfig();
+    invalid.repeatCount = 0;
+    std::vector<float> negativeProb(static_cast<size_t>(totalCells), 0.0f);
+    std::vector<FwbwGpuResult> negativeResults(pairs.size());
+    FwbwGpuGraphStats negativeStats;
+    ok = printCudaGraphNegativeStatus(
+        "zero-repeats",
+        runFwbwGpuCudaGraphPrototype(
+            pc.params,
+            pairs.data(),
+            static_cast<int>(pairs.size()),
+            invalid,
+            scaledFlat.data(),
+            static_cast<uint64_t>(scaledFlat.size()),
+            negativeProb.data(),
+            static_cast<uint64_t>(negativeProb.size()),
+            negativeResults.data(),
+            &negativeStats
+        ),
+        FwbwGpuStatus::InvalidInput
+    ) && ok;
+
+    invalid = defaultFwbwGpuGraphConfig();
+    invalid.updateMode = 99;
+    ok = printCudaGraphNegativeStatus(
+        "bad-update-mode",
+        runFwbwGpuCudaGraphPrototype(
+            pc.params,
+            pairs.data(),
+            static_cast<int>(pairs.size()),
+            invalid,
+            scaledFlat.data(),
+            static_cast<uint64_t>(scaledFlat.size()),
+            negativeProb.data(),
+            static_cast<uint64_t>(negativeProb.size()),
+            negativeResults.data(),
+            &negativeStats
+        ),
+        FwbwGpuStatus::UnsupportedMode
+    ) && ok;
+
+    invalid = defaultFwbwGpuGraphConfig();
+    invalid.enableGraphs = 0;
+    invalid.allowFallback = 0;
+    ok = printCudaGraphNegativeStatus(
+        "graphs-disabled-no-fallback",
+        runFwbwGpuCudaGraphPrototype(
+            pc.params,
+            pairs.data(),
+            static_cast<int>(pairs.size()),
+            invalid,
+            scaledFlat.data(),
+            static_cast<uint64_t>(scaledFlat.size()),
+            negativeProb.data(),
+            static_cast<uint64_t>(negativeProb.size()),
+            negativeResults.data(),
+            &negativeStats
+        ),
+        FwbwGpuStatus::UnsupportedMode
+    ) && ok;
+
+    const bool cudaAvailable = isFwbwGpuAvailable();
+    FwbwGpuGraphConfig fallbackConfig = defaultFwbwGpuGraphConfig();
+    fallbackConfig.enableGraphs = 0;
+    fallbackConfig.allowFallback = 1;
+    fallbackConfig.repeatCount = std::max(1, repeats);
+    std::vector<float> fallbackProb(static_cast<size_t>(totalCells), 0.0f);
+    std::vector<FwbwGpuResult> fallbackResults(pairs.size());
+    FwbwGpuGraphStats fallbackStats;
+    const FwbwGpuStatus fallbackStatus = runFwbwGpuCudaGraphPrototype(
+        pc.params,
+        pairs.data(),
+        static_cast<int>(pairs.size()),
+        fallbackConfig,
+        scaledFlat.data(),
+        static_cast<uint64_t>(scaledFlat.size()),
+        fallbackProb.data(),
+        static_cast<uint64_t>(fallbackProb.size()),
+        fallbackResults.data(),
+        &fallbackStats
+    );
+    AsyncStreamCompareSummary fallbackSummary;
+    if (fallbackStatus == FwbwGpuStatus::Ok) {
+        for (size_t i = 0; i < cases.size(); ++i) {
+            updateAsyncSummary(cases[i], fallbackProb, fallbackResults[i], cudaAvailable, fallbackSummary);
+        }
+    }
+    const bool fallbackPass = cudaAvailable ?
+        (fallbackStatus == FwbwGpuStatus::Ok &&
+         fallbackStats.graphEnabled == 0 &&
+         fallbackStats.fallbackUsed == 1 &&
+         fallbackStats.normalMeasured == 1 &&
+         graphResultsOk(fallbackResults) &&
+         fallbackSummary.nanCount == 0 &&
+         fallbackSummary.infCount == 0 &&
+         fallbackSummary.cellsAboveTolerance == 0 &&
+         fallbackSummary.cpuMaxAbs <= kAbsTolerance &&
+         fallbackSummary.cpuMaxRel <= kRelTolerance &&
+         fallbackSummary.cpuMaxPDiff <= kMaxPDiffTolerance) :
+        (fallbackStatus == FwbwGpuStatus::CudaUnavailable);
+    ok = fallbackPass && ok;
+    std::printf("cuda-graphs-v74-fallback %s graphEnabled=%d fallbackUsed=%d normalMeasured=%d pairCount=%d cellCount=%llu repeats=%d normalMedianMs=%.6f normalP95Ms=%.6f status=%d(%s) maxAbs=%.9g maxRel=%.9g maxPDiff=%.9g note=explicit-normal-launch-fallback-no-production-dispatch %s\n",
+                fallbackPass ? "PASS" : "FAIL",
+                fallbackStats.graphEnabled,
+                fallbackStats.fallbackUsed,
+                fallbackStats.normalMeasured,
+                static_cast<int>(pairs.size()),
+                static_cast<unsigned long long>(fallbackStats.cellCount),
+                fallbackConfig.repeatCount,
+                fallbackStats.normalMedianMs,
+                fallbackStats.normalP95Ms,
+                static_cast<int>(fallbackStatus),
+                fwbwGpuStatusMessage(fallbackStatus),
+                fallbackSummary.cpuMaxAbs,
+                fallbackSummary.cpuMaxRel,
+                fallbackSummary.cpuMaxPDiff,
+                fallbackPass ? "PASS" : "FAIL");
+
+    FwbwGpuGraphConfig config = defaultFwbwGpuGraphConfig();
+    config.repeatCount = std::max(1, repeats);
+    config.copyPosterior = 1;
+    config.measureNormalLaunches = 1;
+    config.updateMode = static_cast<int32_t>(FwbwGpuGraphUpdateMode::FixedShapeExecUpdate);
+    std::vector<float> graphProb(static_cast<size_t>(totalCells), 0.0f);
+    std::vector<FwbwGpuResult> graphResults(pairs.size());
+    FwbwGpuGraphStats stats;
+    const FwbwGpuStatus status = runFwbwGpuCudaGraphPrototype(
+        pc.params,
+        pairs.data(),
+        static_cast<int>(pairs.size()),
+        config,
+        scaledFlat.data(),
+        static_cast<uint64_t>(scaledFlat.size()),
+        graphProb.data(),
+        static_cast<uint64_t>(graphProb.size()),
+        graphResults.data(),
+        &stats
+    );
+    AsyncStreamCompareSummary summary;
+    if (status == FwbwGpuStatus::Ok) {
+        for (size_t i = 0; i < cases.size(); ++i) {
+            updateAsyncSummary(cases[i], graphProb, graphResults[i], cudaAvailable, summary);
+        }
+    }
+    const bool graphPass = cudaAvailable ?
+        (status == FwbwGpuStatus::Ok &&
+         stats.graphEnabled == 1 &&
+         stats.fallbackUsed == 0 &&
+         stats.updateAttempted == 1 &&
+         stats.updateSucceeded == 1 &&
+         stats.normalMeasured == 1 &&
+         graphResultsOk(graphResults) &&
+         summary.nanCount == 0 &&
+         summary.infCount == 0 &&
+         summary.cellsAboveTolerance == 0 &&
+         summary.cpuMaxAbs <= kAbsTolerance &&
+         summary.cpuMaxRel <= kRelTolerance &&
+         summary.cpuMaxPDiff <= kMaxPDiffTolerance &&
+         summary.serialMaxAbs <= kAbsTolerance &&
+         summary.serialMaxRel <= kRelTolerance &&
+         summary.serialMaxPDiff <= kMaxPDiffTolerance) :
+        (status == FwbwGpuStatus::CudaUnavailable);
+    ok = graphPass && ok;
+    const double speedup = (stats.normalMedianMs > 0.0 && stats.replayMedianMs > 0.0) ?
+        stats.normalMedianMs / stats.replayMedianMs : 0.0;
+    std::printf("cuda-graphs-v74 %s graphEnabled=%d pairCount=%d cellCount=%llu repeats=%d captureMs=%.6f instantiateMs=%.6f updateMs=%.6f firstLaunchMs=%.6f replayMedianMs=%.6f replayP95Ms=%.6f normalMedianMs=%.6f normalP95Ms=%.6f speedup=%.6f updateMode=%s updateAttempted=%d updateSucceeded=%d fallbackUsed=%d normalMeasured=%d status=%d(%s) maxAbs=%.9g maxRel=%.9g maxPDiff=%.9g serialMaxAbs=%.9g serialMaxRel=%.9g serialMaxPDiff=%.9g note=explicit-opt-in-fixed-shape-cuda-graph-captures-h2d-memset-serial-kernel-d2h;dynamic-shape-update-deferred;no-production-dispatch;no-production-speedup-claim %s\n",
+                graphPass ? "PASS" : "FAIL",
+                stats.graphEnabled,
+                static_cast<int>(pairs.size()),
+                static_cast<unsigned long long>(stats.cellCount),
+                config.repeatCount,
+                stats.captureMs,
+                stats.instantiateMs,
+                stats.updateMs,
+                stats.firstLaunchMs,
+                stats.replayMedianMs,
+                stats.replayP95Ms,
+                stats.normalMedianMs,
+                stats.normalP95Ms,
+                speedup,
+                graphUpdateModeName(stats.updateMode),
+                stats.updateAttempted,
+                stats.updateSucceeded,
+                stats.fallbackUsed,
+                stats.normalMeasured,
+                static_cast<int>(status),
+                fwbwGpuStatusMessage(status),
+                summary.cpuMaxAbs,
+                summary.cpuMaxRel,
+                summary.cpuMaxPDiff,
+                summary.serialMaxAbs,
+                summary.serialMaxRel,
+                summary.serialMaxPDiff,
+                graphPass ? "PASS" : "FAIL");
+
+    std::printf("cuda-graphs-v74 tests %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static MatrixStats matrixStats(const std::vector<float>& data, int rows, int cols) {
     MatrixStats stats;
     bool initialized = false;
@@ -6041,11 +6309,13 @@ int main(int argc, char** argv) {
     bool anchorMultiBandOnly = false;
     bool adaptiveBandOnly = false;
     bool asyncStreamsOnly = false;
+    bool cudaGraphsOnly = false;
     bool realDataSmokeOnly = false;
     bool gpuMacOnly = false;
     bool gpuMacTraceOnly = false;
     bool benchmarkOnly = false;
     int benchmarkRepeats = 7;
+    int graphRepeats = 7;
     bool benchmarkV7Only = false;
     V7BenchmarkConfig benchmarkV7;
     benchmarkV7.repeats = benchmarkRepeats;
@@ -6079,6 +6349,8 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--async-streams") == 0 ||
                  std::strcmp(argv[i], "--streaming") == 0 ||
                  std::strcmp(argv[i], "--streams") == 0) { asyncStreamsOnly = true; }
+        else if (std::strcmp(argv[i], "--cuda-graphs") == 0 ||
+                 std::strcmp(argv[i], "--graphs") == 0) { cudaGraphsOnly = true; }
         else if (std::strcmp(argv[i], "--real-data-smoke") == 0 ||
                  std::strcmp(argv[i], "--real-smoke") == 0) { realDataSmokeOnly = true; }
         else if (std::strcmp(argv[i], "--gpu-mac") == 0) { gpuMacOnly = true; }
@@ -6098,7 +6370,10 @@ int main(int argc, char** argv) {
                  std::strcmp(argv[i], "--benchmark-repeats") == 0) {
             benchmarkRepeats = std::atoi(argValue(i, argc, argv));
             benchmarkV7.repeats = benchmarkRepeats;
+            graphRepeats = benchmarkRepeats;
         }
+        else if (std::strcmp(argv[i], "--graph-repeat") == 0 ||
+                 std::strcmp(argv[i], "--graph-repeats") == 0) { graphRepeats = std::atoi(argValue(i, argc, argv)); }
         else if (std::strcmp(argv[i], "--benchmark-warmup") == 0 ||
                  std::strcmp(argv[i], "--benchmark-warmups") == 0) { benchmarkV7.warmup = std::atoi(argValue(i, argc, argv)); }
         else if (std::strcmp(argv[i], "--benchmark-pairs") == 0 ||
@@ -6158,7 +6433,7 @@ int main(int argc, char** argv) {
         }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -6222,6 +6497,13 @@ int main(int argc, char** argv) {
     if (all || asyncStreamsOnly) {
         ok = runAsyncStreamingTests() && ok;
         if (asyncStreamsOnly) {
+            return ok ? 0 : 1;
+        }
+    }
+
+    if (all || cudaGraphsOnly) {
+        ok = runCudaGraphTests(graphRepeats) && ok;
+        if (cudaGraphsOnly) {
             return ok ? 0 : 1;
         }
     }

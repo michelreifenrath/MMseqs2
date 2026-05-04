@@ -149,6 +149,54 @@ struct FwbwGpuStreamStats {
     double overlapRatio; // stageSumMs / totalMs when measurable.
 };
 
+// V7.4 explicit CUDA Graph prototype for tests/benchmarks only. This captures
+// the current low-level baseline sequence for a fixed-shape batch:
+// H2D pair descriptors, H2D scaled scores, D2D memset of dense posterior,
+// the existing serial baseline kernel, and D2H result/posterior copies. It is
+// not used by dense/full-matrix, batch, Auto, Foldseek/MMseqs2 CLI, or
+// production dispatch. Dynamic-shape graph updates are intentionally deferred.
+enum class FwbwGpuGraphUpdateMode : int32_t {
+    None = 0,
+    FixedShapeExecUpdate = 1
+};
+
+struct FwbwGpuGraphConfig {
+    int32_t enableGraphs;          // Non-zero captures/launches a CUDA Graph.
+    int32_t allowFallback;         // Non-zero permits normal-launch fallback.
+    int32_t repeatCount;           // Timed replay/normal launch repeats, >= 1.
+    int32_t copyPosterior;         // Non-zero copies dense posterior D2H.
+    int32_t updateMode;            // FwbwGpuGraphUpdateMode as int32_t.
+    int32_t measureNormalLaunches; // Non-zero times the non-graph sequence too.
+    uint64_t maxPinnedHostBytes;   // 0 means no test/config cap.
+};
+
+struct FwbwGpuGraphStats {
+    int32_t graphEnabled;
+    int32_t pairCount;
+    int32_t repeats;
+    int32_t copyPosterior;
+    int32_t updateMode;      // FwbwGpuGraphUpdateMode as int32_t.
+    int32_t updateAttempted;
+    int32_t updateSucceeded;
+    int32_t fallbackUsed;
+    int32_t normalMeasured;
+    int32_t status;          // FwbwGpuStatus as int32_t.
+    uint64_t cellCount;
+    uint64_t scoreBytes;
+    uint64_t posteriorBytes;
+    uint64_t resultBytes;
+    uint64_t pairBytes;
+    uint64_t pinnedHostBytes;
+    double captureMs;
+    double instantiateMs;
+    double updateMs;
+    double firstLaunchMs;
+    double replayMedianMs;
+    double replayP95Ms;
+    double normalMedianMs;
+    double normalP95Ms;
+};
+
 // V6.1 host-only memory planning/instrumentation for explicit FwBw GPU
 // prototypes. This does not change dense, batch, Auto, or production dispatch.
 // The current serial FwBw kernel already uses the dense probability/output
@@ -997,6 +1045,8 @@ FwbwGpuExecutionConfig getDefaultFwbwGpuExecutionConfig();
 
 FwbwGpuStreamConfig defaultFwbwGpuStreamConfig();
 
+FwbwGpuGraphConfig defaultFwbwGpuGraphConfig();
+
 FwbwGpuStatus planFwbwGpuBatch(
     const FwbwGpuParams& params,
     const FwbwGpuPair* pairs,
@@ -1128,6 +1178,19 @@ FwbwGpuStatus runFwbwGpuAsyncStreamingPrototype(
     uint64_t probCellCount,
     FwbwGpuResult* outputResults,
     FwbwGpuStreamStats* outputStats
+);
+
+FwbwGpuStatus runFwbwGpuCudaGraphPrototype(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair* pairs,
+    int numPairs,
+    const FwbwGpuGraphConfig& config,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResults,
+    FwbwGpuGraphStats* outputStats
 );
 
 FwbwGpuStatus runFwbwGpuBatchWithLimits(
