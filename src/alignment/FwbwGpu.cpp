@@ -631,6 +631,144 @@ void clearPlan(FwbwGpuBatchPlan& plan) {
     plan.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
 }
 
+bool isSupportedMemoryPlanMode(int32_t mode) {
+    return mode == static_cast<int32_t>(FwbwGpuMemoryPlanMode::DenseCurrent) ||
+           mode == static_cast<int32_t>(FwbwGpuMemoryPlanMode::ForwardFullBackwardRowWise) ||
+           mode == static_cast<int32_t>(FwbwGpuMemoryPlanMode::ForwardCheckpointRows) ||
+           mode == static_cast<int32_t>(FwbwGpuMemoryPlanMode::TileCheckpoint);
+}
+
+void clearCheckpointPlan(FwbwGpuCheckpointPlan& plan, FwbwGpuMemoryPlanMode mode) {
+    plan.mode = static_cast<int32_t>(mode);
+    plan.checkpointingEnabled = 0;
+    plan.checkpointIntervalK = 0;
+    plan.tileRows = 0;
+    plan.tileCols = 0;
+    plan.checkpointRows = 0;
+    plan.checkpointCells = 0;
+    plan.checkpointBytes = 0;
+    plan.recomputeRows = 0;
+    plan.recomputeCells = 0;
+    plan.recomputeCellRatio = 0.0;
+}
+
+void clearMemoryPlan(FwbwGpuMemoryPlan& plan, FwbwGpuMemoryPlanMode mode) {
+    plan.rows = 0;
+    plan.cols = 0;
+    plan.outputDense = 1;
+    plan.fullCells = 0;
+    plan.denseReferenceBytes = 0;
+    plan.scoreBytes = 0;
+    plan.forwardBytes = 0;
+    plan.backwardBytes = 0;
+    plan.backwardRowBytes = 0;
+    plan.posteriorBytes = 0;
+    plan.outputBytes = 0;
+    plan.traceBytes = 0;
+    plan.packedTraceBytes = 0;
+    plan.checkpointBytes = 0;
+    plan.scratchBytes = 0;
+    plan.totalEstimatedBytes = 0;
+    plan.estimatedSavedBytes = 0;
+    plan.estimatedSavedRatio = 0.0;
+    clearCheckpointPlan(plan.checkpoint, mode);
+    plan.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+}
+
+bool checkedBytesForCells(uint64_t cells, uint64_t elementBytes, uint64_t& out) {
+    return checkedMul(cells, elementBytes, out);
+}
+
+FwbwGpuStatus addPlanBytes(uint64_t value, uint64_t& total) {
+    return checkedAdd(total, value, total) ? FwbwGpuStatus::Ok : FwbwGpuStatus::TooLargeForGpu;
+}
+
+FwbwGpuStatus fillMemoryPlanDenseReference(
+    uint64_t fullCells,
+    const FwbwGpuMemoryPlanConfig& config,
+    FwbwGpuMemoryPlan& plan
+) {
+    uint64_t denseForwardBytes = 0;
+    uint64_t denseBackwardBytes = 0;
+    uint64_t denseReference = 0;
+    if ((config.includeScoreMatrix != 0 && !checkedBytesForCells(fullCells, sizeof(float), plan.scoreBytes)) ||
+        !checkedBytesForCells(fullCells, sizeof(float), denseForwardBytes) ||
+        !checkedBytesForCells(fullCells, sizeof(float), denseBackwardBytes) ||
+        !checkedBytesForCells(fullCells, sizeof(float), plan.outputBytes)) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    plan.posteriorBytes = plan.outputBytes;
+    if (config.includeTraceMatrix != 0) {
+        if (!checkedBytesForCells(fullCells, sizeof(uint8_t), plan.traceBytes)) {
+            return FwbwGpuStatus::TooLargeForGpu;
+        }
+    }
+    if (config.includePackedTrace != 0) {
+        plan.packedTraceBytes = macTrace2BitByteCount(fullCells);
+    }
+    FwbwGpuStatus status = FwbwGpuStatus::Ok;
+    if (config.includeScoreMatrix != 0) { status = addPlanBytes(plan.scoreBytes, denseReference); }
+    if (status == FwbwGpuStatus::Ok) { status = addPlanBytes(denseForwardBytes, denseReference); }
+    if (status == FwbwGpuStatus::Ok) { status = addPlanBytes(denseBackwardBytes, denseReference); }
+    if (status == FwbwGpuStatus::Ok) { status = addPlanBytes(plan.outputBytes, denseReference); }
+    if (status == FwbwGpuStatus::Ok) { status = addPlanBytes(plan.traceBytes, denseReference); }
+    if (status == FwbwGpuStatus::Ok) { status = addPlanBytes(plan.packedTraceBytes, denseReference); }
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    plan.denseReferenceBytes = denseReference;
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus computeCheckpointRows(int32_t rows, int32_t checkpointIntervalK, uint64_t& checkpointRows) {
+    checkpointRows = 0;
+    if (rows <= 0 || checkpointIntervalK <= 0) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    checkpointRows = 1ULL + (static_cast<uint64_t>(rows - 1) / static_cast<uint64_t>(checkpointIntervalK));
+    if ((rows - 1) % checkpointIntervalK != 0) {
+        if (!checkedAdd(checkpointRows, 1ULL, checkpointRows)) {
+            return FwbwGpuStatus::TooLargeForGpu;
+        }
+    }
+    if (checkpointRows > static_cast<uint64_t>(rows)) {
+        checkpointRows = static_cast<uint64_t>(rows);
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus finalizeMemoryPlan(FwbwGpuMemoryPlan& plan) {
+    uint64_t total = 0;
+    FwbwGpuStatus status = addPlanBytes(plan.scoreBytes, total);
+    if (status == FwbwGpuStatus::Ok) { status = addPlanBytes(plan.forwardBytes, total); }
+    if (status == FwbwGpuStatus::Ok) { status = addPlanBytes(plan.backwardBytes, total); }
+    if (status == FwbwGpuStatus::Ok) { status = addPlanBytes(plan.backwardRowBytes, total); }
+    if (status == FwbwGpuStatus::Ok) { status = addPlanBytes(plan.outputBytes, total); }
+    if (status == FwbwGpuStatus::Ok) { status = addPlanBytes(plan.traceBytes, total); }
+    if (status == FwbwGpuStatus::Ok) { status = addPlanBytes(plan.packedTraceBytes, total); }
+    if (status == FwbwGpuStatus::Ok) { status = addPlanBytes(plan.checkpointBytes, total); }
+    if (status == FwbwGpuStatus::Ok) { status = addPlanBytes(plan.scratchBytes, total); }
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    plan.totalEstimatedBytes = total;
+    if (plan.denseReferenceBytes > total) {
+        plan.estimatedSavedBytes = plan.denseReferenceBytes - total;
+        plan.estimatedSavedRatio = static_cast<double>(plan.estimatedSavedBytes) /
+                                   static_cast<double>(plan.denseReferenceBytes);
+    } else {
+        plan.estimatedSavedBytes = 0;
+        plan.estimatedSavedRatio = 0.0;
+    }
+    if (!std::isfinite(plan.estimatedSavedRatio) ||
+        !std::isfinite(plan.checkpoint.recomputeCellRatio) ||
+        plan.estimatedSavedRatio < 0.0 ||
+        plan.checkpoint.recomputeCellRatio < 0.0) {
+        return FwbwGpuStatus::InternalError;
+    }
+    return FwbwGpuStatus::Ok;
+}
+
 void clearDispatchInfo(FwbwGpuDispatchInfo& info, FwbwGpuExecutionMode requested) {
     info.requestedMode = static_cast<int32_t>(requested);
     info.resolvedMode = static_cast<int32_t>(FwbwGpuExecutionMode::Serial);
@@ -4072,6 +4210,162 @@ FwbwGpuStatus getFwbwGpuEligibility(
         return paramStatus;
     }
     return validatePairs(pairs, numPairs, scoreCellCount, probCellCount, nullptr, nullptr);
+}
+
+FwbwGpuMemoryPlanConfig defaultFwbwGpuMemoryPlanConfig() {
+    FwbwGpuMemoryPlanConfig config;
+    config.mode = static_cast<int32_t>(FwbwGpuMemoryPlanMode::DenseCurrent);
+    config.checkpointIntervalK = 0;
+    config.tileRows = 0;
+    config.tileCols = 0;
+    config.outputDense = 1;
+    config.includeScoreMatrix = 1;
+    config.includeTraceMatrix = 0;
+    config.includePackedTrace = 0;
+    return config;
+}
+
+FwbwGpuStatus planFwbwGpuMemory(
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuMemoryPlanConfig& config,
+    FwbwGpuMemoryPlan* outputPlan
+) {
+    if (outputPlan == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    FwbwGpuMemoryPlanMode mode = FwbwGpuMemoryPlanMode::DenseCurrent;
+    if (isSupportedMemoryPlanMode(config.mode)) {
+        mode = static_cast<FwbwGpuMemoryPlanMode>(config.mode);
+    }
+    FwbwGpuMemoryPlan& plan = *outputPlan;
+    clearMemoryPlan(plan, mode);
+    plan.rows = rows;
+    plan.cols = cols;
+    plan.outputDense = config.outputDense;
+
+    FwbwGpuStatus status = FwbwGpuStatus::Ok;
+    if (!isSupportedMemoryPlanMode(config.mode)) {
+        status = FwbwGpuStatus::UnsupportedMode;
+    } else if (rows <= 0 || cols <= 0 ||
+               (config.outputDense != 1) ||
+               (config.includeScoreMatrix != 0 && config.includeScoreMatrix != 1) ||
+               (config.includeTraceMatrix != 0 && config.includeTraceMatrix != 1) ||
+               (config.includePackedTrace != 0 && config.includePackedTrace != 1)) {
+        status = config.outputDense == 0 ? FwbwGpuStatus::UnsupportedMode : FwbwGpuStatus::InvalidInput;
+    }
+    if (status != FwbwGpuStatus::Ok) {
+        plan.status = static_cast<int32_t>(status);
+        return status;
+    }
+
+    uint64_t fullCells = 0;
+    if (!checkedMul(static_cast<uint64_t>(rows), static_cast<uint64_t>(cols), fullCells)) {
+        plan.status = static_cast<int32_t>(FwbwGpuStatus::TooLargeForGpu);
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    plan.fullCells = fullCells;
+    status = fillMemoryPlanDenseReference(fullCells, config, plan);
+    if (status != FwbwGpuStatus::Ok) {
+        plan.status = static_cast<int32_t>(status);
+        return status;
+    }
+
+    const uint64_t floatBytes = static_cast<uint64_t>(sizeof(float));
+    uint64_t fullFloatBytes = 0;
+    uint64_t rowBytes = 0;
+    if (!checkedBytesForCells(fullCells, floatBytes, fullFloatBytes) ||
+        !checkedBytesForCells(static_cast<uint64_t>(cols), floatBytes, rowBytes)) {
+        plan.status = static_cast<int32_t>(FwbwGpuStatus::TooLargeForGpu);
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+
+    const uint64_t resultBytes = static_cast<uint64_t>(sizeof(FwbwGpuResult));
+    clearCheckpointPlan(plan.checkpoint, mode);
+    switch (mode) {
+        case FwbwGpuMemoryPlanMode::DenseCurrent:
+            plan.scratchBytes = resultBytes;
+            break;
+        case FwbwGpuMemoryPlanMode::ForwardFullBackwardRowWise: {
+            plan.forwardBytes = fullFloatBytes;
+            if (!checkedMul(rowBytes, 2ULL, plan.backwardRowBytes)) {
+                status = FwbwGpuStatus::TooLargeForGpu;
+            }
+            plan.scratchBytes = resultBytes;
+            break;
+        }
+        case FwbwGpuMemoryPlanMode::ForwardCheckpointRows: {
+            if (config.checkpointIntervalK <= 0) {
+                status = FwbwGpuStatus::InvalidInput;
+                break;
+            }
+            plan.checkpoint.checkpointingEnabled = 1;
+            plan.checkpoint.checkpointIntervalK = config.checkpointIntervalK;
+            status = computeCheckpointRows(rows, config.checkpointIntervalK, plan.checkpoint.checkpointRows);
+            if (status != FwbwGpuStatus::Ok) {
+                break;
+            }
+            if (!checkedMul(plan.checkpoint.checkpointRows, static_cast<uint64_t>(cols), plan.checkpoint.checkpointCells) ||
+                !checkedBytesForCells(plan.checkpoint.checkpointCells, floatBytes, plan.checkpoint.checkpointBytes) ||
+                !checkedMul(rowBytes, 2ULL, plan.backwardRowBytes)) {
+                status = FwbwGpuStatus::TooLargeForGpu;
+                break;
+            }
+            plan.checkpointBytes = plan.checkpoint.checkpointBytes;
+            plan.checkpoint.recomputeRows = static_cast<uint64_t>(rows) - plan.checkpoint.checkpointRows;
+            if (!checkedMul(plan.checkpoint.recomputeRows, static_cast<uint64_t>(cols), plan.checkpoint.recomputeCells)) {
+                status = FwbwGpuStatus::TooLargeForGpu;
+                break;
+            }
+            plan.checkpoint.recomputeCellRatio = static_cast<double>(plan.checkpoint.recomputeCells) /
+                                                 static_cast<double>(fullCells);
+            plan.scratchBytes = resultBytes;
+            break;
+        }
+        case FwbwGpuMemoryPlanMode::TileCheckpoint: {
+            if (config.tileRows <= 0 || config.tileCols <= 0) {
+                status = FwbwGpuStatus::InvalidInput;
+                break;
+            }
+            plan.checkpoint.checkpointingEnabled = 1;
+            plan.checkpoint.tileRows = config.tileRows;
+            plan.checkpoint.tileCols = config.tileCols;
+            const uint64_t tileRowGroups = (static_cast<uint64_t>(rows) + static_cast<uint64_t>(config.tileRows) - 1ULL) /
+                                           static_cast<uint64_t>(config.tileRows);
+            const uint64_t tileColGroups = (static_cast<uint64_t>(cols) + static_cast<uint64_t>(config.tileCols) - 1ULL) /
+                                           static_cast<uint64_t>(config.tileCols);
+            uint64_t rowBoundaryCells = 0;
+            uint64_t colBoundaryCells = 0;
+            if (!checkedMul(tileRowGroups, static_cast<uint64_t>(cols), rowBoundaryCells) ||
+                !checkedMul(tileColGroups, static_cast<uint64_t>(rows), colBoundaryCells) ||
+                !checkedAdd(rowBoundaryCells, colBoundaryCells, plan.checkpoint.checkpointCells) ||
+                !checkedBytesForCells(plan.checkpoint.checkpointCells, floatBytes, plan.checkpoint.checkpointBytes) ||
+                !checkedMul(rowBytes, 2ULL, plan.backwardRowBytes)) {
+                status = FwbwGpuStatus::TooLargeForGpu;
+                break;
+            }
+            plan.checkpointBytes = plan.checkpoint.checkpointBytes;
+            const uint64_t cappedCheckpointCells = std::min(plan.checkpoint.checkpointCells, fullCells);
+            plan.checkpoint.recomputeCells = fullCells - cappedCheckpointCells;
+            plan.checkpoint.recomputeRows = plan.checkpoint.recomputeCells / static_cast<uint64_t>(cols);
+            plan.checkpoint.recomputeCellRatio = static_cast<double>(plan.checkpoint.recomputeCells) /
+                                                 static_cast<double>(fullCells);
+            uint64_t tileCells = 0;
+            uint64_t tileScratchBytes = 0;
+            if (!checkedMul(static_cast<uint64_t>(config.tileRows), static_cast<uint64_t>(config.tileCols), tileCells) ||
+                !checkedBytesForCells(tileCells, floatBytes, tileScratchBytes) ||
+                !checkedAdd(tileScratchBytes, resultBytes, plan.scratchBytes)) {
+                status = FwbwGpuStatus::TooLargeForGpu;
+                break;
+            }
+            break;
+        }
+    }
+    if (status == FwbwGpuStatus::Ok) {
+        status = finalizeMemoryPlan(plan);
+    }
+    plan.status = static_cast<int32_t>(status);
+    return status;
 }
 
 FwbwGpuStatus runFwbwGpuBaseline(

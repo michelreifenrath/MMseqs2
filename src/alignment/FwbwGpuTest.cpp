@@ -2602,6 +2602,155 @@ static bool runAdaptiveBandTests() {
     return ok;
 }
 
+static const char* memoryPlanModeName(int32_t mode) {
+    switch (static_cast<FwbwGpuMemoryPlanMode>(mode)) {
+        case FwbwGpuMemoryPlanMode::DenseCurrent: return "dense-current";
+        case FwbwGpuMemoryPlanMode::ForwardFullBackwardRowWise: return "forward-full-backward-row-wise";
+        case FwbwGpuMemoryPlanMode::ForwardCheckpointRows: return "forward-checkpoint-rows";
+        case FwbwGpuMemoryPlanMode::TileCheckpoint: return "tile-checkpoint";
+    }
+    return "unknown";
+}
+
+static bool expectMemoryPlanStatus(const char* name, FwbwGpuStatus got, FwbwGpuStatus expected) {
+    const bool pass = got == expected;
+    std::printf("memory-plan-v61 %s name=%s status=%d(%s) expected=%d(%s)\n",
+                pass ? "PASS" : "FAIL",
+                name,
+                static_cast<int>(got), fwbwGpuStatusMessage(got),
+                static_cast<int>(expected), fwbwGpuStatusMessage(expected));
+    return pass;
+}
+
+static void printMemoryPlanLine(const char* name, const FwbwGpuMemoryPlan& plan, bool pass) {
+    std::printf("memory-plan-v61 %s name=%s rows=%d cols=%d fullCells=%llu denseBytes=%llu currentBytes=%llu scoreBytes=%llu forwardBytes=%llu backwardBytes=%llu backwardRowBytes=%llu posteriorBytes=%llu outputBytes=%llu traceBytes=%llu packedTraceBytes=%llu checkpointK=%d tileRows=%d tileCols=%d checkpointBytes=%llu scratchBytes=%llu savedBytes=%llu savedRatio=%.6f recomputeRows=%llu recomputeCells=%llu recomputeCellRatio=%.6f outputDense=%d mode=%s note=planning-only-no-production-dispatch;recompute-cost-estimated;current-serial-uses-output-as-forward-and-no-full-backward\n",
+                pass ? "PASS" : "FAIL",
+                name,
+                plan.rows,
+                plan.cols,
+                static_cast<unsigned long long>(plan.fullCells),
+                static_cast<unsigned long long>(plan.denseReferenceBytes),
+                static_cast<unsigned long long>(plan.totalEstimatedBytes),
+                static_cast<unsigned long long>(plan.scoreBytes),
+                static_cast<unsigned long long>(plan.forwardBytes),
+                static_cast<unsigned long long>(plan.backwardBytes),
+                static_cast<unsigned long long>(plan.backwardRowBytes),
+                static_cast<unsigned long long>(plan.posteriorBytes),
+                static_cast<unsigned long long>(plan.outputBytes),
+                static_cast<unsigned long long>(plan.traceBytes),
+                static_cast<unsigned long long>(plan.packedTraceBytes),
+                plan.checkpoint.checkpointIntervalK,
+                plan.checkpoint.tileRows,
+                plan.checkpoint.tileCols,
+                static_cast<unsigned long long>(plan.checkpointBytes),
+                static_cast<unsigned long long>(plan.scratchBytes),
+                static_cast<unsigned long long>(plan.estimatedSavedBytes),
+                plan.estimatedSavedRatio,
+                static_cast<unsigned long long>(plan.checkpoint.recomputeRows),
+                static_cast<unsigned long long>(plan.checkpoint.recomputeCells),
+                plan.checkpoint.recomputeCellRatio,
+                plan.outputDense,
+                memoryPlanModeName(plan.checkpoint.mode));
+}
+
+static bool runMemoryPlanTests() {
+    bool ok = true;
+    const int rows = 96;
+    const int cols = 128;
+    const uint64_t fullCells = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols);
+    const uint64_t denseOutputLowerBound = fullCells * static_cast<uint64_t>(sizeof(float));
+
+    FwbwGpuMemoryPlanConfig config = defaultFwbwGpuMemoryPlanConfig();
+    FwbwGpuMemoryPlan currentPlan;
+    FwbwGpuStatus status = planFwbwGpuMemory(rows, cols, config, &currentPlan);
+    bool pass = status == FwbwGpuStatus::Ok &&
+                currentPlan.checkpoint.checkpointingEnabled == 0 &&
+                currentPlan.outputBytes >= denseOutputLowerBound &&
+                currentPlan.totalEstimatedBytes >= currentPlan.scoreBytes + currentPlan.outputBytes &&
+                currentPlan.estimatedSavedBytes > 0 &&
+                currentPlan.checkpoint.recomputeRows == 0;
+    printMemoryPlanLine("disabled-current", currentPlan, pass);
+    ok = pass && ok;
+
+    config.mode = static_cast<int32_t>(FwbwGpuMemoryPlanMode::ForwardFullBackwardRowWise);
+    FwbwGpuMemoryPlan rowWisePlan;
+    status = planFwbwGpuMemory(rows, cols, config, &rowWisePlan);
+    pass = status == FwbwGpuStatus::Ok &&
+           rowWisePlan.forwardBytes == denseOutputLowerBound &&
+           rowWisePlan.backwardRowBytes == static_cast<uint64_t>(cols) * sizeof(float) * 2ULL &&
+           rowWisePlan.checkpoint.checkpointingEnabled == 0 &&
+           rowWisePlan.estimatedSavedBytes > 0;
+    printMemoryPlanLine("variant-a-forward-full-backward-row-wise", rowWisePlan, pass);
+    ok = pass && ok;
+
+    const int checkpointKs[] = {8, 16, 32, 64};
+    uint64_t previousCheckpointBytes = 0;
+    for (size_t i = 0; i < sizeof(checkpointKs) / sizeof(checkpointKs[0]); ++i) {
+        config = defaultFwbwGpuMemoryPlanConfig();
+        config.mode = static_cast<int32_t>(FwbwGpuMemoryPlanMode::ForwardCheckpointRows);
+        config.checkpointIntervalK = checkpointKs[i];
+        FwbwGpuMemoryPlan checkpointPlan;
+        status = planFwbwGpuMemory(rows, cols, config, &checkpointPlan);
+        pass = status == FwbwGpuStatus::Ok &&
+               checkpointPlan.checkpoint.checkpointingEnabled == 1 &&
+               checkpointPlan.checkpoint.checkpointIntervalK == checkpointKs[i] &&
+               checkpointPlan.checkpointBytes > 0 &&
+               checkpointPlan.checkpointBytes < checkpointPlan.denseReferenceBytes &&
+               checkpointPlan.estimatedSavedBytes > 0 &&
+               checkpointPlan.checkpoint.recomputeRows > 0 &&
+               std::isfinite(checkpointPlan.checkpoint.recomputeCellRatio) &&
+               checkpointPlan.checkpoint.recomputeCellRatio >= 0.0;
+        if (i > 0 && checkpointPlan.checkpointBytes > previousCheckpointBytes) {
+            pass = false;
+        }
+        previousCheckpointBytes = checkpointPlan.checkpointBytes;
+        char name[64];
+        std::snprintf(name, sizeof(name), "variant-b-checkpoint-k%d", checkpointKs[i]);
+        printMemoryPlanLine(name, checkpointPlan, pass);
+        ok = pass && ok;
+    }
+
+    config = defaultFwbwGpuMemoryPlanConfig();
+    config.mode = static_cast<int32_t>(FwbwGpuMemoryPlanMode::TileCheckpoint);
+    config.tileRows = 16;
+    config.tileCols = 32;
+    FwbwGpuMemoryPlan tilePlan;
+    status = planFwbwGpuMemory(rows, cols, config, &tilePlan);
+    pass = status == FwbwGpuStatus::Ok &&
+           tilePlan.checkpoint.checkpointingEnabled == 1 &&
+           tilePlan.checkpoint.tileRows == 16 &&
+           tilePlan.checkpoint.tileCols == 32 &&
+           tilePlan.checkpointBytes > 0 &&
+           tilePlan.estimatedSavedBytes > 0 &&
+           std::isfinite(tilePlan.checkpoint.recomputeCellRatio) &&
+           tilePlan.checkpoint.recomputeCellRatio >= 0.0;
+    printMemoryPlanLine("variant-c-tile-checkpoint", tilePlan, pass);
+    ok = pass && ok;
+
+    FwbwGpuMemoryPlan invalidPlan;
+    config = defaultFwbwGpuMemoryPlanConfig();
+    config.mode = static_cast<int32_t>(FwbwGpuMemoryPlanMode::ForwardCheckpointRows);
+    config.checkpointIntervalK = 0;
+    ok = expectMemoryPlanStatus("invalid-k", planFwbwGpuMemory(rows, cols, config, &invalidPlan), FwbwGpuStatus::InvalidInput) && ok;
+
+    config = defaultFwbwGpuMemoryPlanConfig();
+    config.mode = static_cast<int32_t>(FwbwGpuMemoryPlanMode::TileCheckpoint);
+    config.tileRows = 0;
+    config.tileCols = 16;
+    ok = expectMemoryPlanStatus("invalid-tile", planFwbwGpuMemory(rows, cols, config, &invalidPlan), FwbwGpuStatus::InvalidInput) && ok;
+
+    config = defaultFwbwGpuMemoryPlanConfig();
+    config.outputDense = 0;
+    ok = expectMemoryPlanStatus("sparse-output-deferred", planFwbwGpuMemory(rows, cols, config, &invalidPlan), FwbwGpuStatus::UnsupportedMode) && ok;
+
+    config = defaultFwbwGpuMemoryPlanConfig();
+    ok = expectMemoryPlanStatus("invalid-dims", planFwbwGpuMemory(0, cols, config, &invalidPlan), FwbwGpuStatus::InvalidInput) && ok;
+    ok = expectMemoryPlanStatus("overflow-dims", planFwbwGpuMemory(std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::max(), config, &invalidPlan), FwbwGpuStatus::TooLargeForGpu) && ok;
+
+    std::printf("memory-plan-v61 tests %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool runDiagonalBandTests() {
     std::printf("diagonal-band note=V5.1 optional diagonal banding preparation only; dense/full-matrix remains reference/debug; no anchors, no adaptive expansion, no production or batch dispatch\n");
     std::printf("diagonal-band supported-subset=dense-score FwBw probability prototype with backtraceMode=0; MAC Local/SemiGlobal/Global dispatch is outside this V5.1 wrapper\n");
@@ -3843,6 +3992,7 @@ int main(int argc, char** argv) {
     bool tracePackOnly = false;
     bool structureScoreOnly = false;
     bool structureOnTheFlyOnly = false;
+    bool memoryPlanOnly = false;
     bool diagonalBandOnly = false;
     bool anchorMultiBandOnly = false;
     bool adaptiveBandOnly = false;
@@ -3862,6 +4012,8 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--structure-score") == 0) { structureScoreOnly = true; }
         else if (std::strcmp(argv[i], "--structure-on-the-fly") == 0 ||
                  std::strcmp(argv[i], "--structure-score-onthefly") == 0) { structureOnTheFlyOnly = true; }
+        else if (std::strcmp(argv[i], "--memory-plan") == 0 ||
+                 std::strcmp(argv[i], "--checkpoint-plan") == 0) { memoryPlanOnly = true; }
         else if (std::strcmp(argv[i], "--diagonal-band") == 0 ||
                  std::strcmp(argv[i], "--banding") == 0) { diagonalBandOnly = true; }
         else if (std::strcmp(argv[i], "--anchor-multiband") == 0 ||
@@ -3884,7 +4036,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--seed") == 0) { seed = static_cast<uint32_t>(std::strtoul(argValue(i, argc, argv), nullptr, 10)); }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--structure-score|--structure-on-the-fly|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -3910,6 +4062,13 @@ int main(int argc, char** argv) {
     if (all || tracePackOnly) {
         ok = runTracePackTests() && ok;
         if (tracePackOnly) {
+            return ok ? 0 : 1;
+        }
+    }
+
+    if (all || memoryPlanOnly) {
+        ok = runMemoryPlanTests() && ok;
+        if (memoryPlanOnly) {
             return ok ? 0 : 1;
         }
     }

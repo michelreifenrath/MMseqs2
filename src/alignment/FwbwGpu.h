@@ -116,6 +116,67 @@ struct FwbwGpuDispatchInfo {
     int32_t fallbackStatus;      // FwbwGpuStatus explaining experimental fallback, or Ok.
 };
 
+// V6.1 host-only memory planning/instrumentation for explicit FwBw GPU
+// prototypes. This does not change dense, batch, Auto, or production dispatch.
+// The current serial FwBw kernel already uses the dense probability/output
+// buffer as forward storage and does not allocate a full backward matrix; the
+// DenseCurrent mode models that current behavior. Checkpointing is optional and
+// disabled by default.
+enum class FwbwGpuMemoryPlanMode : int32_t {
+    DenseCurrent = 0,
+    ForwardFullBackwardRowWise = 1,
+    ForwardCheckpointRows = 2,
+    TileCheckpoint = 3
+};
+
+struct FwbwGpuMemoryPlanConfig {
+    int32_t mode;                // FwbwGpuMemoryPlanMode as int32_t.
+    int32_t checkpointIntervalK; // Required for ForwardCheckpointRows.
+    int32_t tileRows;            // Required for TileCheckpoint.
+    int32_t tileCols;            // Required for TileCheckpoint.
+    int32_t outputDense;         // V6.1 supports dense output only.
+    int32_t includeScoreMatrix;  // Non-zero accounts caller score storage.
+    int32_t includeTraceMatrix;  // Non-zero accounts dense uint8 trace storage.
+    int32_t includePackedTrace;  // Non-zero accounts 2-bit packed trace storage.
+};
+
+struct FwbwGpuCheckpointPlan {
+    int32_t mode;                  // FwbwGpuMemoryPlanMode as int32_t.
+    int32_t checkpointingEnabled;
+    int32_t checkpointIntervalK;
+    int32_t tileRows;
+    int32_t tileCols;
+    uint64_t checkpointRows;
+    uint64_t checkpointCells;
+    uint64_t checkpointBytes;
+    uint64_t recomputeRows;
+    uint64_t recomputeCells;
+    double recomputeCellRatio;
+};
+
+struct FwbwGpuMemoryPlan {
+    int32_t rows;
+    int32_t cols;
+    int32_t outputDense;
+    uint64_t fullCells;
+    uint64_t denseReferenceBytes;
+    uint64_t scoreBytes;
+    uint64_t forwardBytes;
+    uint64_t backwardBytes;
+    uint64_t backwardRowBytes;
+    uint64_t posteriorBytes;
+    uint64_t outputBytes;
+    uint64_t traceBytes;
+    uint64_t packedTraceBytes;
+    uint64_t checkpointBytes;
+    uint64_t scratchBytes;
+    uint64_t totalEstimatedBytes;
+    uint64_t estimatedSavedBytes;
+    double estimatedSavedRatio;
+    FwbwGpuCheckpointPlan checkpoint;
+    int32_t status; // FwbwGpuStatus as int32_t.
+};
+
 // V5.1 optional diagonal-banding preparation only. This model describes a
 // single row/column diagonal band for explicit prototype calls; it is not
 // anchor multi-banding, adaptive expansion, or production/batch dispatch.
@@ -756,6 +817,15 @@ FwbwGpuStatus getFwbwGpuEligibility(
     int numPairs,
     uint64_t scoreCellCount,
     uint64_t probCellCount
+);
+
+FwbwGpuMemoryPlanConfig defaultFwbwGpuMemoryPlanConfig();
+
+FwbwGpuStatus planFwbwGpuMemory(
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuMemoryPlanConfig& config,
+    FwbwGpuMemoryPlan* outputPlan
 );
 
 FwbwGpuStatus runFwbwGpuBaseline(
