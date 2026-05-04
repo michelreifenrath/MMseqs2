@@ -209,6 +209,8 @@ def generate(dataset: str, out_dir: Path, manifest_path: Path) -> Dict[str, obje
         "manifest": str(manifest_path),
         "patterns": list(PATTERNS),
         "seeds": list(SEEDS),
+        "smoke_shapes": [list(shape) for shape in SMOKE_SHAPES],
+        "regression_shapes": [list(shape) for shape in REGRESSION_SHAPES],
     }
 
 

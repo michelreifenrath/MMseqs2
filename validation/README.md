@@ -1,9 +1,9 @@
-# FwBw GPU V10.1 Validation Harness
+# FwBw GPU V10.2 Validation Harness
 
-This directory is the initial V10.1 L0/L1 validation skeleton for the FwBw GPU
-roadmap. It is intentionally small, deterministic, and opt-in. It does not
-change Foldseek/MMseqs2 defaults, production dispatch, CPU fallback behavior, or
-GPU enablement.
+This directory contains the V10 validation harness for the FwBw GPU roadmap. It
+is intentionally small, deterministic, and opt-in. It does not change
+Foldseek/MMseqs2 defaults, production dispatch, CPU fallback behavior, or GPU
+enablement.
 
 ## Status
 
@@ -14,14 +14,10 @@ Current coverage:
 - L0 orchestration that records generator, CPU reference, GPU, and compare
   status in JSON.
 - CPU-only smoke modes for the generator, comparator, and orchestration.
-
-Current blockers:
-
-- `fwbw_gpu_baseline_test` has an opt-in CSV debug dump, but V10.1 does not rely
-  on it as a stable validation artifact API.
-- Until stable CPU and GPU float32 artifact dumps exist, `run_validation.py`
-  records `blocked_missing_cpu_dump` and, when GPU execution is not skipped,
-  `blocked_missing_gpu_dump`.
+- V10.2 stable opt-in binary posterior artifacts from
+  `fwbw_gpu_baseline_test --validation-artifacts`.
+- L1 synthetic CPU-vs-GPU posterior comparisons for `SYNTH-SMOKE`, and a small
+  round-robin `SYNTH-REGRESSION` subset when requested.
 
 Deferred V10 work:
 
@@ -37,10 +33,26 @@ Deferred V10 work:
 - `manifests/`: generated JSONL manifests. Generated `*.jsonl` files are ignored.
 - `processed/synthetic/`: generated synthetic matrix cases. Generated files are
   ignored.
-- `expected/cpu/`: future CPU reference artifacts. Generated files are ignored.
+- `expected/cpu/`: CPU posterior artifacts. Generated files are ignored.
+- `gpu/`: GPU posterior artifacts when callers write directly under
+  `validation/`. Generated files are ignored.
 - `benchmarks/results/`: validation run summaries and future benchmark outputs.
   Generated files are ignored.
 - `scripts/`: generator, comparator, and orchestration entry points.
+
+## Developer Benchmark Dataset
+
+V10.2 defines the small reproducible developer validation dataset as generated
+synthetic score matrices; no external downloads are performed.
+
+- `SYNTH-SMOKE`: 20 cases. It covers every synthetic pattern with seeds `1` and
+  `42`, cycling through shapes `4x4`, `8x8`, `16x16`, `17x33`, and `32x32`.
+- `SYNTH-REGRESSION`: 300 cases. It covers every synthetic pattern, seeds `1`,
+  `42`, `1234`, `20260503`, and `20260504`, and shapes `4x4`, `8x8`, `16x16`,
+  `32x32`, `50x300`, and `64x64`.
+- `run_validation.py --dataset SYNTH-SMOKE` uses all smoke cases for artifact
+  generation/comparison. `SYNTH-REGRESSION` defaults to a 30-case round-robin
+  subset across patterns; use `--artifact-limit` to override.
 
 ## Generate SYNTH-SMOKE
 
@@ -85,7 +97,38 @@ CPU-only comparator smoke:
 python3 validation/scripts/compare_cpu_gpu.py --self-test
 ```
 
-## Run V10.1 Skeleton
+## Stable Posterior Artifacts
+
+The stable artifact path is independent of the old CSV `--dump` debug output.
+For one generated case:
+
+```bash
+fwbw_gpu_baseline_test \
+  --validation-artifacts \
+  --validation-output /tmp/fwbw-v102-validation \
+  --validation-score-matrix /tmp/fwbw-v102-synth/<case>/score_matrix.float32.bin \
+  --validation-case-id <case> \
+  --validation-dataset SYNTH-SMOKE \
+  --validation-pattern diagonal_dominant \
+  --validation-seed 42 \
+  --validation-gpu 1 \
+  --rows 8 --cols 8 --params A
+```
+
+Artifacts are written as little-endian row-major float32:
+
+```text
+<out>/expected/cpu/<case_id>/posterior.float32.bin
+<out>/expected/cpu/<case_id>/metadata.json
+<out>/gpu/<case_id>/posterior.float32.bin
+<out>/gpu/<case_id>/metadata.json
+```
+
+Metadata records the case id, shape, dtype, byte order, layout, phase `V10.2`,
+generator seed/pattern/source fields where available, and deterministic
+command/build/runtime summaries.
+
+## Run V10.2 Harness
 
 CPU-only orchestration smoke:
 
@@ -93,19 +136,19 @@ CPU-only orchestration smoke:
 python3 validation/scripts/run_validation.py \
   --dataset SYNTH-SMOKE \
   --skip-gpu \
-  --out /tmp/fwbw-v101-validation
+  --out /tmp/fwbw-v102-validation
 ```
 
-This writes `validation_summary.json` under the output directory. With the
-current baseline test, the summary is expected to pass generation and comparator
-self-test, while recording `blocked_missing_cpu_dump` and `skipped_by_request`
-for GPU when `--skip-gpu` is used.
+CPU+GPU L1 smoke comparison with a CUDA-capable binary:
 
-If a future stable dump path is added, the expected artifact layout is:
-
-```text
-<out>/expected/cpu/<case_id>/posterior.float32.bin
-<out>/gpu/<case_id>/posterior.float32.bin
+```bash
+python3 validation/scripts/run_validation.py \
+  --dataset SYNTH-SMOKE \
+  --binary /path/to/fwbw_gpu_baseline_test \
+  --out /tmp/fwbw-v102-validation
 ```
 
-`run_validation.py` will compare matching artifact pairs discovered there.
+This writes `validation_summary.json`, `artifact_compare_summary.json`, per-case
+artifact-generation logs, and per-case comparison JSON under the output
+directory. Missing binary or missing GPU is reported as explicit
+blocked/skipped status, not as a pass.

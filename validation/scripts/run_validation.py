@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the V10.1 validation skeleton without changing production behavior."""
+"""Run the V10.2 validation harness without changing production behavior."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
@@ -21,14 +21,7 @@ import compare_cpu_gpu  # noqa: E402
 import generate_synthetic_matrices  # noqa: E402
 
 
-STABLE_CPU_DUMP_NOTE = (
-    "No stable CPU float32 validation dump API is available in fwbw_gpu_baseline_test. "
-    "The existing --dump path is CSV debug output coupled to GPU case execution."
-)
-STABLE_GPU_DUMP_NOTE = (
-    "No stable GPU float32 validation dump API is available in fwbw_gpu_baseline_test. "
-    "V10.1 avoids parser hacks around debug CSV dumps."
-)
+DEFAULT_REGRESSION_ARTIFACT_LIMIT = 30
 
 
 def timestamp() -> str:
@@ -81,10 +74,180 @@ def metadata_for(path: Path) -> Optional[Path]:
     return candidate if candidate.exists() else None
 
 
-def compare_available_artifacts(out_dir: Path, manifest_records: List[Dict[str, object]]) -> Dict[str, object]:
+def resolve_score_matrix_path(generated_dir: Path, record: Dict[str, object]) -> Path:
+    rel = record.get("relative_path")
+    if isinstance(rel, str) and rel:
+        return (generated_dir.parent / rel).resolve()
+    cid = str(record["id"])
+    return (generated_dir / cid / "score_matrix.float32.bin").resolve()
+
+
+def shape_tuple(record: Dict[str, object]) -> Optional[tuple[int, int]]:
+    shape = record.get("shape")
+    if isinstance(shape, list) and len(shape) == 2 and all(isinstance(v, int) for v in shape):
+        return int(shape[0]), int(shape[1])
+    if isinstance(shape, dict):
+        rows = shape.get("rows")
+        cols = shape.get("cols")
+        if isinstance(rows, int) and isinstance(cols, int):
+            return rows, cols
+    return None
+
+
+def select_artifact_records(
+    dataset: str,
+    manifest_records: Sequence[Dict[str, object]],
+    artifact_limit: Optional[int],
+) -> List[Dict[str, object]]:
+    if artifact_limit is not None and artifact_limit <= 0:
+        return []
+    if artifact_limit is None and dataset.upper() == "SYNTH-REGRESSION":
+        artifact_limit = DEFAULT_REGRESSION_ARTIFACT_LIMIT
+    if artifact_limit is None or artifact_limit >= len(manifest_records):
+        return list(manifest_records)
+
+    # Keep the regression subset balanced across patterns instead of taking the
+    # first manifest block, which would over-represent one pattern.
+    grouped: Dict[str, List[Dict[str, object]]] = {}
+    pattern_order: List[str] = []
+    for record in manifest_records:
+        pattern = str(record.get("pattern", "unknown"))
+        if pattern not in grouped:
+            grouped[pattern] = []
+            pattern_order.append(pattern)
+        grouped[pattern].append(record)
+
+    selected: List[Dict[str, object]] = []
+    offsets = {pattern: 0 for pattern in pattern_order}
+    while len(selected) < artifact_limit:
+        progressed = False
+        for pattern in pattern_order:
+            idx = offsets[pattern]
+            if idx < len(grouped[pattern]):
+                selected.append(grouped[pattern][idx])
+                offsets[pattern] = idx + 1
+                progressed = True
+                if len(selected) >= artifact_limit:
+                    break
+        if not progressed:
+            break
+    return selected
+
+
+def write_json(path: Path, payload: Dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def run_artifact_generation(
+    out_dir: Path,
+    generated_dir: Path,
+    records: Sequence[Dict[str, object]],
+    binary: Path,
+    run_gpu: bool,
+    params: str,
+) -> Dict[str, object]:
+    log_dir = out_dir / "artifact_generation_logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    results: List[Dict[str, object]] = []
+    cpu_artifacts = 0
+    gpu_artifacts = 0
+    failed = 0
+    gpu_unavailable = False
+
+    for record in records:
+        cid = str(record["id"])
+        shape = shape_tuple(record)
+        if shape is None:
+            results.append({"case_id": cid, "status": "fail", "error": "missing shape"})
+            failed += 1
+            continue
+        rows, cols = shape
+        score_path = resolve_score_matrix_path(generated_dir, record)
+        cmd = [
+            str(binary),
+            "--validation-artifacts",
+            "--validation-output",
+            str(out_dir),
+            "--validation-score-matrix",
+            str(score_path),
+            "--validation-case-id",
+            cid,
+            "--validation-dataset",
+            str(record.get("dataset", "")),
+            "--validation-pattern",
+            str(record.get("pattern", "")),
+            "--validation-seed",
+            str(record.get("seed", 0)),
+            "--validation-gpu",
+            "1" if run_gpu else "0",
+            "--rows",
+            str(rows),
+            "--cols",
+            str(cols),
+            "--params",
+            params,
+        ]
+        proc = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        case_log = log_dir / f"{cid}.log"
+        case_log.write_text(
+            "command: " + " ".join(cmd) + "\n"
+            f"returncode: {proc.returncode}\n"
+            "--- stdout ---\n" + proc.stdout +
+            "--- stderr ---\n" + proc.stderr,
+            encoding="utf-8",
+        )
+
+        cpu_exists = expected_cpu_artifact(out_dir, cid).exists()
+        gpu_exists = expected_gpu_artifact(out_dir, cid).exists()
+        cpu_artifacts += int(cpu_exists)
+        gpu_artifacts += int(gpu_exists)
+
+        status = "pass" if proc.returncode == 0 else "fail"
+        if proc.returncode == 3 and run_gpu:
+            status = "blocked_missing_gpu"
+            gpu_unavailable = True
+        elif proc.returncode != 0:
+            failed += 1
+        results.append(
+            {
+                "case_id": cid,
+                "status": status,
+                "returncode": proc.returncode,
+                "log": str(case_log),
+                "cpu_artifact": str(expected_cpu_artifact(out_dir, cid)) if cpu_exists else None,
+                "gpu_artifact": str(expected_gpu_artifact(out_dir, cid)) if gpu_exists else None,
+            }
+        )
+        if gpu_unavailable:
+            break
+
+    if failed:
+        status = "fail"
+    elif gpu_unavailable:
+        status = "blocked_missing_gpu"
+    else:
+        status = "pass"
+    return {
+        "status": status,
+        "run_gpu": run_gpu,
+        "cases_requested": len(records),
+        "cases_attempted": len(results),
+        "cpu_artifacts": cpu_artifacts,
+        "gpu_artifacts": gpu_artifacts,
+        "failed": failed,
+        "logs_dir": str(log_dir),
+        "results": results,
+    }
+
+
+def compare_available_artifacts(out_dir: Path, manifest_records: Sequence[Dict[str, object]]) -> Dict[str, object]:
     compared: List[Dict[str, object]] = []
     missing_cpu = 0
     missing_gpu = 0
+    failed_compare = 0
+    compare_dir = out_dir / "comparisons"
+    compare_dir.mkdir(parents=True, exist_ok=True)
 
     for record in manifest_records:
         cid = str(record["id"])
@@ -96,51 +259,69 @@ def compare_available_artifacts(out_dir: Path, manifest_records: List[Dict[str, 
         if not gpu_path.exists():
             missing_gpu += 1
             continue
-        shape = record.get("shape")
-        shape_tuple = tuple(shape) if isinstance(shape, list) and len(shape) == 2 else None
-        compared.append(
-            compare_cpu_gpu.compare_artifacts(
+        try:
+            report = compare_cpu_gpu.compare_artifacts(
                 cpu_path,
                 gpu_path,
-                shape_tuple,  # type: ignore[arg-type]
+                shape_tuple(record),
                 metadata_for(cpu_path),
                 metadata_for(gpu_path),
                 compare_cpu_gpu.DEFAULT_ABS_TOL,
                 compare_cpu_gpu.DEFAULT_REL_TOL,
             )
-        )
+        except Exception as exc:  # noqa: BLE001 - report validation failures in JSON.
+            failed_compare += 1
+            report = {
+                "cpu_artifact": str(cpu_path),
+                "gpu_artifact": str(gpu_path),
+                "metrics": {"status": "fail"},
+                "error": str(exc),
+            }
+        write_json(compare_dir / f"{cid}.json", report)
+        compared.append(report)
 
     if compared:
-        failed = sum(1 for item in compared if item["metrics"]["status"] != "pass")
-        return {
-            "status": "pass" if failed == 0 else "fail",
+        failed = failed_compare + sum(1 for item in compared if item["metrics"]["status"] != "pass")
+        if failed:
+            status = "fail"
+        elif missing_cpu or missing_gpu:
+            status = "fail_missing_artifacts"
+        else:
+            status = "pass"
+        summary = {
+            "status": status,
             "compared": len(compared),
             "failed": failed,
             "missing_cpu_artifacts": missing_cpu,
             "missing_gpu_artifacts": missing_gpu,
+            "reports_dir": str(compare_dir),
             "reports": compared,
         }
+        write_json(out_dir / "artifact_compare_summary.json", summary)
+        return summary
 
     if missing_cpu:
-        return {
-            "status": "blocked_missing_cpu_dump",
+        summary = {
+            "status": "blocked_missing_cpu_artifact",
             "compared": 0,
             "missing_cpu_artifacts": missing_cpu,
             "missing_gpu_artifacts": missing_gpu,
-            "note": STABLE_CPU_DUMP_NOTE,
         }
+        write_json(out_dir / "artifact_compare_summary.json", summary)
+        return summary
 
-    return {
-        "status": "blocked_missing_gpu_dump",
+    summary = {
+        "status": "blocked_missing_gpu_artifact" if missing_gpu else "skipped_no_artifacts",
         "compared": 0,
         "missing_cpu_artifacts": missing_cpu,
         "missing_gpu_artifacts": missing_gpu,
-        "note": STABLE_GPU_DUMP_NOTE,
     }
+    write_json(out_dir / "artifact_compare_summary.json", summary)
+    return summary
 
 
 def parse_args() -> argparse.Namespace:
-    default_out = REPO_ROOT / "validation" / "benchmarks" / "results" / ("v10_1_" + timestamp())
+    default_out = REPO_ROOT / "validation" / "benchmarks" / "results" / ("v10_2_" + timestamp())
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", default="SYNTH-SMOKE", choices=("SYNTH-SMOKE", "SYNTH-REGRESSION"))
     parser.add_argument("--out", type=Path, default=default_out, help="validation run output directory")
@@ -148,6 +329,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--require-gpu", action="store_true", help="fail if GPU execution was requested but no GPU is present")
     parser.add_argument("--skip-gpu", action="store_true", help="do not inspect or run GPU paths")
     parser.add_argument("--manifest", type=Path, help="manifest path to write for generated synthetic cases")
+    parser.add_argument("--params", default="A", choices=("A", "B", "C"), help="FwBw parameter set for artifact generation")
+    parser.add_argument(
+        "--artifact-limit",
+        type=int,
+        default=None,
+        help=f"limit cases used for artifact generation/comparison; SYNTH-REGRESSION defaults to {DEFAULT_REGRESSION_ARTIFACT_LIMIT}",
+    )
     return parser.parse_args()
 
 
@@ -155,6 +343,9 @@ def main() -> int:
     args = parse_args()
     if args.require_gpu and args.skip_gpu:
         print("--require-gpu conflicts with --skip-gpu", file=sys.stderr)
+        return 2
+    if args.artifact_limit is not None and args.artifact_limit <= 0:
+        print("--artifact-limit must be positive when provided", file=sys.stderr)
         return 2
 
     out_dir = args.out.resolve()
@@ -165,13 +356,14 @@ def main() -> int:
 
     generator_result = generate_synthetic_matrices.generate(args.dataset, generated_dir, manifest_path)
     manifest_records = load_manifest(manifest_path)
+    artifact_records = select_artifact_records(args.dataset, manifest_records, args.artifact_limit)
     compare_self_test = compare_cpu_gpu.self_test()
 
     bin_status = binary_status(args.binary)
     gpu_probe = {"status": "skipped_by_request"} if args.skip_gpu else nvidia_smi_status()
     if args.require_gpu and gpu_probe.get("status") != "available":
         summary = {
-            "phase": "V10.1",
+            "phase": "V10.2",
             "status": "blocked_missing_gpu",
             "dataset": args.dataset,
             "out_dir": str(out_dir),
@@ -185,38 +377,131 @@ def main() -> int:
         print(f"validation status=blocked_missing_gpu summary={summary_path}")
         return 3
 
-    cpu_reference = {
-        "status": "blocked_missing_cpu_dump",
-        "note": STABLE_CPU_DUMP_NOTE,
-    }
-    if args.skip_gpu:
-        gpu_status = {
-            "status": "skipped_by_request",
-            "note": "GPU execution was skipped by --skip-gpu.",
+    artifact_generation: Dict[str, object]
+    artifact_compare: Dict[str, object]
+    cpu_reference: Dict[str, object]
+    if bin_status["status"] != "available":
+        artifact_generation = {
+            "status": "skipped_missing_binary" if args.skip_gpu else "blocked_missing_binary",
+            "cases_requested": len(artifact_records),
+            "note": "Pass --binary /path/to/fwbw_gpu_baseline_test to generate stable V10.2 artifacts.",
         }
-    else:
-        gpu_status = {
-            "status": "blocked_missing_gpu_dump",
-            "note": STABLE_GPU_DUMP_NOTE,
-            "gpu_probe": gpu_probe,
-        }
-
-    artifact_compare = compare_available_artifacts(out_dir, manifest_records)
-    if args.skip_gpu and artifact_compare["status"] == "blocked_missing_cpu_dump":
+        cpu_reference = {"status": artifact_generation["status"]}
+        gpu_status = {"status": "skipped_by_request" if args.skip_gpu else "blocked_missing_binary", "gpu_probe": gpu_probe}
         artifact_compare = {
-            **artifact_compare,
-            "gpu_status": "skipped_by_request",
+            "status": "skipped_missing_binary" if args.skip_gpu else "blocked_missing_binary",
+            "compared": 0,
+            "missing_cpu_artifacts": len(artifact_records),
+            "missing_gpu_artifacts": 0 if args.skip_gpu else len(artifact_records),
         }
+        write_json(out_dir / "artifact_compare_summary.json", artifact_compare)
+    else:
+        gpu_available = gpu_probe.get("status") == "available"
+        run_gpu_artifacts = (not args.skip_gpu) and gpu_available
+        artifact_generation = run_artifact_generation(
+            out_dir,
+            generated_dir,
+            artifact_records,
+            Path(str(bin_status["path"])),
+            run_gpu_artifacts,
+            args.params,
+        )
+        cpu_reference = {
+            "status": "pass" if artifact_generation.get("cpu_artifacts", 0) == len(artifact_records) else "incomplete",
+            "artifacts": artifact_generation.get("cpu_artifacts", 0),
+        }
+        if args.skip_gpu:
+            gpu_status = {
+                "status": "skipped_by_request",
+                "note": "GPU execution was skipped by --skip-gpu.",
+            }
+            artifact_compare = {
+                "status": "skipped_gpu_by_request",
+                "compared": 0,
+                "cpu_artifacts": artifact_generation.get("cpu_artifacts", 0),
+                "gpu_artifacts": 0,
+            }
+            write_json(out_dir / "artifact_compare_summary.json", artifact_compare)
+        elif not gpu_available:
+            gpu_status = {
+                "status": "blocked_missing_gpu",
+                "gpu_probe": gpu_probe,
+            }
+            artifact_compare = {
+                "status": "blocked_missing_gpu",
+                "compared": 0,
+                "cpu_artifacts": artifact_generation.get("cpu_artifacts", 0),
+                "gpu_artifacts": 0,
+            }
+            write_json(out_dir / "artifact_compare_summary.json", artifact_compare)
+        elif artifact_generation["status"] == "blocked_missing_gpu":
+            gpu_status = {
+                "status": "blocked_missing_gpu",
+                "gpu_probe": gpu_probe,
+                "note": "The supplied binary did not produce GPU artifacts.",
+            }
+            artifact_compare = {
+                "status": "blocked_missing_gpu",
+                "compared": 0,
+                "cpu_artifacts": artifact_generation.get("cpu_artifacts", 0),
+                "gpu_artifacts": artifact_generation.get("gpu_artifacts", 0),
+            }
+            write_json(out_dir / "artifact_compare_summary.json", artifact_compare)
+        elif artifact_generation["status"] != "pass":
+            gpu_status = {"status": "not_evaluated", "gpu_probe": gpu_probe}
+            artifact_compare = {
+                "status": "skipped_artifact_generation_failed",
+                "compared": 0,
+            }
+            write_json(out_dir / "artifact_compare_summary.json", artifact_compare)
+        else:
+            gpu_status = {
+                "status": "pass",
+                "gpu_probe": gpu_probe,
+                "artifacts": artifact_generation.get("gpu_artifacts", 0),
+            }
+            artifact_compare = compare_available_artifacts(out_dir, artifact_records)
+
+    if artifact_compare["status"] == "pass":
+        overall_status = "pass"
+        exit_code = 0
+    elif artifact_compare["status"] == "skipped_gpu_by_request" and artifact_generation.get("status") == "pass":
+        overall_status = "pass_with_gpu_skipped"
+        exit_code = 0
+    elif artifact_compare["status"] == "skipped_missing_binary":
+        overall_status = "skipped_missing_binary"
+        exit_code = 0
+    elif str(artifact_compare["status"]).startswith("blocked"):
+        overall_status = str(artifact_compare["status"])
+        exit_code = 3
+    elif artifact_generation.get("status") == "fail":
+        overall_status = "fail_artifact_generation"
+        exit_code = 1
+    else:
+        overall_status = "fail_artifact_compare"
+        exit_code = 1
 
     summary = {
-        "phase": "V10.1",
-        "status": "pass_with_blocked_artifact_dumps",
+        "phase": "V10.2",
+        "status": overall_status,
         "dataset": args.dataset,
         "out_dir": str(out_dir),
         "manifest": str(manifest_path),
+        "artifact_cases": {
+            "selected": len(artifact_records),
+            "manifest_total": len(manifest_records),
+            "default_regression_limit": DEFAULT_REGRESSION_ARTIFACT_LIMIT,
+            "case_ids": [str(record["id"]) for record in artifact_records],
+        },
+        "developer_benchmark_dataset": {
+            "SYNTH-SMOKE": "20 deterministic generated cases covering all synthetic patterns with shapes 4x4, 8x8, 16x16, 17x33, and 32x32 using seeds 1 and 42.",
+            "SYNTH-REGRESSION": f"300 deterministic generated cases from all patterns, seeds, and shapes; V10.2 artifact comparison defaults to a {DEFAULT_REGRESSION_ARTIFACT_LIMIT}-case round-robin subset unless --artifact-limit overrides it.",
+            "external_downloads": "none",
+        },
         "generator": {"status": "pass", **generator_result},
         "compare_self_test": compare_self_test,
         "binary": bin_status,
+        "artifact_generation": artifact_generation,
         "cpu_reference": cpu_reference,
         "gpu": gpu_status,
         "artifact_compare": artifact_compare,
@@ -233,17 +518,19 @@ def main() -> int:
     summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(
         "validation status={status} dataset={dataset} cases={cases} "
-        "cpu_reference={cpu_status} gpu={gpu_status} compare={compare_status} summary={summary}".format(
+        "artifact_cases={artifact_cases} cpu_reference={cpu_status} gpu={gpu_status} "
+        "compare={compare_status} summary={summary}".format(
             status=summary["status"],
             dataset=args.dataset,
             cases=generator_result["cases"],
+            artifact_cases=len(artifact_records),
             cpu_status=cpu_reference["status"],
             gpu_status=gpu_status["status"],
             compare_status=artifact_compare["status"],
             summary=summary_path,
         )
     )
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

@@ -52,6 +52,7 @@ validation/processed/synthetic/*
 validation/expected/cpu/*
 !validation/expected/cpu/README.md
 !validation/expected/cpu/.gitkeep
+validation/gpu/*
 validation/benchmarks/results/*
 !validation/benchmarks/results/README.md
 !validation/benchmarks/results/.gitkeep

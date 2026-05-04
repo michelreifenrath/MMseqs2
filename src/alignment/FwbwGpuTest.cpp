@@ -5,6 +5,7 @@
 #include "simd.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -21,6 +22,9 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#include <sys/stat.h>
+#include <sys/types.h>
 
 #ifdef HAVE_CUDA
 #include <cuda_runtime.h>
@@ -1423,6 +1427,434 @@ static void dumpCsv(const std::string& prefix, const std::string& name, const st
         }
         out << '\n';
     }
+}
+
+struct ValidationArtifactOptions {
+    std::string outputDir;
+    std::string scoreMatrixPath;
+    std::string caseId;
+    std::string dataset;
+    std::string pattern;
+    bool hasSeed = false;
+    uint32_t seed = 0;
+    bool runGpu = true;
+};
+
+static std::string pathJoin(const std::string& a, const std::string& b) {
+    if (a.empty()) {
+        return b;
+    }
+    if (a[a.size() - 1] == '/') {
+        return a + b;
+    }
+    return a + "/" + b;
+}
+
+static std::string baseName(const std::string& path) {
+    const std::string::size_type slash = path.find_last_of("/\\");
+    if (slash == std::string::npos) {
+        return path;
+    }
+    return path.substr(slash + 1);
+}
+
+static bool isSafeArtifactCaseId(const std::string& id) {
+    if (id.empty() || id == "." || id == "..") {
+        return false;
+    }
+    for (size_t i = 0; i < id.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(id[i]);
+        if (!(std::isalnum(c) || c == '_' || c == '-' || c == '.')) {
+            return false;
+        }
+    }
+    return id.find("..") == std::string::npos;
+}
+
+static bool makeDirIfNeeded(const std::string& path, std::string& error) {
+    if (path.empty()) {
+        error = "empty directory path";
+        return false;
+    }
+    struct stat st;
+    if (stat(path.c_str(), &st) == 0) {
+        if (S_ISDIR(st.st_mode)) {
+            return true;
+        }
+        error = path + " exists but is not a directory";
+        return false;
+    }
+    if (mkdir(path.c_str(), 0775) == 0) {
+        return true;
+    }
+    if (errno == EEXIST) {
+        return true;
+    }
+    error = "mkdir failed for " + path + ": " + std::strerror(errno);
+    return false;
+}
+
+static bool makeDirs(const std::string& path, std::string& error) {
+    if (path.empty()) {
+        error = "empty directory path";
+        return false;
+    }
+    std::string current;
+    size_t pos = 0;
+    if (path[0] == '/') {
+        current = "/";
+        pos = 1;
+    }
+    while (pos < path.size()) {
+        const size_t slash = path.find('/', pos);
+        const std::string part = path.substr(pos, slash == std::string::npos ? std::string::npos : slash - pos);
+        if (!part.empty()) {
+            current = current.empty() || current == "/" ? current + part : current + "/" + part;
+            if (!makeDirIfNeeded(current, error)) {
+                return false;
+            }
+        }
+        if (slash == std::string::npos) {
+            break;
+        }
+        pos = slash + 1;
+    }
+    return true;
+}
+
+static bool readFloat32LittleMatrix(const std::string& path, uint64_t expectedCells, std::vector<float>& values, std::string& error) {
+    values.clear();
+    if (expectedCells > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(float))) {
+        error = "matrix is too large for this host";
+        return false;
+    }
+    std::ifstream in(path.c_str(), std::ios::binary);
+    if (!in) {
+        error = "cannot open score matrix " + path;
+        return false;
+    }
+    in.seekg(0, std::ios::end);
+    const std::streamoff end = in.tellg();
+    if (end < 0) {
+        error = "cannot determine score matrix size for " + path;
+        return false;
+    }
+    const uint64_t byteCount = static_cast<uint64_t>(end);
+    const uint64_t expectedBytes = expectedCells * static_cast<uint64_t>(sizeof(float));
+    if (byteCount != expectedBytes) {
+        std::ostringstream msg;
+        msg << "score matrix byte size mismatch: got " << byteCount << " expected " << expectedBytes;
+        error = msg.str();
+        return false;
+    }
+    in.seekg(0, std::ios::beg);
+    std::vector<unsigned char> bytes(static_cast<size_t>(byteCount), 0);
+    if (!bytes.empty()) {
+        in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        if (!in) {
+            error = "failed to read score matrix " + path;
+            return false;
+        }
+    }
+    values.assign(static_cast<size_t>(expectedCells), 0.0f);
+    for (uint64_t i = 0; i < expectedCells; ++i) {
+        const size_t off = static_cast<size_t>(i * 4);
+        const uint32_t bits =
+            static_cast<uint32_t>(bytes[off]) |
+            (static_cast<uint32_t>(bytes[off + 1]) << 8) |
+            (static_cast<uint32_t>(bytes[off + 2]) << 16) |
+            (static_cast<uint32_t>(bytes[off + 3]) << 24);
+        float value = 0.0f;
+        std::memcpy(&value, &bits, sizeof(value));
+        values[static_cast<size_t>(i)] = value;
+    }
+    return true;
+}
+
+static bool writeFloat32LittleMatrix(const std::string& path, const std::vector<float>& values, std::string& error) {
+    std::ofstream out(path.c_str(), std::ios::binary);
+    if (!out) {
+        error = "cannot open artifact for writing " + path;
+        return false;
+    }
+    unsigned char bytes[4];
+    for (size_t i = 0; i < values.size(); ++i) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &values[i], sizeof(bits));
+        bytes[0] = static_cast<unsigned char>(bits & 0xffu);
+        bytes[1] = static_cast<unsigned char>((bits >> 8) & 0xffu);
+        bytes[2] = static_cast<unsigned char>((bits >> 16) & 0xffu);
+        bytes[3] = static_cast<unsigned char>((bits >> 24) & 0xffu);
+        out.write(reinterpret_cast<const char*>(bytes), sizeof(bytes));
+        if (!out) {
+            error = "failed while writing artifact " + path;
+            return false;
+        }
+    }
+    return true;
+}
+
+static std::string validationJsonEscape(const std::string& value) {
+    std::ostringstream out;
+    for (size_t i = 0; i < value.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(value[i]);
+        switch (c) {
+            case '\\': out << "\\\\"; break;
+            case '"': out << "\\\""; break;
+            case '\b': out << "\\b"; break;
+            case '\f': out << "\\f"; break;
+            case '\n': out << "\\n"; break;
+            case '\r': out << "\\r"; break;
+            case '\t': out << "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    out << "\\u" << std::hex << std::setw(4) << std::setfill('0') << static_cast<int>(c)
+                        << std::dec << std::setfill(' ');
+                } else {
+                    out << static_cast<char>(c);
+                }
+                break;
+        }
+    }
+    return out.str();
+}
+
+static bool writeValidationMetadata(
+    const std::string& path,
+    const ValidationArtifactOptions& options,
+    const std::string& role,
+    int rows,
+    int cols,
+    const std::string& paramsName,
+    const FwbwGpuParams& params,
+    float maxP,
+    const FwbwGpuResult* gpuResult,
+    FwbwGpuStatus wrapperStatus,
+    std::string& error
+) {
+    std::ofstream out(path.c_str());
+    if (!out) {
+        error = "cannot open metadata for writing " + path;
+        return false;
+    }
+#ifdef HAVE_CUDA
+    const int cudaCompiled = 1;
+#else
+    const int cudaCompiled = 0;
+#endif
+    out << std::setprecision(9);
+    out << "{\n";
+    out << "  \"artifact\": \"posterior_probability_matrix\",\n";
+    out << "  \"byte_order\": \"little\",\n";
+    out << "  \"build\": {\n";
+    out << "    \"binary\": \"fwbw_gpu_baseline_test\",\n";
+    out << "    \"cuda_compiled\": " << cudaCompiled << ",\n";
+    out << "    \"simd_float_width\": " << VECSIZE_FLOAT << "\n";
+    out << "  },\n";
+    out << "  \"case_id\": \"" << validationJsonEscape(options.caseId) << "\",\n";
+    out << "  \"cols\": " << cols << ",\n";
+    out << "  \"command\": {\n";
+    out << "    \"mode\": \"validation_artifacts\",\n";
+    out << "    \"params\": \"" << validationJsonEscape(paramsName) << "\",\n";
+    out << "    \"run_gpu\": " << (options.runGpu ? "true" : "false") << "\n";
+    out << "  },\n";
+    out << "  \"dataset\": \"" << validationJsonEscape(options.dataset) << "\",\n";
+    out << "  \"dtype\": \"float32\",\n";
+    out << "  \"generator\": {\n";
+    out << "    \"pattern\": \"" << validationJsonEscape(options.pattern) << "\",\n";
+    if (options.hasSeed) {
+        out << "    \"seed\": " << options.seed << ",\n";
+    }
+    out << "    \"source_score_file_name\": \"" << validationJsonEscape(baseName(options.scoreMatrixPath)) << "\"\n";
+    out << "  },\n";
+    out << "  \"id\": \"" << validationJsonEscape(options.caseId) << "\",\n";
+    out << "  \"layout\": \"row_major\",\n";
+    out << "  \"maxP\": " << maxP << ",\n";
+    out << "  \"params\": {\n";
+    out << "    \"backtrace_mode\": " << params.backtraceMode << ",\n";
+    out << "    \"block_length\": " << params.blockLength << ",\n";
+    out << "    \"gap_extend\": " << params.gapExtend << ",\n";
+    out << "    \"gap_open\": " << params.gapOpen << ",\n";
+    out << "    \"mact\": " << params.mact << ",\n";
+    out << "    \"name\": \"" << validationJsonEscape(paramsName) << "\",\n";
+    out << "    \"temperature\": " << params.temperature << "\n";
+    out << "  },\n";
+    out << "  \"phase\": \"V10.2\",\n";
+    out << "  \"role\": \"" << validationJsonEscape(role) << "\",\n";
+    out << "  \"rows\": " << rows << ",\n";
+    out << "  \"runtime\": {\n";
+    out << "    \"wrapper_status\": " << static_cast<int>(wrapperStatus) << ",\n";
+    out << "    \"wrapper_status_name\": \"" << validationJsonEscape(fwbwGpuStatusMessage(wrapperStatus)) << "\"";
+    if (gpuResult != nullptr) {
+        out << ",\n";
+        out << "    \"result_status\": " << gpuResult->status << ",\n";
+        out << "    \"sumExp\": " << gpuResult->sumExp << ",\n";
+        out << "    \"maxZm\": " << gpuResult->maxZm;
+    }
+    out << "\n";
+    out << "  },\n";
+    out << "  \"shape\": {\n";
+    out << "    \"cols\": " << cols << ",\n";
+    out << "    \"rows\": " << rows << "\n";
+    out << "  }\n";
+    out << "}\n";
+    if (!out) {
+        error = "failed while writing metadata " + path;
+        return false;
+    }
+    return true;
+}
+
+static bool writeValidationArtifact(
+    const std::string& outputDir,
+    const std::string& roleDir,
+    const ValidationArtifactOptions& options,
+    const std::vector<float>& posterior,
+    int rows,
+    int cols,
+    const std::string& paramsName,
+    const FwbwGpuParams& params,
+    float maxP,
+    const FwbwGpuResult* gpuResult,
+    FwbwGpuStatus wrapperStatus,
+    std::string& artifactPath,
+    std::string& error
+) {
+    const std::string caseDir = pathJoin(pathJoin(outputDir, roleDir), options.caseId);
+    if (!makeDirs(caseDir, error)) {
+        return false;
+    }
+    artifactPath = pathJoin(caseDir, "posterior.float32.bin");
+    if (!writeFloat32LittleMatrix(artifactPath, posterior, error)) {
+        return false;
+    }
+    const std::string metadataPath = pathJoin(caseDir, "metadata.json");
+    const std::string role = roleDir == "expected/cpu" ? "cpu" : "gpu";
+    return writeValidationMetadata(
+        metadataPath,
+        options,
+        role,
+        rows,
+        cols,
+        paramsName,
+        params,
+        maxP,
+        gpuResult,
+        wrapperStatus,
+        error
+    );
+}
+
+static bool parseValidationBool(const char* value, bool& out) {
+    if (std::strcmp(value, "1") == 0 ||
+        std::strcmp(value, "true") == 0 ||
+        std::strcmp(value, "on") == 0 ||
+        std::strcmp(value, "yes") == 0) {
+        out = true;
+        return true;
+    }
+    if (std::strcmp(value, "0") == 0 ||
+        std::strcmp(value, "false") == 0 ||
+        std::strcmp(value, "off") == 0 ||
+        std::strcmp(value, "no") == 0) {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+static int runValidationArtifactCase(
+    int rows,
+    int cols,
+    const std::string& paramsName,
+    const ValidationArtifactOptions& options
+) {
+    if (rows <= 0 || cols <= 0 || options.outputDir.empty() ||
+        options.scoreMatrixPath.empty() || !isSafeArtifactCaseId(options.caseId)) {
+        std::fprintf(stderr, "validation-artifacts invalid input rows=%d cols=%d case_id=%s output=%s score=%s\n",
+                     rows, cols, options.caseId.c_str(), options.outputDir.c_str(), options.scoreMatrixPath.c_str());
+        return 2;
+    }
+    const uint64_t cells = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols);
+    if (cells == 0 || cells > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        std::fprintf(stderr, "validation-artifacts invalid cell count rows=%d cols=%d\n", rows, cols);
+        return 2;
+    }
+
+    std::string error;
+    std::vector<float> raw;
+    if (!readFloat32LittleMatrix(options.scoreMatrixPath, cells, raw, error)) {
+        std::fprintf(stderr, "validation-artifacts read failed case=%s error=%s\n", options.caseId.c_str(), error.c_str());
+        return 2;
+    }
+
+    const ParamsCase pc = makeParams(paramsName);
+    std::vector<float> scaled(raw.size(), 0.0f);
+    for (size_t i = 0; i < raw.size(); ++i) {
+        scaled[i] = raw[i] / pc.params.temperature;
+    }
+
+    const CpuOutput cpu = runCpuReference(raw, rows, cols, pc.params);
+    std::string cpuArtifact;
+    if (!writeValidationArtifact(
+            options.outputDir,
+            "expected/cpu",
+            options,
+            cpu.prob,
+            rows,
+            cols,
+            paramsName,
+            pc.params,
+            cpu.maxP,
+            nullptr,
+            FwbwGpuStatus::Ok,
+            cpuArtifact,
+            error)) {
+        std::fprintf(stderr, "validation-artifacts CPU write failed case=%s error=%s\n", options.caseId.c_str(), error.c_str());
+        return 2;
+    }
+
+    if (!options.runGpu) {
+        std::printf("validation-artifacts case=%s cpu=pass gpu=skipped artifact_cpu=%s\n",
+                    options.caseId.c_str(), cpuArtifact.c_str());
+        return 0;
+    }
+
+    const GpuOutput gpu = runGpuBaseline(scaled, rows, cols, pc.params);
+    if (gpu.status != FwbwGpuStatus::Ok ||
+        gpu.result.status != static_cast<int32_t>(FwbwGpuStatus::Ok)) {
+        std::fprintf(stderr,
+                     "validation-artifacts GPU unavailable_or_failed case=%s status=%d(%s) resultStatus=%d cpu_artifact=%s\n",
+                     options.caseId.c_str(),
+                     static_cast<int>(gpu.status),
+                     fwbwGpuStatusMessage(gpu.status),
+                     gpu.result.status,
+                     cpuArtifact.c_str());
+        return gpu.status == FwbwGpuStatus::CudaUnavailable ? 3 : 1;
+    }
+
+    std::string gpuArtifact;
+    if (!writeValidationArtifact(
+            options.outputDir,
+            "gpu",
+            options,
+            gpu.prob,
+            rows,
+            cols,
+            paramsName,
+            pc.params,
+            gpu.result.maxP,
+            &gpu.result,
+            gpu.status,
+            gpuArtifact,
+            error)) {
+        std::fprintf(stderr, "validation-artifacts GPU write failed case=%s error=%s\n", options.caseId.c_str(), error.c_str());
+        return 2;
+    }
+
+    std::printf("validation-artifacts case=%s cpu=pass gpu=pass artifact_cpu=%s artifact_gpu=%s\n",
+                options.caseId.c_str(), cpuArtifact.c_str(), gpuArtifact.c_str());
+    return 0;
 }
 
 static bool runCase(int rows, int cols, const std::string& scoreKind, const std::string& paramName, uint32_t seed, const std::string& dumpPrefix) {
@@ -7834,6 +8266,8 @@ int main(int argc, char** argv) {
     std::string params = "A";
     std::string dump;
     uint32_t seed = 42;
+    bool validationArtifactsOnly = false;
+    ValidationArtifactOptions validationArtifacts;
     bool all = false;
     bool mini = false;
     bool apiNegativeOnly = false;
@@ -7928,6 +8362,29 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--gpu-mac-trace") == 0) { gpuMacTraceOnly = true; }
         else if (std::strcmp(argv[i], "--benchmark") == 0) { benchmarkOnly = true; }
         else if (std::strcmp(argv[i], "--benchmark-v7") == 0) { benchmarkV7Only = true; }
+        else if (std::strcmp(argv[i], "--validation-artifacts") == 0 ||
+                 std::strcmp(argv[i], "--validation-artifact-dumps") == 0) { validationArtifactsOnly = true; }
+        else if (std::strcmp(argv[i], "--validation-output") == 0 ||
+                 std::strcmp(argv[i], "--validation-out") == 0) { validationArtifacts.outputDir = argValue(i, argc, argv); }
+        else if (std::strcmp(argv[i], "--validation-score-matrix") == 0 ||
+                 std::strcmp(argv[i], "--validation-score") == 0) { validationArtifacts.scoreMatrixPath = argValue(i, argc, argv); }
+        else if (std::strcmp(argv[i], "--validation-case-id") == 0 ||
+                 std::strcmp(argv[i], "--case-id") == 0) { validationArtifacts.caseId = argValue(i, argc, argv); }
+        else if (std::strcmp(argv[i], "--validation-dataset") == 0) { validationArtifacts.dataset = argValue(i, argc, argv); }
+        else if (std::strcmp(argv[i], "--validation-pattern") == 0) { validationArtifacts.pattern = argValue(i, argc, argv); }
+        else if (std::strcmp(argv[i], "--validation-seed") == 0) {
+            validationArtifacts.seed = static_cast<uint32_t>(std::strtoul(argValue(i, argc, argv), nullptr, 10));
+            validationArtifacts.hasSeed = true;
+        }
+        else if (std::strcmp(argv[i], "--validation-gpu") == 0) {
+            const char* value = argValue(i, argc, argv);
+            if (!parseValidationBool(value, validationArtifacts.runGpu)) {
+                std::fprintf(stderr, "invalid --validation-gpu value: %s\n", value);
+                return 2;
+            }
+        }
+        else if (std::strcmp(argv[i], "--validation-cpu-only") == 0 ||
+                 std::strcmp(argv[i], "--validation-no-gpu") == 0) { validationArtifacts.runGpu = false; }
         else if (std::strcmp(argv[i], "--benchmark-json") == 0 ||
                  std::strcmp(argv[i], "--benchmark-jsonl") == 0) {
             benchmarkV7Only = true;
@@ -8004,12 +8461,26 @@ int main(int argc, char** argv) {
         }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--device-selection-v9|--gpu-devices-v9|--candidate-sharding-v9|--gpu-sharding-v9|--db-residency-v9|--database-residency-v9|--db-chunking-v9|--pipeline-cli|--pipeline-entry|--integration-config|--pipeline-result-merge|--result-merge-v83|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--device-selection-v9|--gpu-devices-v9|--candidate-sharding-v9|--gpu-sharding-v9|--db-residency-v9|--database-residency-v9|--db-chunking-v9|--pipeline-cli|--pipeline-entry|--integration-config|--pipeline-result-merge|--result-merge-v83|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--validation-artifacts --validation-output DIR --validation-score-matrix PATH --validation-case-id ID --rows N --cols N [--validation-dataset NAME] [--validation-pattern NAME] [--validation-seed N] [--validation-gpu 0|1] [--params A|B|C]|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
             return 2;
         }
+    }
+
+    if (validationArtifactsOnly) {
+        if (!validationArtifacts.hasSeed) {
+            validationArtifacts.seed = seed;
+            validationArtifacts.hasSeed = true;
+        }
+        if (validationArtifacts.dataset.empty()) {
+            validationArtifacts.dataset = "unknown";
+        }
+        if (validationArtifacts.pattern.empty()) {
+            validationArtifacts.pattern = "unknown";
+        }
+        return runValidationArtifactCase(rows, cols, params, validationArtifacts);
     }
 
     bool ok = true;
