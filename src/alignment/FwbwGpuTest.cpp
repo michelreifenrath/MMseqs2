@@ -9,12 +9,16 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
+#include <iostream>
 #include <limits>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -84,6 +88,67 @@ struct MatrixStats {
     int infCount = 0;
     int argmaxI = 0;
     int argmaxJ = 0;
+};
+
+struct V7BenchmarkConfig {
+    int repeats = 7;
+    int warmup = 2;
+    int pairCount = 6;
+    int rows = 0;
+    int cols = 0;
+    bool explicitRows = false;
+    bool explicitCols = false;
+    uint32_t seed = 42;
+    std::string lengthBucket = "tiny";
+    std::string scoreMode = "diagonal";
+    std::string paramsName = "A";
+    std::string mode = "full";
+    std::string layout = "dense";
+    bool backtrace = false;
+    std::string format = "jsonl";
+    std::string outputPath;
+};
+
+struct V7BenchmarkPairData {
+    FwbwGpuPair pair;
+    int rows = 0;
+    int cols = 0;
+    uint64_t cells = 0;
+    std::vector<float> raw;
+    std::vector<float> scaled;
+    FwbwGpuDiagonalBand band;
+    FwbwGpuDiagonalBandInfo bandInfo;
+};
+
+struct V7BenchmarkRecord {
+    std::string phase;
+    std::string head;
+    std::string gpuName;
+    int pairCount = 0;
+    uint64_t cellCount = 0;
+    uint64_t activeCellCount = 0;
+    int warmup = 0;
+    int repeats = 0;
+    std::string metric;
+    double medianMs = std::numeric_limits<double>::quiet_NaN();
+    double p95Ms = std::numeric_limits<double>::quiet_NaN();
+    double minMs = std::numeric_limits<double>::quiet_NaN();
+    double maxMs = std::numeric_limits<double>::quiet_NaN();
+    double cpuMs = std::numeric_limits<double>::quiet_NaN();
+    double gpuMs = std::numeric_limits<double>::quiet_NaN();
+    double h2dMs = std::numeric_limits<double>::quiet_NaN();
+    double d2hMs = std::numeric_limits<double>::quiet_NaN();
+    int measured = 0;
+    int cpuMeasured = 0;
+    int gpuMeasured = 0;
+    int h2dMeasured = 0;
+    int d2hMeasured = 0;
+    std::string mode;
+    std::string scoreMode;
+    std::string lengthBucket;
+    std::string layout;
+    int backtrace = 0;
+    std::string notes;
 };
 
 struct RealProteinPair {
@@ -5062,6 +5127,603 @@ static bool runBenchmark(int repeats) {
     return ok;
 }
 
+static std::string trimString(const std::string& value) {
+    size_t begin = 0;
+    while (begin < value.size() && std::isspace(static_cast<unsigned char>(value[begin]))) {
+        ++begin;
+    }
+    size_t end = value.size();
+    while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1]))) {
+        --end;
+    }
+    return value.substr(begin, end - begin);
+}
+
+static std::string readCommandFirstLine(const char* command) {
+    std::string line;
+#if defined(_WIN32)
+    (void)command;
+#else
+    FILE* pipe = popen(command, "r");
+    if (pipe == nullptr) {
+        return "";
+    }
+    char buffer[128] = {};
+    if (fgets(buffer, sizeof(buffer), pipe) != nullptr) {
+        line = buffer;
+    }
+    pclose(pipe);
+#endif
+    return trimString(line);
+}
+
+static std::string currentGitHead() {
+    const std::string head = readCommandFirstLine("git rev-parse --short HEAD 2>/dev/null");
+    if (head.empty()) {
+        return "unknown";
+    }
+    const std::string trackedDirty = readCommandFirstLine("sh -c 'git diff --quiet --ignore-submodules -- . 2>/dev/null || echo dirty'");
+    const std::string stagedDirty = readCommandFirstLine("sh -c 'git diff --cached --quiet --ignore-submodules -- . 2>/dev/null || echo dirty'");
+    return (trackedDirty.empty() && stagedDirty.empty()) ? head : head + "-dirty";
+}
+
+static std::string currentGpuName() {
+#ifdef HAVE_CUDA
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        cudaGetLastError();
+        return "not_available";
+    }
+    cudaDeviceProp prop;
+    if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+        cudaGetLastError();
+        return "not_available";
+    }
+    return prop.name;
+#else
+    return "not_available";
+#endif
+}
+
+static bool isOneOf(const std::string& value, const char* a, const char* b, const char* c = nullptr) {
+    return value == a || value == b || (c != nullptr && value == c);
+}
+
+static void v7BucketLength(const V7BenchmarkConfig& config, int index, int& rows, int& cols) {
+    if (config.explicitRows || config.explicitCols) {
+        rows = config.explicitRows ? config.rows : 64;
+        cols = config.explicitCols ? config.cols : rows;
+        return;
+    }
+    static const int tiny[][2] = {
+        {8, 8}, {16, 24}, {32, 16}, {48, 32}, {64, 48}, {96, 64}
+    };
+    static const int small[][2] = {
+        {96, 96}, {128, 96}, {160, 128}, {192, 160}, {224, 192}, {256, 192}
+    };
+    static const int medium[][2] = {
+        {256, 256}, {288, 256}, {320, 256}, {320, 288}, {288, 320}, {320, 320}
+    };
+    const int (*table)[2] = tiny;
+    size_t count = sizeof(tiny) / sizeof(tiny[0]);
+    if (config.lengthBucket == "small") {
+        table = small;
+        count = sizeof(small) / sizeof(small[0]);
+    } else if (config.lengthBucket == "medium") {
+        table = medium;
+        count = sizeof(medium) / sizeof(medium[0]);
+    }
+    rows = table[static_cast<size_t>(index) % count][0];
+    cols = table[static_cast<size_t>(index) % count][1];
+}
+
+static FwbwGpuDiagonalBand makeV7BenchmarkBand(int rows, int cols, const FwbwGpuParams& params) {
+    const int radius = std::max(1, std::min(rows, cols) / 16);
+    FwbwGpuDiagonalBand band = makeDiagonalBand(FwbwGpuDiagonalBandMode::Single, 0, radius, -80.0f / params.temperature);
+    return band;
+}
+
+static bool buildV7BenchmarkData(
+    const V7BenchmarkConfig& config,
+    const FwbwGpuParams& params,
+    std::vector<V7BenchmarkPairData>& data,
+    std::vector<FwbwGpuPair>& pairs,
+    std::vector<float>& scaledFlat,
+    uint64_t& totalCells,
+    uint64_t& activeCells
+) {
+    data.clear();
+    pairs.clear();
+    scaledFlat.clear();
+    totalCells = 0;
+    activeCells = 0;
+    for (int i = 0; i < config.pairCount; ++i) {
+        int rows = 0;
+        int cols = 0;
+        v7BucketLength(config, i, rows, cols);
+        if (rows <= 0 || cols <= 0) {
+            std::fprintf(stderr, "benchmark-v7 invalid length rows=%d cols=%d\n", rows, cols);
+            return false;
+        }
+        const uint64_t cells = cellsFor(rows, cols);
+        V7BenchmarkPairData item;
+        item.rows = rows;
+        item.cols = cols;
+        item.cells = cells;
+        item.pair = makePair(static_cast<int32_t>(700 + i), rows, cols, totalCells, totalCells);
+        item.raw = makeScores(rows, cols, config.scoreMode, config.seed + static_cast<uint32_t>(i * 7919));
+        item.scaled.assign(item.raw.size(), 0.0f);
+        for (size_t j = 0; j < item.raw.size(); ++j) {
+            item.scaled[j] = item.raw[j] / params.temperature;
+            scaledFlat.push_back(item.scaled[j]);
+        }
+        item.band = makeV7BenchmarkBand(rows, cols, params);
+        const FwbwGpuStatus bandStatus = validateFwbwGpuDiagonalBand(rows, cols, item.band, &item.bandInfo);
+        if (bandStatus != FwbwGpuStatus::Ok) {
+            std::fprintf(stderr, "benchmark-v7 invalid band pair=%d status=%d(%s)\n",
+                         i, static_cast<int>(bandStatus), fwbwGpuStatusMessage(bandStatus));
+            return false;
+        }
+        activeCells += item.bandInfo.activeCells;
+        pairs.push_back(item.pair);
+        totalCells += cells;
+        data.push_back(item);
+    }
+    return true;
+}
+
+template <typename Func>
+static bool measureV7Metric(int warmup, int repeats, Func func, std::vector<double>& samples, volatile double& sink) {
+    samples.clear();
+    for (int i = 0; i < warmup; ++i) {
+        if (!func(sink)) {
+            return false;
+        }
+    }
+    for (int i = 0; i < repeats; ++i) {
+        const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        if (!func(sink)) {
+            return false;
+        }
+        const std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
+        samples.push_back(elapsedMs(start, end));
+    }
+    return true;
+}
+
+static V7BenchmarkRecord makeV7Record(
+    const V7BenchmarkConfig& config,
+    const std::string& head,
+    const std::string& gpuName,
+    const std::string& metric,
+    const std::vector<double>& samples,
+    uint64_t totalCells,
+    uint64_t activeCells,
+    bool isCpuMetric,
+    bool isGpuMetric,
+    const std::string& notes
+) {
+    V7BenchmarkRecord record;
+    record.phase = "V7.1";
+    record.head = head;
+    record.gpuName = gpuName;
+    record.pairCount = config.pairCount;
+    record.cellCount = totalCells;
+    record.activeCellCount = activeCells;
+    record.warmup = config.warmup;
+    record.repeats = config.repeats;
+    record.metric = metric;
+    record.mode = config.mode;
+    record.scoreMode = config.scoreMode;
+    record.lengthBucket = config.lengthBucket;
+    record.layout = config.layout;
+    record.backtrace = config.backtrace ? 1 : 0;
+    record.notes = notes;
+    if (!samples.empty()) {
+        record.measured = 1;
+        record.medianMs = percentile(samples, 0.50);
+        record.p95Ms = percentile(samples, 0.95);
+        record.minMs = *std::min_element(samples.begin(), samples.end());
+        record.maxMs = *std::max_element(samples.begin(), samples.end());
+        if (isCpuMetric) {
+            record.cpuMeasured = 1;
+            record.cpuMs = record.medianMs;
+        }
+        if (isGpuMetric) {
+            record.gpuMeasured = 1;
+            record.gpuMs = record.medianMs;
+        }
+    }
+    return record;
+}
+
+static V7BenchmarkRecord makeV7SkippedRecord(
+    const V7BenchmarkConfig& config,
+    const std::string& head,
+    const std::string& gpuName,
+    const std::string& metric,
+    uint64_t totalCells,
+    uint64_t activeCells,
+    const std::string& notes
+) {
+    std::vector<double> empty;
+    return makeV7Record(config, head, gpuName, metric, empty, totalCells, activeCells, false, false, notes);
+}
+
+static std::string jsonEscape(const std::string& value) {
+    std::ostringstream out;
+    for (size_t i = 0; i < value.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(value[i]);
+        switch (c) {
+            case '\\': out << "\\\\"; break;
+            case '"': out << "\\\""; break;
+            case '\n': out << "\\n"; break;
+            case '\r': out << "\\r"; break;
+            case '\t': out << "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    out << "\\u" << std::hex << std::setw(4) << std::setfill('0') << static_cast<int>(c)
+                        << std::dec << std::setfill(' ');
+                } else {
+                    out << value[i];
+                }
+                break;
+        }
+    }
+    return out.str();
+}
+
+static void writeJsonString(std::ostream& out, const char* key, const std::string& value, bool comma = true) {
+    out << '"' << key << "\":\"" << jsonEscape(value) << '"';
+    if (comma) {
+        out << ',';
+    }
+}
+
+static void writeJsonNullableDouble(std::ostream& out, const char* key, double value, bool comma = true) {
+    out << '"' << key << "\":";
+    if (std::isfinite(value)) {
+        out << std::fixed << std::setprecision(6) << value;
+    } else {
+        out << "null";
+    }
+    if (comma) {
+        out << ',';
+    }
+}
+
+static std::string tsvDouble(double value) {
+    if (!std::isfinite(value)) {
+        return "not_available";
+    }
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(6) << value;
+    return out.str();
+}
+
+static void writeV7JsonRecord(std::ostream& out, const V7BenchmarkRecord& record) {
+    out << '{';
+    writeJsonString(out, "phase", record.phase);
+    writeJsonString(out, "head", record.head);
+    writeJsonString(out, "gpuName", record.gpuName);
+    out << "\"pairCount\":" << record.pairCount << ',';
+    out << "\"cellCount\":" << static_cast<unsigned long long>(record.cellCount) << ',';
+    out << "\"activeCellCount\":" << static_cast<unsigned long long>(record.activeCellCount) << ',';
+    out << "\"warmup\":" << record.warmup << ',';
+    out << "\"repeats\":" << record.repeats << ',';
+    writeJsonString(out, "metric", record.metric);
+    writeJsonNullableDouble(out, "medianMs", record.medianMs);
+    writeJsonNullableDouble(out, "p95Ms", record.p95Ms);
+    writeJsonNullableDouble(out, "minMs", record.minMs);
+    writeJsonNullableDouble(out, "maxMs", record.maxMs);
+    writeJsonNullableDouble(out, "cpuMs", record.cpuMs);
+    writeJsonNullableDouble(out, "gpuMs", record.gpuMs);
+    writeJsonNullableDouble(out, "h2dMs", record.h2dMs);
+    writeJsonNullableDouble(out, "d2hMs", record.d2hMs);
+    out << "\"measured\":" << record.measured << ',';
+    out << "\"cpuMeasured\":" << record.cpuMeasured << ',';
+    out << "\"gpuMeasured\":" << record.gpuMeasured << ',';
+    out << "\"h2dMeasured\":" << record.h2dMeasured << ',';
+    out << "\"d2hMeasured\":" << record.d2hMeasured << ',';
+    writeJsonString(out, "mode", record.mode);
+    writeJsonString(out, "scoreMode", record.scoreMode);
+    writeJsonString(out, "lengthBucket", record.lengthBucket);
+    writeJsonString(out, "layout", record.layout);
+    out << "\"backtrace\":" << record.backtrace << ',';
+    writeJsonString(out, "notes", record.notes, false);
+    out << "}\n";
+}
+
+static void writeV7TsvHeader(std::ostream& out) {
+    out << "phase\thead\tgpuName\tpairCount\tcellCount\tactiveCellCount\twarmup\trepeats\tmetric\tmedianMs\tp95Ms\tminMs\tmaxMs\tcpuMs\tgpuMs\th2dMs\td2hMs\tmeasured\tcpuMeasured\tgpuMeasured\th2dMeasured\td2hMeasured\tmode\tscoreMode\tlengthBucket\tlayout\tbacktrace\tnotes\n";
+}
+
+static void writeV7TsvRecord(std::ostream& out, const V7BenchmarkRecord& record) {
+    out << record.phase << '\t'
+        << record.head << '\t'
+        << record.gpuName << '\t'
+        << record.pairCount << '\t'
+        << static_cast<unsigned long long>(record.cellCount) << '\t'
+        << static_cast<unsigned long long>(record.activeCellCount) << '\t'
+        << record.warmup << '\t'
+        << record.repeats << '\t'
+        << record.metric << '\t'
+        << tsvDouble(record.medianMs) << '\t'
+        << tsvDouble(record.p95Ms) << '\t'
+        << tsvDouble(record.minMs) << '\t'
+        << tsvDouble(record.maxMs) << '\t'
+        << tsvDouble(record.cpuMs) << '\t'
+        << tsvDouble(record.gpuMs) << '\t'
+        << tsvDouble(record.h2dMs) << '\t'
+        << tsvDouble(record.d2hMs) << '\t'
+        << record.measured << '\t'
+        << record.cpuMeasured << '\t'
+        << record.gpuMeasured << '\t'
+        << record.h2dMeasured << '\t'
+        << record.d2hMeasured << '\t'
+        << record.mode << '\t'
+        << record.scoreMode << '\t'
+        << record.lengthBucket << '\t'
+        << record.layout << '\t'
+        << record.backtrace << '\t'
+        << record.notes << '\n';
+}
+
+static void writeV7Record(std::ostream& out, const std::string& format, const V7BenchmarkRecord& record) {
+    if (format == "tsv") {
+        writeV7TsvRecord(out, record);
+    } else {
+        writeV7JsonRecord(out, record);
+    }
+}
+
+static bool runBenchmarkV7(const V7BenchmarkConfig& inputConfig) {
+    V7BenchmarkConfig config = inputConfig;
+    if (config.repeats <= 0) {
+        config.repeats = 7;
+    }
+    if (config.warmup < 0) {
+        config.warmup = 0;
+    }
+    if (config.pairCount <= 0) {
+        std::fprintf(stderr, "benchmark-v7 requires --benchmark-pairs > 0\n");
+        return false;
+    }
+    if (!isOneOf(config.lengthBucket, "tiny", "small", "medium")) {
+        std::fprintf(stderr, "benchmark-v7 unknown length bucket: %s\n", config.lengthBucket.c_str());
+        return false;
+    }
+    if (!isOneOf(config.mode, "full", "banded")) {
+        std::fprintf(stderr, "benchmark-v7 unknown mode: %s\n", config.mode.c_str());
+        return false;
+    }
+    if (!isOneOf(config.layout, "dense", "checkpointed")) {
+        std::fprintf(stderr, "benchmark-v7 unknown layout: %s\n", config.layout.c_str());
+        return false;
+    }
+    if (!isOneOf(config.format, "jsonl", "json", "tsv")) {
+        std::fprintf(stderr, "benchmark-v7 unknown format: %s\n", config.format.c_str());
+        return false;
+    }
+    if (config.format == "json") {
+        config.format = "jsonl";
+    }
+
+    ParamsCase pc = makeParams(config.paramsName);
+    std::vector<V7BenchmarkPairData> data;
+    std::vector<FwbwGpuPair> pairs;
+    std::vector<float> scaledFlat;
+    uint64_t totalCells = 0;
+    uint64_t activeCells = 0;
+    if (!buildV7BenchmarkData(config, pc.params, data, pairs, scaledFlat, totalCells, activeCells)) {
+        return false;
+    }
+
+    std::ofstream outFile;
+    std::ostream* out = &std::cout;
+    if (!config.outputPath.empty()) {
+        outFile.open(config.outputPath.c_str(), std::ios::out | std::ios::trunc);
+        if (!outFile) {
+            std::fprintf(stderr, "benchmark-v7 failed to open output: %s\n", config.outputPath.c_str());
+            return false;
+        }
+        out = &outFile;
+    }
+    if (config.format == "tsv") {
+        writeV7TsvHeader(*out);
+    }
+
+    const std::string head = currentGitHead();
+    const std::string gpuName = currentGpuName();
+    const bool gpuAvailable = isFwbwGpuAvailable();
+    const bool checkpointedRequested = config.layout == "checkpointed";
+    const std::string splitNote = "wrapper_ms_includes_alloc_h2d_kernel_d2h;h2d_d2h_device_split_not_available_without_refactor;no_speedup_claim";
+    bool ok = true;
+    volatile double sink = 0.0;
+    std::vector<double> samples;
+
+    if (config.mode == "banded") {
+        ok = measureV7Metric(config.warmup, config.repeats,
+            [&](volatile double& metricSink) -> bool {
+                for (size_t i = 0; i < data.size(); ++i) {
+                    FwbwGpuDiagonalBandInfo info;
+                    GpuOutput cpu = runCpuBandedSkippedReference(data[i].scaled, data[i].rows, data[i].cols, pc.params, data[i].band, &info);
+                    metricSink += cpu.result.maxP;
+                    if (cpu.status != FwbwGpuStatus::Ok ||
+                        cpu.result.status != static_cast<int32_t>(FwbwGpuStatus::Ok) ||
+                        info.activeCells != data[i].bandInfo.activeCells) {
+                        return false;
+                    }
+                }
+                return true;
+            },
+            samples,
+            sink
+        ) && ok;
+        writeV7Record(*out, config.format, makeV7Record(
+            config, head, gpuName, "cpu_banded_skipped_reference", samples, totalCells, activeCells, true, false,
+            "CPU V5.1b skipped-cell reference for explicit banded benchmark"
+        ));
+    } else {
+        ok = measureV7Metric(config.warmup, config.repeats,
+            [&](volatile double& metricSink) -> bool {
+                for (size_t i = 0; i < data.size(); ++i) {
+                    CpuOutput cpu = runCpuReference(data[i].raw, data[i].rows, data[i].cols, pc.params);
+                    metricSink += cpu.maxP;
+                }
+                return true;
+            },
+            samples,
+            sink
+        ) && ok;
+        writeV7Record(*out, config.format, makeV7Record(
+            config, head, gpuName, "cpu_reference", samples, totalCells, totalCells, true, false,
+            "CPU FwBw reference over generated score matrices"
+        ));
+    }
+
+    if (checkpointedRequested) {
+        writeV7Record(*out, config.format, makeV7SkippedRecord(
+            config, head, gpuName, "gpu_wrapper", totalCells, config.mode == "banded" ? activeCells : totalCells,
+            "checkpointed timing is parameterized but not implemented in existing V6.1 plan-only prototype"
+        ));
+    } else if (!gpuAvailable) {
+        writeV7Record(*out, config.format, makeV7SkippedRecord(
+            config, head, gpuName, "gpu_wrapper", totalCells, config.mode == "banded" ? activeCells : totalCells,
+            "cuda_unavailable; CPU-build-safe benchmark emitted CPU timing only"
+        ));
+    } else if (config.mode == "banded") {
+        ok = measureV7Metric(config.warmup, config.repeats,
+            [&](volatile double& metricSink) -> bool {
+                for (size_t i = 0; i < data.size(); ++i) {
+                    FwbwGpuDiagonalBandInfo info;
+                    GpuOutput gpu = runGpuBandedSkipped(data[i].scaled, data[i].rows, data[i].cols, pc.params, data[i].band, &info);
+                    metricSink += gpu.result.maxP;
+                    if (gpu.status != FwbwGpuStatus::Ok ||
+                        gpu.result.status != static_cast<int32_t>(FwbwGpuStatus::Ok) ||
+                        info.activeCells != data[i].bandInfo.activeCells) {
+                        return false;
+                    }
+                }
+                return true;
+            },
+            samples,
+            sink
+        ) && ok;
+        writeV7Record(*out, config.format, makeV7Record(
+            config, head, gpuName, "gpu_banded_skipped_wrapper", samples, totalCells, activeCells, false, true,
+            splitNote + ";explicit_V5.1b_banded_skipped_path"
+        ));
+    } else {
+        ok = measureV7Metric(config.warmup, config.repeats,
+            [&](volatile double& metricSink) -> bool {
+                for (size_t i = 0; i < data.size(); ++i) {
+                    GpuOutput gpu = runGpuBaseline(data[i].scaled, data[i].rows, data[i].cols, pc.params);
+                    metricSink += gpu.result.maxP;
+                    if (gpu.status != FwbwGpuStatus::Ok ||
+                        gpu.result.status != static_cast<int32_t>(FwbwGpuStatus::Ok)) {
+                        return false;
+                    }
+                }
+                return true;
+            },
+            samples,
+            sink
+        ) && ok;
+        writeV7Record(*out, config.format, makeV7Record(
+            config, head, gpuName, "gpu_single_wrapper", samples, totalCells, totalCells, false, true,
+            splitNote + ";serial_single_pair_wrapper_loop"
+        ));
+
+        FwbwGpuLimits limits = getDefaultFwbwGpuLimits();
+        ok = measureV7Metric(config.warmup, config.repeats,
+            [&](volatile double& metricSink) -> bool {
+                BatchOutput batch = runGpuBatch(
+                    pairs,
+                    scaledFlat,
+                    totalCells,
+                    pc.params,
+                    limits,
+                    makeExecutionConfig(FwbwGpuExecutionMode::Serial, true)
+                );
+                metricSink += batch.results.empty() ? 0.0 : batch.results[0].maxP;
+                return batch.status == FwbwGpuStatus::Ok;
+            },
+            samples,
+            sink
+        ) && ok;
+        writeV7Record(*out, config.format, makeV7Record(
+            config, head, gpuName, "gpu_batch_serial_wrapper", samples, totalCells, totalCells, false, true,
+            splitNote + ";explicit_serial_batch_wrapper"
+        ));
+    }
+
+    if (config.backtrace) {
+        if (checkpointedRequested) {
+            writeV7Record(*out, config.format, makeV7SkippedRecord(
+                config, head, gpuName, "gpu_mac_traceback_wrapper", totalCells, totalCells,
+                "backtrace requested but checkpointed layout has no existing timed traceback path"
+            ));
+        } else if (!gpuAvailable) {
+            writeV7Record(*out, config.format, makeV7SkippedRecord(
+                config, head, gpuName, "gpu_mac_traceback_wrapper", totalCells, totalCells,
+                "cuda_unavailable; backtrace timing skipped"
+            ));
+        } else {
+            const int traceRows = data.empty() ? 0 : std::min(data[0].rows, 64);
+            const int traceCols = data.empty() ? 0 : std::min(data[0].cols, 64);
+            std::vector<float> posterior(static_cast<size_t>(traceRows) * static_cast<size_t>(traceCols), 0.0f);
+            for (int i = 0; i < traceRows; ++i) {
+                for (int j = 0; j < traceCols; ++j) {
+                    posterior[static_cast<size_t>(i) * static_cast<size_t>(traceCols) + static_cast<size_t>(j)] =
+                        (std::abs(i - j) <= 1) ? 0.8f : 0.05f;
+                }
+            }
+            char cigar[256] = {};
+            ok = measureV7Metric(config.warmup, config.repeats,
+                [&](volatile double& metricSink) -> bool {
+                    FwbwGpuMacTracebackOutput trace;
+                    trace.cigar = cigar;
+                    trace.cigarCapacity = sizeof(cigar);
+                    const FwbwGpuStatus status = runFwbwGpuMacTracebackPrototype(
+                        makeGpuMacInput(posterior, traceRows, traceCols, traceCols, 0.5f, FwbwMacMode::Local),
+                        &trace
+                    );
+                    metricSink += trace.result.score;
+                    return status == FwbwGpuStatus::Ok &&
+                           trace.result.status == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+                           trace.cigarOverflow == 0;
+                },
+                samples,
+                sink
+            ) && ok;
+            writeV7Record(*out, config.format, makeV7Record(
+                config, head, gpuName, "gpu_mac_traceback_wrapper", samples,
+                static_cast<uint64_t>(traceRows) * static_cast<uint64_t>(traceCols),
+                static_cast<uint64_t>(traceRows) * static_cast<uint64_t>(traceCols),
+                false,
+                true,
+                splitNote + ";explicit_GPU_MAC_traceback_fixture_only"
+            ));
+        }
+    }
+
+    if (!config.outputPath.empty()) {
+        std::printf("benchmark-v7 output=%s format=%s sink=%.9g\n",
+                    config.outputPath.c_str(),
+                    config.format.c_str(),
+                    static_cast<double>(sink));
+    }
+    return ok;
+}
+
+static bool parseBenchmarkBool(const char* value) {
+    return std::strcmp(value, "1") == 0 ||
+           std::strcmp(value, "true") == 0 ||
+           std::strcmp(value, "on") == 0 ||
+           std::strcmp(value, "yes") == 0;
+}
+
 int main(int argc, char** argv) {
     int rows = 17;
     int cols = 33;
@@ -5090,6 +5752,12 @@ int main(int argc, char** argv) {
     bool gpuMacTraceOnly = false;
     bool benchmarkOnly = false;
     int benchmarkRepeats = 7;
+    bool benchmarkV7Only = false;
+    V7BenchmarkConfig benchmarkV7;
+    benchmarkV7.repeats = benchmarkRepeats;
+    benchmarkV7.seed = seed;
+    benchmarkV7.scoreMode = scores;
+    benchmarkV7.paramsName = params;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--all") == 0) { all = true; }
@@ -5119,18 +5787,81 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--gpu-mac") == 0) { gpuMacOnly = true; }
         else if (std::strcmp(argv[i], "--gpu-mac-trace") == 0) { gpuMacTraceOnly = true; }
         else if (std::strcmp(argv[i], "--benchmark") == 0) { benchmarkOnly = true; }
-        else if (std::strcmp(argv[i], "--benchmark-repeat") == 0) { benchmarkRepeats = std::atoi(argValue(i, argc, argv)); }
+        else if (std::strcmp(argv[i], "--benchmark-v7") == 0) { benchmarkV7Only = true; }
+        else if (std::strcmp(argv[i], "--benchmark-json") == 0 ||
+                 std::strcmp(argv[i], "--benchmark-jsonl") == 0) {
+            benchmarkV7Only = true;
+            benchmarkV7.format = "jsonl";
+        }
+        else if (std::strcmp(argv[i], "--benchmark-tsv") == 0) {
+            benchmarkV7Only = true;
+            benchmarkV7.format = "tsv";
+        }
+        else if (std::strcmp(argv[i], "--benchmark-repeat") == 0 ||
+                 std::strcmp(argv[i], "--benchmark-repeats") == 0) {
+            benchmarkRepeats = std::atoi(argValue(i, argc, argv));
+            benchmarkV7.repeats = benchmarkRepeats;
+        }
+        else if (std::strcmp(argv[i], "--benchmark-warmup") == 0 ||
+                 std::strcmp(argv[i], "--benchmark-warmups") == 0) { benchmarkV7.warmup = std::atoi(argValue(i, argc, argv)); }
+        else if (std::strcmp(argv[i], "--benchmark-pairs") == 0 ||
+                 std::strcmp(argv[i], "--pairs") == 0) { benchmarkV7.pairCount = std::atoi(argValue(i, argc, argv)); }
+        else if (std::strcmp(argv[i], "--benchmark-bucket") == 0 ||
+                 std::strcmp(argv[i], "--length-bucket") == 0 ||
+                 std::strcmp(argv[i], "--bucket") == 0) { benchmarkV7.lengthBucket = argValue(i, argc, argv); }
+        else if (std::strcmp(argv[i], "--benchmark-rows") == 0) {
+            benchmarkV7.rows = std::atoi(argValue(i, argc, argv));
+            benchmarkV7.explicitRows = true;
+        }
+        else if (std::strcmp(argv[i], "--benchmark-cols") == 0) {
+            benchmarkV7.cols = std::atoi(argValue(i, argc, argv));
+            benchmarkV7.explicitCols = true;
+        }
+        else if (std::strcmp(argv[i], "--benchmark-score") == 0 ||
+                 std::strcmp(argv[i], "--benchmark-scores") == 0) { benchmarkV7.scoreMode = argValue(i, argc, argv); }
+        else if (std::strcmp(argv[i], "--benchmark-mode") == 0) { benchmarkV7.mode = argValue(i, argc, argv); }
+        else if (std::strcmp(argv[i], "--benchmark-full") == 0) { benchmarkV7.mode = "full"; }
+        else if (std::strcmp(argv[i], "--benchmark-banded") == 0) { benchmarkV7.mode = "banded"; }
+        else if (std::strcmp(argv[i], "--benchmark-layout") == 0 ||
+                 std::strcmp(argv[i], "--benchmark-memory") == 0) { benchmarkV7.layout = argValue(i, argc, argv); }
+        else if (std::strcmp(argv[i], "--benchmark-backtrace") == 0) {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                benchmarkV7.backtrace = parseBenchmarkBool(argValue(i, argc, argv));
+            } else {
+                benchmarkV7.backtrace = true;
+            }
+        }
+        else if (std::strcmp(argv[i], "--benchmark-no-backtrace") == 0) { benchmarkV7.backtrace = false; }
+        else if (std::strcmp(argv[i], "--benchmark-output") == 0 ||
+                 std::strcmp(argv[i], "--benchmark-out") == 0) { benchmarkV7.outputPath = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--case") == 0) {
             const char* v = argValue(i, argc, argv);
             mini = std::strcmp(v, "mini") == 0;
-        } else if (std::strcmp(argv[i], "--rows") == 0) { rows = std::atoi(argValue(i, argc, argv)); }
-        else if (std::strcmp(argv[i], "--cols") == 0) { cols = std::atoi(argValue(i, argc, argv)); }
-        else if (std::strcmp(argv[i], "--scores") == 0) { scores = argValue(i, argc, argv); }
-        else if (std::strcmp(argv[i], "--params") == 0) { params = argValue(i, argc, argv); }
-        else if (std::strcmp(argv[i], "--seed") == 0) { seed = static_cast<uint32_t>(std::strtoul(argValue(i, argc, argv), nullptr, 10)); }
+        } else if (std::strcmp(argv[i], "--rows") == 0) {
+            rows = std::atoi(argValue(i, argc, argv));
+            benchmarkV7.rows = rows;
+            benchmarkV7.explicitRows = true;
+        }
+        else if (std::strcmp(argv[i], "--cols") == 0) {
+            cols = std::atoi(argValue(i, argc, argv));
+            benchmarkV7.cols = cols;
+            benchmarkV7.explicitCols = true;
+        }
+        else if (std::strcmp(argv[i], "--scores") == 0) {
+            scores = argValue(i, argc, argv);
+            benchmarkV7.scoreMode = scores;
+        }
+        else if (std::strcmp(argv[i], "--params") == 0) {
+            params = argValue(i, argc, argv);
+            benchmarkV7.paramsName = params;
+        }
+        else if (std::strcmp(argv[i], "--seed") == 0) {
+            seed = static_cast<uint32_t>(std::strtoul(argValue(i, argc, argv), nullptr, 10));
+            benchmarkV7.seed = seed;
+        }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -5183,6 +5914,11 @@ int main(int argc, char** argv) {
 
     if (realDataSmokeOnly) {
         ok = runRealDataSmokeTests() && ok;
+        return ok ? 0 : 1;
+    }
+
+    if (benchmarkV7Only) {
+        ok = runBenchmarkV7(benchmarkV7) && ok;
         return ok ? 0 : 1;
     }
 
