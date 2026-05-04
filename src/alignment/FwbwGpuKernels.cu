@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 #include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -19,6 +20,7 @@ static const uint8_t MAC_D = 3;
 static const int MAC_MODE_LOCAL = 1;
 static const int MAC_MODE_SEMIGLOBAL = 2;
 static const int MAC_MODE_GLOBAL = 3;
+static const int TRACE_2BIT_THREADS = 128;
 
 __device__ int ceilTo(int value, int unit) {
     return ((value + unit - 1) / unit) * unit;
@@ -666,6 +668,80 @@ __global__ void fwbwGpuMacPrototypeKernel(
     }
 }
 
+__global__ void fwbwGpuMacTrace2BitPackKernel(
+    const uint8_t* denseTraceRowMajor,
+    uint64_t cellCount,
+    uint8_t* packedTrace,
+    unsigned long long* invalidCodeCount,
+    unsigned long long* firstInvalidCodeIndex
+) {
+    const uint64_t packedBytes =
+        (cellCount + static_cast<uint64_t>(FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE) - 1ULL) /
+        static_cast<uint64_t>(FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE);
+    const uint64_t byteIndex = static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(blockDim.x) +
+                               static_cast<uint64_t>(threadIdx.x);
+    if (byteIndex >= packedBytes) {
+        return;
+    }
+
+    uint8_t packed = 0;
+    for (uint32_t lane = 0; lane < FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE; ++lane) {
+        const uint64_t cell = byteIndex * static_cast<uint64_t>(FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE) +
+                              static_cast<uint64_t>(lane);
+        uint8_t code = FWBW_GPU_MAC_TRACE_CODE_STOP;
+        if (cell < cellCount) {
+            code = denseTraceRowMajor[cell];
+            if (code > FWBW_GPU_MAC_TRACE_CODE_D) {
+                atomicAdd(invalidCodeCount, 1ULL);
+                atomicMin(firstInvalidCodeIndex, static_cast<unsigned long long>(cell));
+                code = FWBW_GPU_MAC_TRACE_CODE_STOP;
+            }
+        }
+        packed = static_cast<uint8_t>(packed | static_cast<uint8_t>((code & 0x03U) << (lane * FWBW_GPU_MAC_TRACE_2BIT_BITS_PER_CELL)));
+    }
+    packedTrace[byteIndex] = packed;
+}
+
+__global__ void fwbwGpuMacTrace2BitUnpackKernel(
+    const uint8_t* packedTrace,
+    uint64_t packedByteCount,
+    uint64_t cellCount,
+    uint8_t* denseTraceRowMajor,
+    unsigned long long* nonZeroPaddingBitCount
+) {
+    const uint64_t cell = static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(blockDim.x) +
+                          static_cast<uint64_t>(threadIdx.x);
+    const uint64_t requiredBytes =
+        (cellCount + static_cast<uint64_t>(FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE) - 1ULL) /
+        static_cast<uint64_t>(FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE);
+
+    if (cell == 0ULL) {
+        const uint64_t remainder = cellCount % static_cast<uint64_t>(FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE);
+        if (remainder != 0ULL && requiredBytes <= packedByteCount) {
+            const uint8_t last = packedTrace[requiredBytes - 1ULL];
+            unsigned long long badPaddingCells = 0ULL;
+            for (uint32_t lane = static_cast<uint32_t>(remainder); lane < FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE; ++lane) {
+                const uint8_t code = static_cast<uint8_t>((last >> (lane * FWBW_GPU_MAC_TRACE_2BIT_BITS_PER_CELL)) & 0x03U);
+                if (code != FWBW_GPU_MAC_TRACE_CODE_STOP) {
+                    ++badPaddingCells;
+                }
+            }
+            if (badPaddingCells != 0ULL) {
+                atomicAdd(nonZeroPaddingBitCount, badPaddingCells);
+            }
+        }
+    }
+
+    if (cell >= cellCount) {
+        return;
+    }
+    const uint64_t byteIndex = cell / static_cast<uint64_t>(FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE);
+    const uint32_t lane = static_cast<uint32_t>(cell % static_cast<uint64_t>(FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE));
+    denseTraceRowMajor[cell] = static_cast<uint8_t>(
+        (packedTrace[byteIndex] >> (lane * FWBW_GPU_MAC_TRACE_2BIT_BITS_PER_CELL)) & 0x03U
+    );
+}
+
 __global__ void fwbwGpuStructureScoreMatrixKernel(
     FwbwGpuStructureDb targetDb,
     FwbwGpuStructureDb queryDb,
@@ -1245,6 +1321,84 @@ FwbwGpuStatus launchFwbwGpuMacPrototypeKernel(
         if (err != cudaSuccess) {
             return FwbwGpuStatus::KernelLaunchFailed;
         }
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus launchFwbwGpuMacTrace2BitPackKernel(
+    const uint8_t* d_denseTraceRowMajor,
+    uint64_t cellCount,
+    uint8_t* d_packedTrace,
+    unsigned long long* d_invalidCodeCount,
+    unsigned long long* d_firstInvalidCodeIndex,
+    FwbwGpuMacTrace2BitKernelStats* outputStats
+) {
+    const uint64_t packedBytes =
+        (cellCount + static_cast<uint64_t>(FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE) - 1ULL) /
+        static_cast<uint64_t>(FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE);
+    if (cellCount == 0) {
+        return FwbwGpuStatus::Ok;
+    }
+    if (d_denseTraceRowMajor == nullptr || d_packedTrace == nullptr ||
+        d_invalidCodeCount == nullptr || d_firstInvalidCodeIndex == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    const uint64_t blocks64 = (packedBytes + static_cast<uint64_t>(TRACE_2BIT_THREADS) - 1ULL) /
+                              static_cast<uint64_t>(TRACE_2BIT_THREADS);
+    if (blocks64 > static_cast<uint64_t>(INT_MAX)) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    if (outputStats != nullptr) {
+        outputStats->packThreadsPerBlock = static_cast<uint32_t>(TRACE_2BIT_THREADS);
+        outputStats->packBlockCount = blocks64;
+    }
+    fwbwGpuMacTrace2BitPackKernel<<<static_cast<unsigned int>(blocks64), TRACE_2BIT_THREADS>>>(
+        d_denseTraceRowMajor,
+        cellCount,
+        d_packedTrace,
+        d_invalidCodeCount,
+        d_firstInvalidCodeIndex
+    );
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        return FwbwGpuStatus::KernelLaunchFailed;
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus launchFwbwGpuMacTrace2BitUnpackKernel(
+    const uint8_t* d_packedTrace,
+    uint64_t packedByteCount,
+    uint64_t cellCount,
+    uint8_t* d_denseTraceRowMajor,
+    unsigned long long* d_nonZeroPaddingBitCount,
+    FwbwGpuMacTrace2BitKernelStats* outputStats
+) {
+    if (cellCount == 0) {
+        return FwbwGpuStatus::Ok;
+    }
+    if (d_packedTrace == nullptr || d_denseTraceRowMajor == nullptr || d_nonZeroPaddingBitCount == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    const uint64_t blocks64 = (cellCount + static_cast<uint64_t>(TRACE_2BIT_THREADS) - 1ULL) /
+                              static_cast<uint64_t>(TRACE_2BIT_THREADS);
+    if (blocks64 > static_cast<uint64_t>(INT_MAX)) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    if (outputStats != nullptr) {
+        outputStats->unpackThreadsPerBlock = static_cast<uint32_t>(TRACE_2BIT_THREADS);
+        outputStats->unpackBlockCount = blocks64;
+    }
+    fwbwGpuMacTrace2BitUnpackKernel<<<static_cast<unsigned int>(blocks64), TRACE_2BIT_THREADS>>>(
+        d_packedTrace,
+        packedByteCount,
+        cellCount,
+        d_denseTraceRowMajor,
+        d_nonZeroPaddingBitCount
+    );
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        return FwbwGpuStatus::KernelLaunchFailed;
     }
     return FwbwGpuStatus::Ok;
 }

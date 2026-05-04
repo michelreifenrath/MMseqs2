@@ -894,6 +894,14 @@ struct FwbwGpuMacTracebackOutput {
     int32_t cigarOverflow;       // Non-zero when cigarCapacity was too small.
 };
 
+struct FwbwGpuMacDenseTraceOutput {
+    FwbwGpuMacResult result;
+    uint8_t* denseTraceRowMajor; // Optional host buffer for the debug/reference uint8_t trace.
+    uint64_t denseTraceCapacity; // Host buffer bytes/cells.
+    uint64_t denseTraceBytesWritten;
+    int32_t denseTraceOverflow;
+};
+
 static const uint8_t FWBW_GPU_MAC_TRACE_CODE_STOP = 0;
 static const uint8_t FWBW_GPU_MAC_TRACE_CODE_M = 1;
 static const uint8_t FWBW_GPU_MAC_TRACE_CODE_I = 2;
@@ -908,6 +916,31 @@ struct FwbwGpuMacTrace2BitInfo {
     uint32_t cellsPerByte;
     uint8_t paddingCode;
     uint8_t reserved[7];
+};
+
+struct FwbwGpuMacTrace2BitKernelStats {
+    uint64_t cellCount;
+    uint64_t denseBytes;
+    uint64_t packedBytes;
+    uint64_t savedBytes;
+    double savedRatio;
+    uint32_t bitsPerCell;
+    uint32_t cellsPerByte;
+    int32_t defaultDenseTrace;
+    int32_t debugTrace;
+    int32_t packKernel;
+    int32_t unpackKernel;
+    int32_t packStatus;
+    int32_t unpackStatus;
+    uint64_t mismatchCount;
+    uint64_t firstMismatchIndex;
+    uint64_t invalidCodeCount;
+    uint64_t firstInvalidCodeIndex;
+    uint64_t nonZeroPaddingBitCount;
+    uint32_t packThreadsPerBlock;
+    uint64_t packBlockCount;
+    uint32_t unpackThreadsPerBlock;
+    uint64_t unpackBlockCount;
 };
 
 // V0 GPU baseline for FwBwAligner parity testing.
@@ -1096,6 +1129,14 @@ FwbwGpuStatus runFwbwGpuMacTracebackPrototype(
     FwbwGpuMacTracebackOutput* outputTraceback
 );
 
+// V6.4 validation helper for the existing V3.3 dense uint8_t GPU MAC trace.
+// This exposes the debug/reference trace to explicit tests only; it is not used
+// by batch, Auto, Foldseek/MMseqs2 CLI, or production dispatch.
+FwbwGpuStatus runFwbwGpuMacDenseTracePrototype(
+    const FwbwGpuMacInput& input,
+    FwbwGpuMacDenseTraceOutput* outputDenseTrace
+);
+
 // V3.4 host utility for optional MAC trace compression. This does not replace
 // the dense uint8_t trace used by the V3.3 debug/prototype traceback path.
 //
@@ -1130,6 +1171,27 @@ FwbwGpuStatus unpackFwbwGpuMacTrace2Bit(
     uint8_t* denseTraceRowMajor,
     uint64_t denseCapacity,
     uint64_t* denseBytesWritten
+);
+
+// V6.4 explicit CUDA wrappers for the same host-visible 2-bit layout. Public
+// signatures stay CPU-build-safe: CPU-only builds return CudaUnavailable.
+FwbwGpuStatus packFwbwGpuMacTrace2BitCuda(
+    const uint8_t* denseTraceRowMajor,
+    uint64_t cellCount,
+    uint8_t* packedTrace,
+    uint64_t packedCapacity,
+    uint64_t* packedBytesWritten,
+    FwbwGpuMacTrace2BitKernelStats* outputStats
+);
+
+FwbwGpuStatus unpackFwbwGpuMacTrace2BitCuda(
+    const uint8_t* packedTrace,
+    uint64_t packedByteCount,
+    uint64_t cellCount,
+    uint8_t* denseTraceRowMajor,
+    uint64_t denseCapacity,
+    uint64_t* denseBytesWritten,
+    FwbwGpuMacTrace2BitKernelStats* outputStats
 );
 
 #endif // FWBW_GPU_H

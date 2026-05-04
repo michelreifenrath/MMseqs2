@@ -1500,6 +1500,43 @@ void clearMacTracebackOutput(FwbwGpuMacTracebackOutput& output, FwbwGpuStatus st
     }
 }
 
+void clearMacDenseTraceOutput(FwbwGpuMacDenseTraceOutput& output, FwbwGpuStatus status) {
+    clearMacResult(output.result, status);
+    output.denseTraceBytesWritten = 0;
+    output.denseTraceOverflow = 0;
+}
+
+void clearMacTrace2BitKernelStats(
+    FwbwGpuMacTrace2BitKernelStats& stats,
+    uint64_t cellCount,
+    FwbwGpuStatus packStatus,
+    FwbwGpuStatus unpackStatus
+) {
+    const uint64_t packedBytes = macTrace2BitByteCount(cellCount);
+    stats.cellCount = cellCount;
+    stats.denseBytes = cellCount;
+    stats.packedBytes = packedBytes;
+    stats.savedBytes = cellCount > packedBytes ? cellCount - packedBytes : 0ULL;
+    stats.savedRatio = cellCount == 0 ? 0.0 : static_cast<double>(stats.savedBytes) / static_cast<double>(cellCount);
+    stats.bitsPerCell = FWBW_GPU_MAC_TRACE_2BIT_BITS_PER_CELL;
+    stats.cellsPerByte = FWBW_GPU_MAC_TRACE_2BIT_CELLS_PER_BYTE;
+    stats.defaultDenseTrace = 1;
+    stats.debugTrace = 1;
+    stats.packKernel = 0;
+    stats.unpackKernel = 0;
+    stats.packStatus = static_cast<int32_t>(packStatus);
+    stats.unpackStatus = static_cast<int32_t>(unpackStatus);
+    stats.mismatchCount = 0;
+    stats.firstMismatchIndex = FWBW_GPU_UNKNOWN_CELL_COUNT;
+    stats.invalidCodeCount = 0;
+    stats.firstInvalidCodeIndex = FWBW_GPU_UNKNOWN_CELL_COUNT;
+    stats.nonZeroPaddingBitCount = 0;
+    stats.packThreadsPerBlock = 0;
+    stats.packBlockCount = 0;
+    stats.unpackThreadsPerBlock = 0;
+    stats.unpackBlockCount = 0;
+}
+
 bool isSupportedMacMode(int32_t mode) {
     return mode == FWBW_GPU_MAC_MODE_LOCAL ||
            mode == FWBW_GPU_MAC_MODE_SEMIGLOBAL ||
@@ -2430,6 +2467,295 @@ FwbwGpuStatus unpackFwbwGpuMacTrace2Bit(
         denseTraceRowMajor[cell] = static_cast<uint8_t>((packedTrace[byteIndex] >> bitShift) & 0x03U);
     }
     return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus packFwbwGpuMacTrace2BitCuda(
+    const uint8_t* denseTraceRowMajor,
+    uint64_t cellCount,
+    uint8_t* packedTrace,
+    uint64_t packedCapacity,
+    uint64_t* packedBytesWritten,
+    FwbwGpuMacTrace2BitKernelStats* outputStats
+) {
+    const uint64_t requiredBytes = macTrace2BitByteCount(cellCount);
+    if (packedBytesWritten != nullptr) {
+        *packedBytesWritten = requiredBytes;
+    }
+    if (outputStats != nullptr) {
+        clearMacTrace2BitKernelStats(*outputStats, cellCount, FwbwGpuStatus::CudaUnavailable, FwbwGpuStatus::Ok);
+    }
+
+#ifndef HAVE_CUDA
+    return FwbwGpuStatus::CudaUnavailable;
+#else
+    FwbwGpuStatus status = FwbwGpuStatus::Ok;
+    if (outputStats != nullptr) {
+        outputStats->packStatus = static_cast<int32_t>(status);
+    }
+    if (cellCount == 0) {
+        return FwbwGpuStatus::Ok;
+    }
+    if (denseTraceRowMajor == nullptr || packedTrace == nullptr) {
+        status = FwbwGpuStatus::InvalidInput;
+        if (outputStats != nullptr) { outputStats->packStatus = static_cast<int32_t>(status); }
+        return status;
+    }
+    if (packedCapacity < requiredBytes) {
+        status = FwbwGpuStatus::BufferTooSmall;
+        if (outputStats != nullptr) { outputStats->packStatus = static_cast<int32_t>(status); }
+        return status;
+    }
+    if (cellCount > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+        requiredBytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        status = FwbwGpuStatus::TooLargeForGpu;
+        if (outputStats != nullptr) { outputStats->packStatus = static_cast<int32_t>(status); }
+        return status;
+    }
+    if (!isFwbwGpuAvailable()) {
+        status = FwbwGpuStatus::CudaUnavailable;
+        if (outputStats != nullptr) { outputStats->packStatus = static_cast<int32_t>(status); }
+        return status;
+    }
+
+    DeviceBuffer<uint8_t> dDense;
+    DeviceBuffer<uint8_t> dPacked;
+    DeviceBuffer<unsigned long long> dCounters;
+    status = dDense.allocate(cellCount);
+    if (status == FwbwGpuStatus::Ok) { status = dPacked.allocate(requiredBytes); }
+    if (status == FwbwGpuStatus::Ok) { status = dCounters.allocate(2); }
+    if (status != FwbwGpuStatus::Ok) {
+        if (outputStats != nullptr) { outputStats->packStatus = static_cast<int32_t>(status); }
+        return status;
+    }
+
+    cudaError_t err = cudaMemcpy(dDense.data(), denseTraceRowMajor, static_cast<size_t>(cellCount), cudaMemcpyHostToDevice);
+    if (err == cudaSuccess) {
+        const unsigned long long counters[2] = {
+            0ULL,
+            std::numeric_limits<unsigned long long>::max()
+        };
+        err = cudaMemcpy(dCounters.data(), counters, sizeof(counters), cudaMemcpyHostToDevice);
+    }
+    if (err != cudaSuccess) {
+        status = mapCudaError(err);
+        if (outputStats != nullptr) { outputStats->packStatus = static_cast<int32_t>(status); }
+        return status;
+    }
+
+    if (outputStats != nullptr) {
+        outputStats->packKernel = 1;
+    }
+    status = launchFwbwGpuMacTrace2BitPackKernel(
+        dDense.data(),
+        cellCount,
+        dPacked.data(),
+        dCounters.data(),
+        dCounters.data() + 1,
+        outputStats
+    );
+    if (status == FwbwGpuStatus::Ok) {
+        unsigned long long counters[2] = {};
+        err = cudaMemcpy(counters, dCounters.data(), sizeof(counters), cudaMemcpyDeviceToHost);
+        if (err != cudaSuccess) {
+            status = mapCudaError(err);
+        } else if (counters[0] != 0ULL) {
+            status = FwbwGpuStatus::UnsupportedMode;
+            if (outputStats != nullptr) {
+                outputStats->invalidCodeCount = static_cast<uint64_t>(counters[0]);
+                outputStats->firstInvalidCodeIndex = static_cast<uint64_t>(counters[1]);
+            }
+        }
+    }
+    if (status != FwbwGpuStatus::Ok) {
+        if (outputStats != nullptr) { outputStats->packStatus = static_cast<int32_t>(status); }
+        return status;
+    }
+
+    err = cudaMemcpy(packedTrace, dPacked.data(), static_cast<size_t>(requiredBytes), cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) {
+        status = mapCudaError(err);
+        if (outputStats != nullptr) { outputStats->packStatus = static_cast<int32_t>(status); }
+        return status;
+    }
+
+    std::vector<uint8_t> hostReference(static_cast<size_t>(requiredBytes), 0);
+    uint64_t hostWritten = 0;
+    status = packFwbwGpuMacTrace2Bit(
+        denseTraceRowMajor,
+        cellCount,
+        hostReference.data(),
+        hostReference.size(),
+        &hostWritten
+    );
+    if (status != FwbwGpuStatus::Ok || hostWritten != requiredBytes) {
+        status = FwbwGpuStatus::InternalError;
+        if (outputStats != nullptr) { outputStats->packStatus = static_cast<int32_t>(status); }
+        return status;
+    }
+    uint64_t mismatchCount = 0;
+    uint64_t firstMismatch = FWBW_GPU_UNKNOWN_CELL_COUNT;
+    for (uint64_t i = 0; i < requiredBytes; ++i) {
+        if (packedTrace[i] != hostReference[static_cast<size_t>(i)]) {
+            if (mismatchCount == 0) {
+                firstMismatch = i;
+            }
+            ++mismatchCount;
+        }
+    }
+    status = mismatchCount == 0 ? FwbwGpuStatus::Ok : FwbwGpuStatus::InternalError;
+    if (outputStats != nullptr) {
+        outputStats->mismatchCount = mismatchCount;
+        outputStats->firstMismatchIndex = firstMismatch;
+        outputStats->packStatus = static_cast<int32_t>(status);
+    }
+    return status;
+#endif
+}
+
+FwbwGpuStatus unpackFwbwGpuMacTrace2BitCuda(
+    const uint8_t* packedTrace,
+    uint64_t packedByteCount,
+    uint64_t cellCount,
+    uint8_t* denseTraceRowMajor,
+    uint64_t denseCapacity,
+    uint64_t* denseBytesWritten,
+    FwbwGpuMacTrace2BitKernelStats* outputStats
+) {
+    const uint64_t requiredBytes = macTrace2BitByteCount(cellCount);
+    if (denseBytesWritten != nullptr) {
+        *denseBytesWritten = cellCount;
+    }
+    if (outputStats != nullptr) {
+        clearMacTrace2BitKernelStats(*outputStats, cellCount, FwbwGpuStatus::Ok, FwbwGpuStatus::CudaUnavailable);
+    }
+
+#ifndef HAVE_CUDA
+    return FwbwGpuStatus::CudaUnavailable;
+#else
+    FwbwGpuStatus status = FwbwGpuStatus::Ok;
+    if (outputStats != nullptr) {
+        outputStats->unpackStatus = static_cast<int32_t>(status);
+    }
+    if (cellCount == 0) {
+        return FwbwGpuStatus::Ok;
+    }
+    if (packedTrace == nullptr || denseTraceRowMajor == nullptr) {
+        status = FwbwGpuStatus::InvalidInput;
+        if (outputStats != nullptr) { outputStats->unpackStatus = static_cast<int32_t>(status); }
+        return status;
+    }
+    if (packedByteCount < requiredBytes) {
+        status = FwbwGpuStatus::InvalidInput;
+        if (outputStats != nullptr) { outputStats->unpackStatus = static_cast<int32_t>(status); }
+        return status;
+    }
+    if (denseCapacity < cellCount) {
+        status = FwbwGpuStatus::BufferTooSmall;
+        if (outputStats != nullptr) { outputStats->unpackStatus = static_cast<int32_t>(status); }
+        return status;
+    }
+    if (cellCount > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+        packedByteCount > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        status = FwbwGpuStatus::TooLargeForGpu;
+        if (outputStats != nullptr) { outputStats->unpackStatus = static_cast<int32_t>(status); }
+        return status;
+    }
+    if (!isFwbwGpuAvailable()) {
+        status = FwbwGpuStatus::CudaUnavailable;
+        if (outputStats != nullptr) { outputStats->unpackStatus = static_cast<int32_t>(status); }
+        return status;
+    }
+
+    DeviceBuffer<uint8_t> dPacked;
+    DeviceBuffer<uint8_t> dDense;
+    DeviceBuffer<unsigned long long> dPaddingCount;
+    status = dPacked.allocate(packedByteCount);
+    if (status == FwbwGpuStatus::Ok) { status = dDense.allocate(cellCount); }
+    if (status == FwbwGpuStatus::Ok) { status = dPaddingCount.allocate(1); }
+    if (status != FwbwGpuStatus::Ok) {
+        if (outputStats != nullptr) { outputStats->unpackStatus = static_cast<int32_t>(status); }
+        return status;
+    }
+
+    cudaError_t err = cudaMemcpy(dPacked.data(), packedTrace, static_cast<size_t>(packedByteCount), cudaMemcpyHostToDevice);
+    if (err == cudaSuccess) {
+        const unsigned long long paddingCount = 0ULL;
+        err = cudaMemcpy(dPaddingCount.data(), &paddingCount, sizeof(paddingCount), cudaMemcpyHostToDevice);
+    }
+    if (err != cudaSuccess) {
+        status = mapCudaError(err);
+        if (outputStats != nullptr) { outputStats->unpackStatus = static_cast<int32_t>(status); }
+        return status;
+    }
+
+    if (outputStats != nullptr) {
+        outputStats->unpackKernel = 1;
+    }
+    status = launchFwbwGpuMacTrace2BitUnpackKernel(
+        dPacked.data(),
+        packedByteCount,
+        cellCount,
+        dDense.data(),
+        dPaddingCount.data(),
+        outputStats
+    );
+    unsigned long long paddingCount = 0ULL;
+    if (status == FwbwGpuStatus::Ok) {
+        err = cudaMemcpy(&paddingCount, dPaddingCount.data(), sizeof(paddingCount), cudaMemcpyDeviceToHost);
+        if (err != cudaSuccess) {
+            status = mapCudaError(err);
+        } else if (paddingCount != 0ULL) {
+            status = FwbwGpuStatus::InvalidInput;
+            if (outputStats != nullptr) {
+                outputStats->nonZeroPaddingBitCount = static_cast<uint64_t>(paddingCount);
+            }
+        }
+    }
+    if (status != FwbwGpuStatus::Ok) {
+        if (outputStats != nullptr) { outputStats->unpackStatus = static_cast<int32_t>(status); }
+        return status;
+    }
+
+    err = cudaMemcpy(denseTraceRowMajor, dDense.data(), static_cast<size_t>(cellCount), cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) {
+        status = mapCudaError(err);
+        if (outputStats != nullptr) { outputStats->unpackStatus = static_cast<int32_t>(status); }
+        return status;
+    }
+
+    std::vector<uint8_t> hostReference(static_cast<size_t>(cellCount), 0);
+    uint64_t hostWritten = 0;
+    status = unpackFwbwGpuMacTrace2Bit(
+        packedTrace,
+        packedByteCount,
+        cellCount,
+        hostReference.data(),
+        hostReference.size(),
+        &hostWritten
+    );
+    if (status != FwbwGpuStatus::Ok || hostWritten != cellCount) {
+        status = FwbwGpuStatus::InternalError;
+        if (outputStats != nullptr) { outputStats->unpackStatus = static_cast<int32_t>(status); }
+        return status;
+    }
+    uint64_t mismatchCount = 0;
+    uint64_t firstMismatch = FWBW_GPU_UNKNOWN_CELL_COUNT;
+    for (uint64_t i = 0; i < cellCount; ++i) {
+        if (denseTraceRowMajor[i] != hostReference[static_cast<size_t>(i)]) {
+            if (mismatchCount == 0) {
+                firstMismatch = i;
+            }
+            ++mismatchCount;
+        }
+    }
+    status = mismatchCount == 0 ? FwbwGpuStatus::Ok : FwbwGpuStatus::InternalError;
+    if (outputStats != nullptr) {
+        outputStats->mismatchCount = mismatchCount;
+        outputStats->firstMismatchIndex = firstMismatch;
+        outputStats->unpackStatus = static_cast<int32_t>(status);
+    }
+    return status;
+#endif
 }
 
 const char* fwbwGpuBucketName(FwbwGpuBucket bucket) {
@@ -5494,6 +5820,61 @@ FwbwGpuStatus runFwbwGpuMacTracebackPrototype(
         return status;
     }
     outputTraceback->result.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    return FwbwGpuStatus::Ok;
+#endif
+}
+
+FwbwGpuStatus runFwbwGpuMacDenseTracePrototype(
+    const FwbwGpuMacInput& input,
+    FwbwGpuMacDenseTraceOutput* outputDenseTrace
+) {
+    if (outputDenseTrace == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    clearMacDenseTraceOutput(*outputDenseTrace, FwbwGpuStatus::InvalidInput);
+    if (outputDenseTrace->denseTraceRowMajor == nullptr && outputDenseTrace->denseTraceCapacity > 0) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    uint64_t posteriorExtent = 0;
+    uint64_t traceCells = 0;
+    FwbwGpuStatus status = validateMacInput(input, &posteriorExtent, &traceCells);
+    outputDenseTrace->denseTraceBytesWritten = traceCells;
+    if (status != FwbwGpuStatus::Ok) {
+        clearMacDenseTraceOutput(*outputDenseTrace, status);
+        outputDenseTrace->denseTraceBytesWritten = traceCells;
+        return status;
+    }
+    if (outputDenseTrace->denseTraceCapacity < traceCells) {
+        clearMacDenseTraceOutput(*outputDenseTrace, FwbwGpuStatus::BufferTooSmall);
+        outputDenseTrace->denseTraceBytesWritten = traceCells;
+        outputDenseTrace->denseTraceOverflow = 1;
+        return FwbwGpuStatus::BufferTooSmall;
+    }
+
+#ifndef HAVE_CUDA
+    clearMacDenseTraceOutput(*outputDenseTrace, FwbwGpuStatus::CudaUnavailable);
+    outputDenseTrace->denseTraceBytesWritten = traceCells;
+    return FwbwGpuStatus::CudaUnavailable;
+#else
+    std::vector<uint8_t> trace;
+    status = runMacPrototypeOnCuda(input, posteriorExtent, traceCells, outputDenseTrace->result, &trace);
+    if (status != FwbwGpuStatus::Ok) {
+        clearMacDenseTraceOutput(*outputDenseTrace, status);
+        outputDenseTrace->denseTraceBytesWritten = traceCells;
+        return status;
+    }
+    if (trace.size() != static_cast<size_t>(traceCells)) {
+        clearMacDenseTraceOutput(*outputDenseTrace, FwbwGpuStatus::InternalError);
+        outputDenseTrace->denseTraceBytesWritten = traceCells;
+        return FwbwGpuStatus::InternalError;
+    }
+    if (traceCells != 0) {
+        std::memcpy(outputDenseTrace->denseTraceRowMajor, trace.data(), static_cast<size_t>(traceCells));
+    }
+    outputDenseTrace->denseTraceBytesWritten = traceCells;
+    outputDenseTrace->denseTraceOverflow = 0;
+    outputDenseTrace->result.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
     return FwbwGpuStatus::Ok;
 #endif
 }

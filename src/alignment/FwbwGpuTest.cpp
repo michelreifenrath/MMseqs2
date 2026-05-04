@@ -1328,6 +1328,394 @@ static bool runTracePackTests() {
     return ok;
 }
 
+static std::vector<uint8_t> makeTracePackKernelFixture(size_t cellCount, uint32_t salt) {
+    std::vector<uint8_t> dense(cellCount, FWBW_GPU_MAC_TRACE_CODE_STOP);
+    for (size_t i = 0; i < cellCount; ++i) {
+        dense[i] = static_cast<uint8_t>(((i * 17U) + (i / 3U) + salt) & 0x03U);
+    }
+    return dense;
+}
+
+static uint64_t countMismatches(
+    const std::vector<uint8_t>& lhs,
+    const std::vector<uint8_t>& rhs,
+    uint64_t* firstMismatch
+) {
+    if (firstMismatch != nullptr) {
+        *firstMismatch = FWBW_GPU_UNKNOWN_CELL_COUNT;
+    }
+    const size_t common = std::min(lhs.size(), rhs.size());
+    uint64_t count = lhs.size() == rhs.size() ? 0ULL : static_cast<uint64_t>(lhs.size() > rhs.size() ? lhs.size() - rhs.size() : rhs.size() - lhs.size());
+    for (size_t i = 0; i < common; ++i) {
+        if (lhs[i] != rhs[i]) {
+            if (firstMismatch != nullptr && *firstMismatch == FWBW_GPU_UNKNOWN_CELL_COUNT) {
+                *firstMismatch = static_cast<uint64_t>(i);
+            }
+            ++count;
+        }
+    }
+    if (count != 0 && firstMismatch != nullptr && *firstMismatch == FWBW_GPU_UNKNOWN_CELL_COUNT) {
+        *firstMismatch = common;
+    }
+    return count;
+}
+
+static bool runTracePackKernelFixture(const char* name, const std::vector<uint8_t>& dense) {
+    FwbwGpuMacTrace2BitInfo info;
+    FwbwGpuStatus status = getFwbwGpuMacTrace2BitInfo(dense.size(), &info);
+    if (status != FwbwGpuStatus::Ok) {
+        std::printf("trace-pack-v64 FAIL name=%s cells=%zu infoStatus=%d(%s)\n",
+                    name,
+                    dense.size(),
+                    static_cast<int>(status),
+                    fwbwGpuStatusMessage(status));
+        return false;
+    }
+
+    std::vector<uint8_t> hostPacked(static_cast<size_t>(info.byteCount), 0xA5U);
+    uint64_t hostPackedWritten = 0;
+    status = packFwbwGpuMacTrace2Bit(
+        dense.empty() ? nullptr : dense.data(),
+        dense.size(),
+        hostPacked.empty() ? nullptr : hostPacked.data(),
+        hostPacked.size(),
+        &hostPackedWritten
+    );
+    bool ok = status == FwbwGpuStatus::Ok && hostPackedWritten == info.byteCount;
+
+    std::vector<uint8_t> cudaPacked(static_cast<size_t>(info.byteCount), 0x5AU);
+    uint64_t cudaPackedWritten = 0;
+    FwbwGpuMacTrace2BitKernelStats packStats;
+    const FwbwGpuStatus packStatus = packFwbwGpuMacTrace2BitCuda(
+        dense.empty() ? nullptr : dense.data(),
+        dense.size(),
+        cudaPacked.empty() ? nullptr : cudaPacked.data(),
+        cudaPacked.size(),
+        &cudaPackedWritten,
+        &packStats
+    );
+    ok = (packStatus == FwbwGpuStatus::Ok && cudaPackedWritten == info.byteCount) && ok;
+
+    uint64_t firstPackMismatch = FWBW_GPU_UNKNOWN_CELL_COUNT;
+    const uint64_t packMismatchCount = countMismatches(hostPacked, cudaPacked, &firstPackMismatch);
+    const bool hostPackEqual = packMismatchCount == 0;
+    ok = hostPackEqual && ok;
+
+    std::vector<uint8_t> hostUnpacked(dense.size(), 0xDDU);
+    uint64_t hostDenseWritten = 0;
+    status = unpackFwbwGpuMacTrace2Bit(
+        hostPacked.empty() ? nullptr : hostPacked.data(),
+        hostPacked.size(),
+        dense.size(),
+        hostUnpacked.empty() ? nullptr : hostUnpacked.data(),
+        hostUnpacked.size(),
+        &hostDenseWritten
+    );
+    ok = (status == FwbwGpuStatus::Ok && hostDenseWritten == dense.size() && hostUnpacked == dense) && ok;
+
+    std::vector<uint8_t> cudaUnpacked(dense.size(), 0xEEU);
+    uint64_t cudaDenseWritten = 0;
+    FwbwGpuMacTrace2BitKernelStats unpackStats;
+    const FwbwGpuStatus unpackStatus = unpackFwbwGpuMacTrace2BitCuda(
+        cudaPacked.empty() ? nullptr : cudaPacked.data(),
+        cudaPacked.size(),
+        dense.size(),
+        cudaUnpacked.empty() ? nullptr : cudaUnpacked.data(),
+        cudaUnpacked.size(),
+        &cudaDenseWritten,
+        &unpackStats
+    );
+    ok = (unpackStatus == FwbwGpuStatus::Ok && cudaDenseWritten == dense.size()) && ok;
+
+    uint64_t firstDenseMismatch = FWBW_GPU_UNKNOWN_CELL_COUNT;
+    const uint64_t denseMismatchCount = countMismatches(dense, cudaUnpacked, &firstDenseMismatch);
+    const bool denseRoundtripEqual = denseMismatchCount == 0;
+    ok = denseRoundtripEqual && ok;
+    const uint64_t mismatchCount = packMismatchCount + denseMismatchCount + packStats.mismatchCount + unpackStats.mismatchCount;
+    uint64_t firstMismatch = firstPackMismatch != FWBW_GPU_UNKNOWN_CELL_COUNT ? firstPackMismatch : firstDenseMismatch;
+    if (firstMismatch == FWBW_GPU_UNKNOWN_CELL_COUNT && packStats.firstMismatchIndex != FWBW_GPU_UNKNOWN_CELL_COUNT) {
+        firstMismatch = packStats.firstMismatchIndex;
+    }
+    if (firstMismatch == FWBW_GPU_UNKNOWN_CELL_COUNT && unpackStats.firstMismatchIndex != FWBW_GPU_UNKNOWN_CELL_COUNT) {
+        firstMismatch = unpackStats.firstMismatchIndex;
+    }
+
+    std::printf("trace-pack-v64 %s name=%s cells=%llu denseBytes=%llu packedBytes=%llu savedBytes=%llu savedRatio=%.6f bitsPerCell=%u cellsPerByte=%u packStatus=%d unpackStatus=%d packKernel=%d unpackKernel=%d packBlocks=%llu packThreads=%u unpackBlocks=%llu unpackThreads=%u hostPackEqual=%d denseRoundtripEqual=%d mismatchCount=%llu firstMismatchIndex=%llu invalidCodeCount=%llu nonZeroPaddingBitCount=%llu raceFreeOneWriter=1 defaultUint8Trace=%d debugTrace=%d note=explicit-opt-in-no-production-dispatch\n",
+                ok ? "PASS" : "FAIL",
+                name,
+                static_cast<unsigned long long>(packStats.cellCount),
+                static_cast<unsigned long long>(packStats.denseBytes),
+                static_cast<unsigned long long>(packStats.packedBytes),
+                static_cast<unsigned long long>(packStats.savedBytes),
+                packStats.savedRatio,
+                packStats.bitsPerCell,
+                packStats.cellsPerByte,
+                static_cast<int>(packStatus),
+                static_cast<int>(unpackStatus),
+                packStats.packKernel,
+                unpackStats.unpackKernel,
+                static_cast<unsigned long long>(packStats.packBlockCount),
+                packStats.packThreadsPerBlock,
+                static_cast<unsigned long long>(unpackStats.unpackBlockCount),
+                unpackStats.unpackThreadsPerBlock,
+                hostPackEqual ? 1 : 0,
+                denseRoundtripEqual ? 1 : 0,
+                static_cast<unsigned long long>(mismatchCount),
+                static_cast<unsigned long long>(firstMismatch),
+                static_cast<unsigned long long>(packStats.invalidCodeCount),
+                static_cast<unsigned long long>(unpackStats.nonZeroPaddingBitCount),
+                packStats.defaultDenseTrace,
+                packStats.debugTrace);
+    return ok;
+}
+
+static bool expectTracePackKernelStatus(
+    const char* name,
+    FwbwGpuStatus got,
+    FwbwGpuStatus expected,
+    const FwbwGpuMacTrace2BitKernelStats& stats
+) {
+    const bool pass = got == expected;
+    std::printf("trace-pack-v64-negative %s name=%s status=%d(%s) expected=%d(%s) invalidCodeCount=%llu firstInvalidCodeIndex=%llu nonZeroPaddingBitCount=%llu packKernel=%d unpackKernel=%d %s\n",
+                pass ? "PASS" : "FAIL",
+                name,
+                static_cast<int>(got),
+                fwbwGpuStatusMessage(got),
+                static_cast<int>(expected),
+                fwbwGpuStatusMessage(expected),
+                static_cast<unsigned long long>(stats.invalidCodeCount),
+                static_cast<unsigned long long>(stats.firstInvalidCodeIndex),
+                static_cast<unsigned long long>(stats.nonZeroPaddingBitCount),
+                stats.packKernel,
+                stats.unpackKernel,
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+static bool renderMacCigarFromDenseTraceForTest(
+    const FwbwGpuMacInput& input,
+    const FwbwGpuMacResult& result,
+    const std::vector<uint8_t>& trace,
+    std::string& cigar,
+    int32_t* qStart,
+    int32_t* tStart
+) {
+    cigar.clear();
+    const uint64_t traceStride = static_cast<uint64_t>(input.cols) + 1ULL;
+    const uint64_t expectedCells = (static_cast<uint64_t>(input.rows) + 1ULL) * traceStride;
+    if (trace.size() != static_cast<size_t>(expectedCells)) {
+        return false;
+    }
+    int32_t maxI = result.tEnd + 1;
+    int32_t maxJ = result.qEnd + 1;
+    if (maxI < 0 || maxI > input.rows || maxJ < 0 || maxJ > input.cols) {
+        return false;
+    }
+
+    std::vector<char> reversed;
+    reversed.reserve(static_cast<size_t>(input.rows) + static_cast<size_t>(input.cols));
+    int32_t localQStart = maxJ;
+    int32_t localTStart = maxI;
+    bool exitLoop = false;
+    while (maxI > 0 && maxJ > 0 && !exitLoop) {
+        const uint8_t state = trace[static_cast<size_t>(maxI) * static_cast<size_t>(traceStride) + static_cast<size_t>(maxJ)];
+        switch (state) {
+            case FWBW_GPU_MAC_TRACE_CODE_M:
+                --maxI;
+                --maxJ;
+                localQStart = maxJ;
+                localTStart = maxI;
+                reversed.push_back('M');
+                break;
+            case FWBW_GPU_MAC_TRACE_CODE_I:
+                --maxJ;
+                reversed.push_back('I');
+                break;
+            case FWBW_GPU_MAC_TRACE_CODE_D:
+                --maxI;
+                reversed.push_back('D');
+                break;
+            case FWBW_GPU_MAC_TRACE_CODE_STOP:
+                exitLoop = true;
+                break;
+            default:
+                return false;
+        }
+    }
+    while (!reversed.empty() && reversed.back() != 'M') {
+        reversed.pop_back();
+    }
+    for (size_t i = 0; i < reversed.size(); ++i) {
+        cigar.push_back(reversed[reversed.size() - 1U - i]);
+    }
+    if (qStart != nullptr) {
+        *qStart = localQStart;
+    }
+    if (tStart != nullptr) {
+        *tStart = localTStart;
+    }
+    return true;
+}
+
+static bool runTracePackKernelGpuMacComparison() {
+    const int rows = 6;
+    const int cols = 7;
+    std::vector<float> posterior(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0.05f);
+    for (int row = 0; row < rows; ++row) {
+        for (int col = 0; col < cols; ++col) {
+            if (std::abs(row - col) <= 1) {
+                posterior[static_cast<size_t>(row) * static_cast<size_t>(cols) + static_cast<size_t>(col)] = 0.92f;
+            }
+        }
+    }
+    posterior[static_cast<size_t>(2) * cols + 4U] = 0.98f;
+    posterior[static_cast<size_t>(4) * cols + 6U] = 0.97f;
+
+    const FwbwGpuMacInput input = makeGpuMacInput(posterior, rows, cols, cols, 0.5f, FwbwMacMode::Local);
+    std::vector<char> originalCigar(static_cast<size_t>(rows) + static_cast<size_t>(cols) + 1U, '\0');
+    FwbwGpuMacTracebackOutput original;
+    original.cigar = originalCigar.data();
+    original.cigarCapacity = static_cast<uint32_t>(originalCigar.size());
+    const FwbwGpuStatus originalStatus = runFwbwGpuMacTracebackPrototype(input, &original);
+
+    const uint64_t traceCells = (static_cast<uint64_t>(rows) + 1ULL) * (static_cast<uint64_t>(cols) + 1ULL);
+    std::vector<uint8_t> denseTrace(static_cast<size_t>(traceCells), 0xFFU);
+    FwbwGpuMacDenseTraceOutput denseOutput;
+    denseOutput.denseTraceRowMajor = denseTrace.data();
+    denseOutput.denseTraceCapacity = denseTrace.size();
+    const FwbwGpuStatus denseStatus = runFwbwGpuMacDenseTracePrototype(input, &denseOutput);
+
+    FwbwGpuMacTrace2BitInfo info;
+    FwbwGpuStatus status = getFwbwGpuMacTrace2BitInfo(traceCells, &info);
+    std::vector<uint8_t> hostPacked(static_cast<size_t>(info.byteCount), 0);
+    uint64_t hostPackedWritten = 0;
+    if (status == FwbwGpuStatus::Ok) {
+        status = packFwbwGpuMacTrace2Bit(denseTrace.data(), traceCells, hostPacked.data(), hostPacked.size(), &hostPackedWritten);
+    }
+
+    std::vector<uint8_t> cudaPacked(static_cast<size_t>(info.byteCount), 0);
+    uint64_t cudaPackedWritten = 0;
+    FwbwGpuMacTrace2BitKernelStats packStats;
+    const FwbwGpuStatus packStatus = packFwbwGpuMacTrace2BitCuda(
+        denseTrace.data(),
+        traceCells,
+        cudaPacked.data(),
+        cudaPacked.size(),
+        &cudaPackedWritten,
+        &packStats
+    );
+
+    std::vector<uint8_t> cudaUnpacked(static_cast<size_t>(traceCells), 0);
+    uint64_t cudaDenseWritten = 0;
+    FwbwGpuMacTrace2BitKernelStats unpackStats;
+    const FwbwGpuStatus unpackStatus = unpackFwbwGpuMacTrace2BitCuda(
+        cudaPacked.data(),
+        cudaPacked.size(),
+        traceCells,
+        cudaUnpacked.data(),
+        cudaUnpacked.size(),
+        &cudaDenseWritten,
+        &unpackStats
+    );
+
+    std::string renderedCigar;
+    int32_t renderedQStart = -1;
+    int32_t renderedTStart = -1;
+    const bool rendered = renderMacCigarFromDenseTraceForTest(input, original.result, cudaUnpacked, renderedCigar, &renderedQStart, &renderedTStart);
+    const double scoreDelta = std::abs(static_cast<double>(original.result.score) - static_cast<double>(denseOutput.result.score));
+    uint64_t firstPackMismatch = FWBW_GPU_UNKNOWN_CELL_COUNT;
+    const bool hostPackEqual = countMismatches(hostPacked, cudaPacked, &firstPackMismatch) == 0;
+    uint64_t firstDenseMismatch = FWBW_GPU_UNKNOWN_CELL_COUNT;
+    const bool denseRoundtripEqual = countMismatches(denseTrace, cudaUnpacked, &firstDenseMismatch) == 0;
+    const bool cigarSame = rendered && std::strcmp(originalCigar.data(), renderedCigar.c_str()) == 0;
+    const bool rangeSame = renderedQStart == original.result.qStart &&
+                           renderedTStart == original.result.tStart &&
+                           denseOutput.result.qEnd == original.result.qEnd &&
+                           denseOutput.result.tEnd == original.result.tEnd;
+    const bool pass = originalStatus == FwbwGpuStatus::Ok &&
+                      denseStatus == FwbwGpuStatus::Ok &&
+                      status == FwbwGpuStatus::Ok &&
+                      hostPackedWritten == info.byteCount &&
+                      packStatus == FwbwGpuStatus::Ok &&
+                      unpackStatus == FwbwGpuStatus::Ok &&
+                      cudaPackedWritten == info.byteCount &&
+                      cudaDenseWritten == traceCells &&
+                      hostPackEqual &&
+                      denseRoundtripEqual &&
+                      cigarSame &&
+                      rangeSame &&
+                      scoreDelta <= 1e-6;
+    std::printf("trace-pack-v64-gpu-mac %s rows=%d cols=%d cigarSame=%d rangeSame=%d scoreDelta=%.9g denseTraceBytes=%llu packedTraceBytes=%llu savedBytes=%llu savedRatio=%.6f hostPackEqual=%d denseRoundtripEqual=%d packedTracebackRenderedFromUnpack=%d packKernel=%d unpackKernel=%d defaultUint8Trace=%d debugTrace=%d note=explicit-opt-in-no-production-dispatch\n",
+                pass ? "PASS" : "FAIL",
+                rows,
+                cols,
+                cigarSame ? 1 : 0,
+                rangeSame ? 1 : 0,
+                scoreDelta,
+                static_cast<unsigned long long>(packStats.denseBytes),
+                static_cast<unsigned long long>(packStats.packedBytes),
+                static_cast<unsigned long long>(packStats.savedBytes),
+                packStats.savedRatio,
+                hostPackEqual ? 1 : 0,
+                denseRoundtripEqual ? 1 : 0,
+                rendered ? 1 : 0,
+                packStats.packKernel,
+                unpackStats.unpackKernel,
+                packStats.defaultDenseTrace,
+                packStats.debugTrace);
+    return pass;
+}
+
+static bool runTracePackKernelTests() {
+    bool ok = true;
+    ok = runTracePackKernelFixture("len0", makeTracePackKernelFixture(0, 1)) && ok;
+    ok = runTracePackKernelFixture("len1", makeTracePackKernelFixture(1, 2)) && ok;
+    ok = runTracePackKernelFixture("len2", makeTracePackKernelFixture(2, 3)) && ok;
+    ok = runTracePackKernelFixture("len3", makeTracePackKernelFixture(3, 4)) && ok;
+    ok = runTracePackKernelFixture("len4", makeTracePackKernelFixture(4, 5)) && ok;
+    ok = runTracePackKernelFixture("len5", makeTracePackKernelFixture(5, 6)) && ok;
+    ok = runTracePackKernelFixture("row-major-3x5", makeTracePackKernelFixture(15, 7)) && ok;
+    ok = runTracePackKernelFixture("row-major-4x7", makeTracePackKernelFixture(28, 8)) && ok;
+    ok = runTracePackKernelFixture("len257", makeTracePackKernelFixture(257, 9)) && ok;
+    ok = runTracePackKernelFixture("len1024", makeTracePackKernelFixture(1024, 10)) && ok;
+
+    std::vector<uint8_t> invalidDense = {
+        FWBW_GPU_MAC_TRACE_CODE_STOP,
+        FWBW_GPU_MAC_TRACE_CODE_M,
+        4,
+        FWBW_GPU_MAC_TRACE_CODE_D
+    };
+    uint8_t packed[1] = {};
+    uint64_t written = 0;
+    FwbwGpuMacTrace2BitKernelStats stats;
+    FwbwGpuStatus status = packFwbwGpuMacTrace2BitCuda(invalidDense.data(), invalidDense.size(), packed, sizeof(packed), &written, &stats);
+    ok = expectTracePackKernelStatus("invalid-dense-code", status, FwbwGpuStatus::UnsupportedMode, stats) && ok;
+
+    status = packFwbwGpuMacTrace2BitCuda(invalidDense.data(), invalidDense.size() - 1U, nullptr, 1, &written, &stats);
+    ok = expectTracePackKernelStatus("pack-null-output", status, FwbwGpuStatus::InvalidInput, stats) && ok;
+    status = packFwbwGpuMacTrace2BitCuda(nullptr, invalidDense.size() - 1U, packed, sizeof(packed), &written, &stats);
+    ok = expectTracePackKernelStatus("pack-null-input", status, FwbwGpuStatus::InvalidInput, stats) && ok;
+    status = packFwbwGpuMacTrace2BitCuda(invalidDense.data(), invalidDense.size(), packed, 0, &written, &stats);
+    ok = expectTracePackKernelStatus("pack-small-buffer", status, FwbwGpuStatus::BufferTooSmall, stats) && ok;
+
+    uint8_t unpacked[4] = {};
+    const uint8_t nonZeroPadding = 0x04U;
+    status = unpackFwbwGpuMacTrace2BitCuda(&nonZeroPadding, 1, 1, unpacked, sizeof(unpacked), &written, &stats);
+    ok = expectTracePackKernelStatus("unpack-nonzero-padding", status, FwbwGpuStatus::InvalidInput, stats) && ok;
+    status = unpackFwbwGpuMacTrace2BitCuda(nullptr, 1, 4, unpacked, sizeof(unpacked), &written, &stats);
+    ok = expectTracePackKernelStatus("unpack-null-input", status, FwbwGpuStatus::InvalidInput, stats) && ok;
+    status = unpackFwbwGpuMacTrace2BitCuda(packed, 1, 4, nullptr, sizeof(unpacked), &written, &stats);
+    ok = expectTracePackKernelStatus("unpack-null-output", status, FwbwGpuStatus::InvalidInput, stats) && ok;
+    status = unpackFwbwGpuMacTrace2BitCuda(packed, 0, 4, unpacked, sizeof(unpacked), &written, &stats);
+    ok = expectTracePackKernelStatus("unpack-small-input", status, FwbwGpuStatus::InvalidInput, stats) && ok;
+    status = unpackFwbwGpuMacTrace2BitCuda(packed, 1, 4, unpacked, 3, &written, &stats);
+    ok = expectTracePackKernelStatus("unpack-small-output", status, FwbwGpuStatus::BufferTooSmall, stats) && ok;
+
+    ok = runTracePackKernelGpuMacComparison() && ok;
+    std::printf("trace-pack-v64 tests %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool compareStructureScoreDense(
     const char* name,
     const std::vector<float>& cpu,
@@ -4688,6 +5076,7 @@ int main(int argc, char** argv) {
     bool modeOnly = false;
     bool macReferenceOnly = false;
     bool tracePackOnly = false;
+    bool tracePackKernelOnly = false;
     bool structureScoreOnly = false;
     bool structureOnTheFlyOnly = false;
     bool memoryPlanOnly = false;
@@ -4709,6 +5098,8 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--modes") == 0) { modeOnly = true; }
         else if (std::strcmp(argv[i], "--mac-reference") == 0) { macReferenceOnly = true; }
         else if (std::strcmp(argv[i], "--trace-pack") == 0) { tracePackOnly = true; }
+        else if (std::strcmp(argv[i], "--trace-pack-kernel") == 0 ||
+                 std::strcmp(argv[i], "--trace-pack-cuda") == 0) { tracePackKernelOnly = true; }
         else if (std::strcmp(argv[i], "--structure-score") == 0) { structureScoreOnly = true; }
         else if (std::strcmp(argv[i], "--structure-on-the-fly") == 0 ||
                  std::strcmp(argv[i], "--structure-score-onthefly") == 0) { structureOnTheFlyOnly = true; }
@@ -4739,7 +5130,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--seed") == 0) { seed = static_cast<uint32_t>(std::strtoul(argValue(i, argc, argv), nullptr, 10)); }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -4798,6 +5189,13 @@ int main(int argc, char** argv) {
     if (!isFwbwGpuAvailable()) {
         std::fprintf(stderr, "CUDA GPU unavailable\n");
         return 3;
+    }
+
+    if (all || tracePackKernelOnly) {
+        ok = runTracePackKernelTests() && ok;
+        if (tracePackKernelOnly) {
+            return ok ? 0 : 1;
+        }
     }
 
     if (all || structureScoreOnly) {

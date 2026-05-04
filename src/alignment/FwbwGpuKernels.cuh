@@ -21,6 +21,24 @@ FwbwGpuStatus launchFwbwGpuMacPrototypeKernel(
     FwbwGpuMacResult* d_result
 );
 
+FwbwGpuStatus launchFwbwGpuMacTrace2BitPackKernel(
+    const uint8_t* d_denseTraceRowMajor,
+    uint64_t cellCount,
+    uint8_t* d_packedTrace,
+    unsigned long long* d_invalidCodeCount,
+    unsigned long long* d_firstInvalidCodeIndex,
+    FwbwGpuMacTrace2BitKernelStats* outputStats
+);
+
+FwbwGpuStatus launchFwbwGpuMacTrace2BitUnpackKernel(
+    const uint8_t* d_packedTrace,
+    uint64_t packedByteCount,
+    uint64_t cellCount,
+    uint8_t* d_denseTraceRowMajor,
+    unsigned long long* d_nonZeroPaddingBitCount,
+    FwbwGpuMacTrace2BitKernelStats* outputStats
+);
+
 FwbwGpuStatus launchFwbwGpuStructureScoreMatrixKernel(
     const FwbwGpuStructureDb& targetDb,
     const FwbwGpuStructureDb& queryDb,
