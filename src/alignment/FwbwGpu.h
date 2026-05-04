@@ -541,6 +541,149 @@ struct FwbwGpuCandidateShardMergeStats {
     int32_t defaultUnchanged;
 };
 
+// V9.3 CPU-build-safe database residency/chunking planner. These PODs model
+// how structure/feature database payloads could be kept resident per selected
+// GPU, and how oversized databases would be split into deterministic chunks.
+// This is diagnostic/planning metadata only: no persistent cache, daemon,
+// server, production multi-GPU dispatch, or default CPU behavior is enabled.
+static const int32_t FWBW_GPU_DB_RESIDENCY_NOTE_CAPACITY = 256;
+
+enum class FwbwGpuDbResidencyLayoutMode : int32_t {
+    Compact = 0,
+    Padded = 1,
+    Auto = 2
+};
+
+enum class FwbwGpuDbResidencyFallbackReason : int32_t {
+    None = 0,
+    InvalidDatabase = 1,
+    InvalidDevice = 2,
+    NoSelectedDevice = 3,
+    BufferTooSmall = 4,
+    BudgetTooSmall = 5,
+    LayoutTooLarge = 6,
+    UnsupportedLayout = 7,
+    ServerModeDeferred = 8
+};
+
+struct FwbwGpuDbResidencyConfig {
+    int32_t memoryBudgetPermille;       // Conservative usable VRAM fraction, default 650.
+    uint64_t memoryReserveBytes;        // Extra per-device reserve before planning.
+    uint32_t paddedResidueAlignment;    // Residue count alignment for padded layout.
+    uint32_t paddedEntryAlignment;      // Entry count alignment for padded metadata.
+    uint32_t paddedFeatureAlignment;    // Feature count alignment for padded layout.
+    int32_t maxAutoPaddedOverheadPermille; // Auto chooses padded only below this overhead.
+    int32_t repeatedSearchCount;        // >= 1; metadata-only reuse estimate.
+    int32_t serverModeRequested;        // Scaffolding flag only; real server mode remains disabled.
+    uint64_t planIdSeed;                // Deterministic plan-id seed; 0 selects default.
+    uint64_t cacheGenerationStart;      // Per-device generation base; 0 selects 1.
+};
+
+struct FwbwGpuDbResidencyInput {
+    int32_t databaseId;                 // Stable caller/database id.
+    uint64_t totalResidues;
+    uint64_t totalEntries;
+    uint64_t totalFeatureValues;
+    uint64_t structureCoordinateBytes;
+    uint64_t sequenceProfileBytes;
+    uint64_t featureBytes;
+    uint64_t scoreMatrixSupportBytes;   // Optional support payload; 0 means absent.
+    uint64_t alignmentMetadataBytes;
+    uint64_t compactBytes;              // Sum of compact payload bytes when known.
+    int32_t scoreMatrixSupportPresent;
+    int32_t layoutMode;                 // FwbwGpuDbResidencyLayoutMode as int32_t.
+    int32_t status;                     // FwbwGpuStatus as int32_t.
+};
+
+struct FwbwGpuDbResidencyDevice {
+    int32_t deviceId;
+    int32_t runtimeDeviceCount;
+    int32_t selected;
+    int32_t simulated;
+    uint64_t totalGlobalMemBytes;
+    uint64_t memoryBudgetBytes;
+    uint64_t candidateShardBudgetBytes; // Non-zero when imported from V9.2 shard capacity.
+    int32_t multiprocessorCount;
+    int32_t computeCapabilityMajor;
+    int32_t computeCapabilityMinor;
+    int32_t status;                     // FwbwGpuStatus as int32_t.
+};
+
+struct FwbwGpuDbResidencyChunk {
+    int32_t planChunkIndex;
+    int32_t databaseId;
+    int32_t deviceId;
+    int32_t deviceChunkIndex;
+    int32_t databaseChunkIndex;
+    int32_t databaseChunkCount;
+    int32_t layoutMode;                 // FwbwGpuDbResidencyLayoutMode as int32_t.
+    int32_t status;                     // FwbwGpuStatus as int32_t.
+    int32_t fallbackReason;             // FwbwGpuDbResidencyFallbackReason as int32_t.
+    uint64_t residueBegin;
+    uint64_t residueEnd;
+    uint64_t entryBegin;
+    uint64_t entryEnd;
+    uint64_t featureBegin;
+    uint64_t featureEnd;
+    uint64_t compactBytes;
+    uint64_t paddedBytes;
+    uint64_t residentBytes;
+    uint64_t memoryBudgetBytes;
+    uint64_t firstUseTransferBytes;
+    uint64_t repeatedSearchAvoidedTransferBytes;
+    int32_t reuseCount;
+    uint64_t cacheGeneration;
+    uint64_t planId;
+};
+
+struct FwbwGpuDbResidencyDevicePlan {
+    int32_t status;                     // FwbwGpuStatus as int32_t.
+    int32_t fallbackReason;             // FwbwGpuDbResidencyFallbackReason as int32_t.
+    int32_t deviceId;
+    int32_t selected;
+    int32_t simulated;
+    int32_t chunkCount;
+    int32_t residentDatabaseCount;
+    int32_t chunkedDatabaseCount;
+    int32_t fallbackDatabaseCount;
+    int32_t defaultUnchanged;
+    int32_t productionDispatchUnchanged;
+    uint64_t memoryBudgetBytes;
+    uint64_t maxResidentBytes;
+    uint64_t firstUseTransferBytes;
+    uint64_t repeatedSearchAvoidedTransferBytes;
+    uint64_t cacheGeneration;
+    uint64_t planId;
+};
+
+struct FwbwGpuDbResidencyPlan {
+    int32_t status;                     // FwbwGpuStatus as int32_t.
+    int32_t fallbackReason;             // FwbwGpuDbResidencyFallbackReason as int32_t.
+    int32_t databaseCount;
+    int32_t deviceCount;
+    int32_t outputChunkCount;
+    int32_t residentChunks;
+    int32_t compactChunks;
+    int32_t paddedChunks;
+    int32_t chunkedDatabases;
+    int32_t fallbackDatabases;
+    int32_t invalidDatabases;
+    int32_t impossibleDatabases;
+    int32_t deterministic;
+    int32_t serverModeRequested;
+    int32_t serverModeEnabled;
+    int32_t serverModeScaffoldingOnly;
+    int32_t defaultUnchanged;
+    int32_t productionDispatchUnchanged;
+    uint64_t totalCompactBytes;
+    uint64_t totalPaddedBytes;
+    uint64_t maxResidentBytes;
+    uint64_t firstUseTransferBytes;
+    uint64_t repeatedSearchAvoidedTransferBytes;
+    uint64_t planId;
+    char notes[FWBW_GPU_DB_RESIDENCY_NOTE_CAPACITY];
+};
+
 // V6.1 host-only memory planning/instrumentation for explicit FwBw GPU
 // prototypes. This does not change dense, batch, Auto, or production dispatch.
 // The current serial FwBw kernel already uses the dense probability/output
@@ -1579,6 +1722,57 @@ FwbwGpuStatus buildFwbwGpuCandidateShardMergeMetadata(
     FwbwGpuCandidateShardMergeEntry* outputEntries,
     int32_t outputCapacity,
     FwbwGpuCandidateShardMergeStats* outputStats
+);
+
+FwbwGpuDbResidencyConfig defaultFwbwGpuDbResidencyConfig();
+
+const char* fwbwGpuDbResidencyLayoutModeName(FwbwGpuDbResidencyLayoutMode mode);
+
+const char* fwbwGpuDbResidencyFallbackReasonName(FwbwGpuDbResidencyFallbackReason reason);
+
+FwbwGpuStatus estimateFwbwGpuDbResidencyInput(
+    int32_t databaseId,
+    uint64_t totalResidues,
+    uint64_t totalEntries,
+    uint64_t totalFeatureValues,
+    uint64_t structureCoordinateBytes,
+    uint64_t sequenceProfileBytes,
+    uint64_t featureBytes,
+    uint64_t scoreMatrixSupportBytes,
+    uint64_t alignmentMetadataBytes,
+    FwbwGpuDbResidencyLayoutMode layoutMode,
+    FwbwGpuDbResidencyInput* outputInput
+);
+
+FwbwGpuStatus buildFwbwGpuDbResidencyDevicesFromSelection(
+    const FwbwGpuDeviceDiscovery& discovery,
+    const FwbwGpuDeviceSelection& selection,
+    const FwbwGpuDbResidencyConfig& config,
+    FwbwGpuDbResidencyDevice* outputDevices,
+    int32_t outputCapacity,
+    int32_t* outputDeviceCount
+);
+
+FwbwGpuStatus buildFwbwGpuDbResidencyDevicesFromCandidateShards(
+    const FwbwGpuCandidateShardDevice* shardDevices,
+    int32_t shardDeviceCount,
+    const FwbwGpuDbResidencyConfig& config,
+    FwbwGpuDbResidencyDevice* outputDevices,
+    int32_t outputCapacity,
+    int32_t* outputDeviceCount
+);
+
+FwbwGpuStatus planFwbwGpuDbResidency(
+    const FwbwGpuDbResidencyInput* databases,
+    int32_t databaseCount,
+    const FwbwGpuDbResidencyDevice* devices,
+    int32_t deviceCount,
+    const FwbwGpuDbResidencyConfig& config,
+    FwbwGpuDbResidencyChunk* outputChunks,
+    int32_t outputChunkCapacity,
+    FwbwGpuDbResidencyDevicePlan* outputDevicePlans,
+    int32_t outputDevicePlanCapacity,
+    FwbwGpuDbResidencyPlan* outputPlan
 );
 
 FwbwGpuStatus configureFwbwGpuIntegrationFromCli(

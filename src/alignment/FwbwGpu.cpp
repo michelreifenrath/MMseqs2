@@ -326,6 +326,559 @@ double cappedCandidateShardWeight(double value, double cap) {
     return value;
 }
 
+bool isSupportedDbResidencyLayoutMode(int32_t mode) {
+    return mode == static_cast<int32_t>(FwbwGpuDbResidencyLayoutMode::Compact) ||
+           mode == static_cast<int32_t>(FwbwGpuDbResidencyLayoutMode::Padded) ||
+           mode == static_cast<int32_t>(FwbwGpuDbResidencyLayoutMode::Auto);
+}
+
+uint64_t dbResidencyPlanSeed(uint64_t seed) {
+    return seed != 0 ? seed : 0x9E3779B185EBCA87ULL;
+}
+
+FwbwGpuDbResidencyConfig normalizeDbResidencyConfig(const FwbwGpuDbResidencyConfig& input) {
+    FwbwGpuDbResidencyConfig config = input;
+    const FwbwGpuDbResidencyConfig defaults = defaultFwbwGpuDbResidencyConfig();
+    if (config.memoryBudgetPermille <= 0 || config.memoryBudgetPermille > 1000) {
+        config.memoryBudgetPermille = defaults.memoryBudgetPermille;
+    }
+    if (config.paddedResidueAlignment == 0) {
+        config.paddedResidueAlignment = defaults.paddedResidueAlignment;
+    }
+    if (config.paddedEntryAlignment == 0) {
+        config.paddedEntryAlignment = defaults.paddedEntryAlignment;
+    }
+    if (config.paddedFeatureAlignment == 0) {
+        config.paddedFeatureAlignment = defaults.paddedFeatureAlignment;
+    }
+    if (config.maxAutoPaddedOverheadPermille < 0) {
+        config.maxAutoPaddedOverheadPermille = defaults.maxAutoPaddedOverheadPermille;
+    }
+    if (config.repeatedSearchCount <= 0) {
+        config.repeatedSearchCount = defaults.repeatedSearchCount;
+    }
+    if (config.cacheGenerationStart == 0) {
+        config.cacheGenerationStart = defaults.cacheGenerationStart;
+    }
+    config.planIdSeed = dbResidencyPlanSeed(config.planIdSeed);
+    return config;
+}
+
+uint64_t conservativeDbResidencyMemoryBudget(uint64_t totalGlobalMemBytes, const FwbwGpuDbResidencyConfig& inputConfig) {
+    if (totalGlobalMemBytes == 0) {
+        return 0;
+    }
+    const FwbwGpuDbResidencyConfig config = normalizeDbResidencyConfig(inputConfig);
+    const uint64_t whole = totalGlobalMemBytes / 1000ULL;
+    const uint64_t remainder = totalGlobalMemBytes % 1000ULL;
+    const uint64_t budget =
+        whole * static_cast<uint64_t>(config.memoryBudgetPermille) +
+        (remainder * static_cast<uint64_t>(config.memoryBudgetPermille)) / 1000ULL;
+    if (budget > config.memoryReserveBytes) {
+        return budget - config.memoryReserveBytes;
+    }
+    return budget / 2ULL;
+}
+
+void clearDbResidencyInput(FwbwGpuDbResidencyInput& input, FwbwGpuStatus status) {
+    std::memset(&input, 0, sizeof(input));
+    input.databaseId = -1;
+    input.layoutMode = static_cast<int32_t>(FwbwGpuDbResidencyLayoutMode::Auto);
+    input.status = static_cast<int32_t>(status);
+}
+
+void clearDbResidencyDevice(FwbwGpuDbResidencyDevice& device, int32_t deviceId, FwbwGpuStatus status) {
+    std::memset(&device, 0, sizeof(device));
+    device.deviceId = deviceId;
+    device.runtimeDeviceCount = -1;
+    device.selected = 0;
+    device.simulated = 0;
+    device.status = static_cast<int32_t>(status);
+}
+
+void clearDbResidencyChunk(
+    FwbwGpuDbResidencyChunk& chunk,
+    FwbwGpuStatus status,
+    FwbwGpuDbResidencyFallbackReason fallbackReason
+) {
+    std::memset(&chunk, 0, sizeof(chunk));
+    chunk.planChunkIndex = -1;
+    chunk.databaseId = -1;
+    chunk.deviceId = -1;
+    chunk.deviceChunkIndex = -1;
+    chunk.databaseChunkIndex = -1;
+    chunk.databaseChunkCount = 0;
+    chunk.layoutMode = static_cast<int32_t>(FwbwGpuDbResidencyLayoutMode::Auto);
+    chunk.status = static_cast<int32_t>(status);
+    chunk.fallbackReason = static_cast<int32_t>(fallbackReason);
+}
+
+void clearDbResidencyDevicePlan(
+    FwbwGpuDbResidencyDevicePlan& plan,
+    int32_t deviceId,
+    FwbwGpuStatus status,
+    FwbwGpuDbResidencyFallbackReason fallbackReason
+) {
+    std::memset(&plan, 0, sizeof(plan));
+    plan.status = static_cast<int32_t>(status);
+    plan.fallbackReason = static_cast<int32_t>(fallbackReason);
+    plan.deviceId = deviceId;
+    plan.defaultUnchanged = 1;
+    plan.productionDispatchUnchanged = 1;
+}
+
+void clearDbResidencyPlan(
+    FwbwGpuDbResidencyPlan& plan,
+    FwbwGpuStatus status,
+    FwbwGpuDbResidencyFallbackReason fallbackReason
+) {
+    std::memset(&plan, 0, sizeof(plan));
+    plan.status = static_cast<int32_t>(status);
+    plan.fallbackReason = static_cast<int32_t>(fallbackReason);
+    plan.deterministic = 1;
+    plan.serverModeEnabled = 0;
+    plan.serverModeScaffoldingOnly = 0;
+    plan.defaultUnchanged = 1;
+    plan.productionDispatchUnchanged = 1;
+    copyFixedString(
+        plan.notes,
+        FWBW_GPU_DB_RESIDENCY_NOTE_CAPACITY,
+        "V9.3 db_residency_chunking_planner_only; no_server_daemon_or_production_dispatch_hook"
+    );
+}
+
+uint64_t alignUpUint64(uint64_t value, uint64_t alignment, bool& ok) {
+    if (!ok) {
+        return 0;
+    }
+    if (alignment <= 1) {
+        return value;
+    }
+    const uint64_t remainder = value % alignment;
+    if (remainder == 0) {
+        return value;
+    }
+    const uint64_t increment = alignment - remainder;
+    uint64_t out = 0;
+    if (!checkedAdd(value, increment, out)) {
+        ok = false;
+        return 0;
+    }
+    return out;
+}
+
+uint64_t ceilDivUint64(uint64_t value, uint64_t divisor) {
+    if (value == 0) {
+        return 0;
+    }
+    return value / divisor + (value % divisor == 0 ? 0ULL : 1ULL);
+}
+
+uint64_t mulDivFloorUint64(uint64_t value, uint64_t numerator, uint64_t denominator, bool& ok) {
+    if (!ok) {
+        return 0;
+    }
+    if (denominator == 0 || numerator > denominator) {
+        ok = false;
+        return 0;
+    }
+#if defined(__SIZEOF_INT128__)
+    const unsigned __int128 product =
+        static_cast<unsigned __int128>(value) * static_cast<unsigned __int128>(numerator);
+    return static_cast<uint64_t>(product / static_cast<unsigned __int128>(denominator));
+#else
+    const uint64_t whole = value / denominator;
+    const uint64_t remainder = value % denominator;
+    uint64_t wholePart = 0;
+    if (!checkedMul(whole, numerator, wholePart)) {
+        ok = false;
+        return 0;
+    }
+    long double fractional =
+        (static_cast<long double>(remainder) * static_cast<long double>(numerator)) /
+        static_cast<long double>(denominator);
+    uint64_t fractionalPart = static_cast<uint64_t>(fractional);
+    uint64_t out = 0;
+    if (!checkedAdd(wholePart, fractionalPart, out)) {
+        ok = false;
+        return 0;
+    }
+    return out;
+#endif
+}
+
+uint64_t proportionalPrefix(uint64_t total, uint64_t index, uint64_t denominator, bool& ok) {
+    if (denominator == 0 || index > denominator) {
+        ok = false;
+        return 0;
+    }
+    if (index == 0 || total == 0) {
+        return 0;
+    }
+    if (index == denominator) {
+        return total;
+    }
+    return mulDivFloorUint64(total, index, denominator, ok);
+}
+
+bool dbResidencyCompactBytes(const FwbwGpuDbResidencyInput& input, uint64_t& out) {
+    uint64_t total = 0;
+    if (!checkedAdd(total, input.structureCoordinateBytes, total) ||
+        !checkedAdd(total, input.sequenceProfileBytes, total) ||
+        !checkedAdd(total, input.featureBytes, total) ||
+        !checkedAdd(total, input.scoreMatrixSupportBytes, total) ||
+        !checkedAdd(total, input.alignmentMetadataBytes, total)) {
+        return false;
+    }
+    out = total;
+    return true;
+}
+
+FwbwGpuStatus validateDbResidencyInput(const FwbwGpuDbResidencyInput& input, uint64_t& compactBytes) {
+    compactBytes = 0;
+    if (input.databaseId < 0 ||
+        input.totalResidues == 0 ||
+        input.totalEntries == 0 ||
+        !isSupportedDbResidencyLayoutMode(input.layoutMode)) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (input.totalFeatureValues == 0 && input.featureBytes != 0) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (!dbResidencyCompactBytes(input, compactBytes)) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    if (compactBytes == 0) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (input.compactBytes != 0 && input.compactBytes != compactBytes) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+struct DbResidencyByteEstimate {
+    uint64_t compactBytes;
+    uint64_t paddedBytes;
+    uint64_t selectedBytes;
+};
+
+FwbwGpuStatus estimateDbResidencyRangeBytes(
+    const FwbwGpuDbResidencyInput& input,
+    const FwbwGpuDbResidencyConfig& config,
+    uint64_t residueBegin,
+    uint64_t residueEnd,
+    uint64_t entryBegin,
+    uint64_t entryEnd,
+    uint64_t featureBegin,
+    uint64_t featureEnd,
+    DbResidencyByteEstimate& out
+) {
+    std::memset(&out, 0, sizeof(out));
+    if (residueEnd <= residueBegin || residueEnd > input.totalResidues ||
+        entryEnd < entryBegin || entryEnd > input.totalEntries ||
+        featureEnd < featureBegin || featureEnd > input.totalFeatureValues) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    bool ok = true;
+    const uint64_t structureBegin = proportionalPrefix(input.structureCoordinateBytes, residueBegin, input.totalResidues, ok);
+    const uint64_t structureEnd = proportionalPrefix(input.structureCoordinateBytes, residueEnd, input.totalResidues, ok);
+    const uint64_t sequenceBegin = proportionalPrefix(input.sequenceProfileBytes, residueBegin, input.totalResidues, ok);
+    const uint64_t sequenceEnd = proportionalPrefix(input.sequenceProfileBytes, residueEnd, input.totalResidues, ok);
+    const uint64_t scoreBegin = proportionalPrefix(input.scoreMatrixSupportBytes, residueBegin, input.totalResidues, ok);
+    const uint64_t scoreEnd = proportionalPrefix(input.scoreMatrixSupportBytes, residueEnd, input.totalResidues, ok);
+    const uint64_t featureByteBegin = input.totalFeatureValues > 0
+        ? proportionalPrefix(input.featureBytes, featureBegin, input.totalFeatureValues, ok)
+        : 0;
+    const uint64_t featureByteEnd = input.totalFeatureValues > 0
+        ? proportionalPrefix(input.featureBytes, featureEnd, input.totalFeatureValues, ok)
+        : 0;
+    const uint64_t metadataBegin = proportionalPrefix(input.alignmentMetadataBytes, entryBegin, input.totalEntries, ok);
+    const uint64_t metadataEnd = proportionalPrefix(input.alignmentMetadataBytes, entryEnd, input.totalEntries, ok);
+    if (!ok) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+
+    uint64_t compact = 0;
+    if (!checkedAdd(compact, structureEnd - structureBegin, compact) ||
+        !checkedAdd(compact, sequenceEnd - sequenceBegin, compact) ||
+        !checkedAdd(compact, scoreEnd - scoreBegin, compact) ||
+        !checkedAdd(compact, featureByteEnd - featureByteBegin, compact) ||
+        !checkedAdd(compact, metadataEnd - metadataBegin, compact)) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+
+    const uint64_t residuePayloadBytes = input.structureCoordinateBytes +
+                                         input.sequenceProfileBytes +
+                                         input.scoreMatrixSupportBytes;
+    const uint64_t bytesPerResidue = ceilDivUint64(residuePayloadBytes, input.totalResidues);
+    const uint64_t bytesPerFeature = input.totalFeatureValues > 0
+        ? ceilDivUint64(input.featureBytes, input.totalFeatureValues)
+        : 0;
+    const uint64_t bytesPerEntry = ceilDivUint64(input.alignmentMetadataBytes, input.totalEntries);
+    const uint64_t residueCount = residueEnd - residueBegin;
+    const uint64_t entryCount = entryEnd - entryBegin;
+    const uint64_t featureCount = featureEnd - featureBegin;
+
+    ok = true;
+    const uint64_t paddedResidues = alignUpUint64(residueCount, config.paddedResidueAlignment, ok);
+    const uint64_t paddedEntries = alignUpUint64(entryCount, config.paddedEntryAlignment, ok);
+    const uint64_t paddedFeatures = alignUpUint64(featureCount, config.paddedFeatureAlignment, ok);
+    if (!ok) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+
+    uint64_t residuePadBytes = 0;
+    uint64_t entryPadBytes = 0;
+    uint64_t featurePadBytes = 0;
+    if (!checkedMul(paddedResidues - residueCount, bytesPerResidue, residuePadBytes) ||
+        !checkedMul(paddedEntries - entryCount, bytesPerEntry, entryPadBytes) ||
+        !checkedMul(paddedFeatures - featureCount, bytesPerFeature, featurePadBytes)) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    uint64_t padded = compact;
+    if (!checkedAdd(padded, residuePadBytes, padded) ||
+        !checkedAdd(padded, entryPadBytes, padded) ||
+        !checkedAdd(padded, featurePadBytes, padded)) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+
+    out.compactBytes = compact;
+    out.paddedBytes = padded;
+    out.selectedBytes = compact;
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus estimateDbResidencyWholeBytes(
+    const FwbwGpuDbResidencyInput& input,
+    const FwbwGpuDbResidencyConfig& config,
+    DbResidencyByteEstimate& out
+) {
+    return estimateDbResidencyRangeBytes(
+        input,
+        config,
+        0,
+        input.totalResidues,
+        0,
+        input.totalEntries,
+        0,
+        input.totalFeatureValues,
+        out
+    );
+}
+
+FwbwGpuDbResidencyLayoutMode chooseDbResidencyLayout(
+    const FwbwGpuDbResidencyInput& input,
+    const FwbwGpuDbResidencyConfig& config,
+    uint64_t memoryBudgetBytes,
+    const DbResidencyByteEstimate& wholeBytes
+) {
+    const FwbwGpuDbResidencyLayoutMode requested =
+        static_cast<FwbwGpuDbResidencyLayoutMode>(input.layoutMode);
+    if (requested == FwbwGpuDbResidencyLayoutMode::Compact ||
+        requested == FwbwGpuDbResidencyLayoutMode::Padded) {
+        return requested;
+    }
+    if (wholeBytes.compactBytes == 0 || wholeBytes.paddedBytes < wholeBytes.compactBytes) {
+        return FwbwGpuDbResidencyLayoutMode::Compact;
+    }
+    const uint64_t overhead = wholeBytes.paddedBytes - wholeBytes.compactBytes;
+    const uint64_t overheadPermille =
+        (overhead <= std::numeric_limits<uint64_t>::max() / 1000ULL)
+            ? (overhead * 1000ULL) / wholeBytes.compactBytes
+            : std::numeric_limits<uint64_t>::max();
+    if (wholeBytes.paddedBytes <= memoryBudgetBytes &&
+        overheadPermille <= static_cast<uint64_t>(config.maxAutoPaddedOverheadPermille)) {
+        return FwbwGpuDbResidencyLayoutMode::Padded;
+    }
+    return FwbwGpuDbResidencyLayoutMode::Compact;
+}
+
+uint64_t dbResidencySelectedBytes(const DbResidencyByteEstimate& bytes, FwbwGpuDbResidencyLayoutMode layout) {
+    return layout == FwbwGpuDbResidencyLayoutMode::Padded ? bytes.paddedBytes : bytes.compactBytes;
+}
+
+uint64_t saturatingMulUint64(uint64_t lhs, uint64_t rhs) {
+    uint64_t out = 0;
+    if (!checkedMul(lhs, rhs, out)) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return out;
+}
+
+uint64_t saturatingAddUint64(uint64_t lhs, uint64_t rhs) {
+    uint64_t out = 0;
+    if (!checkedAdd(lhs, rhs, out)) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return out;
+}
+
+uint64_t dbResidencyAvoidedBytes(uint64_t firstUseBytes, int32_t repeatedSearchCount) {
+    if (repeatedSearchCount <= 1) {
+        return 0;
+    }
+    return saturatingMulUint64(firstUseBytes, static_cast<uint64_t>(repeatedSearchCount - 1));
+}
+
+void hashDbResidencyUint64(uint64_t& hash, uint64_t value) {
+    static const uint64_t prime = 1099511628211ULL;
+    for (int i = 0; i < 8; ++i) {
+        hash ^= static_cast<uint8_t>((value >> (i * 8)) & 0xffU);
+        hash *= prime;
+    }
+}
+
+uint64_t computeDbResidencyPlanId(
+    const FwbwGpuDbResidencyInput* databases,
+    int32_t databaseCount,
+    const FwbwGpuDbResidencyDevice* devices,
+    int32_t deviceCount,
+    const FwbwGpuDbResidencyConfig& config
+) {
+    uint64_t hash = 1469598103934665603ULL ^ config.planIdSeed;
+    hashDbResidencyUint64(hash, static_cast<uint64_t>(databaseCount));
+    hashDbResidencyUint64(hash, static_cast<uint64_t>(deviceCount));
+    hashDbResidencyUint64(hash, static_cast<uint64_t>(config.memoryBudgetPermille));
+    hashDbResidencyUint64(hash, static_cast<uint64_t>(config.memoryReserveBytes));
+    hashDbResidencyUint64(hash, static_cast<uint64_t>(config.paddedResidueAlignment));
+    hashDbResidencyUint64(hash, static_cast<uint64_t>(config.paddedEntryAlignment));
+    hashDbResidencyUint64(hash, static_cast<uint64_t>(config.paddedFeatureAlignment));
+    hashDbResidencyUint64(hash, static_cast<uint64_t>(config.maxAutoPaddedOverheadPermille));
+    hashDbResidencyUint64(hash, static_cast<uint64_t>(config.repeatedSearchCount));
+    for (int32_t i = 0; i < databaseCount; ++i) {
+        const FwbwGpuDbResidencyInput& db = databases[i];
+        hashDbResidencyUint64(hash, static_cast<uint64_t>(db.databaseId));
+        hashDbResidencyUint64(hash, db.totalResidues);
+        hashDbResidencyUint64(hash, db.totalEntries);
+        hashDbResidencyUint64(hash, db.totalFeatureValues);
+        hashDbResidencyUint64(hash, db.structureCoordinateBytes);
+        hashDbResidencyUint64(hash, db.sequenceProfileBytes);
+        hashDbResidencyUint64(hash, db.featureBytes);
+        hashDbResidencyUint64(hash, db.scoreMatrixSupportBytes);
+        hashDbResidencyUint64(hash, db.alignmentMetadataBytes);
+        hashDbResidencyUint64(hash, static_cast<uint64_t>(db.layoutMode));
+    }
+    for (int32_t i = 0; i < deviceCount; ++i) {
+        const FwbwGpuDbResidencyDevice& device = devices[i];
+        hashDbResidencyUint64(hash, static_cast<uint64_t>(device.deviceId));
+        hashDbResidencyUint64(hash, device.memoryBudgetBytes);
+        hashDbResidencyUint64(hash, device.candidateShardBudgetBytes);
+        hashDbResidencyUint64(hash, device.totalGlobalMemBytes);
+        hashDbResidencyUint64(hash, static_cast<uint64_t>(device.simulated));
+    }
+    return hash == 0 ? 1ULL : hash;
+}
+
+FwbwGpuStatus appendDbResidencyChunk(
+    FwbwGpuDbResidencyChunk* outputChunks,
+    int32_t outputChunkCapacity,
+    FwbwGpuDbResidencyPlan& plan,
+    const FwbwGpuDbResidencyChunk& chunk
+) {
+    if (outputChunkCapacity < 0) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (plan.outputChunkCount >= outputChunkCapacity) {
+        plan.status = static_cast<int32_t>(FwbwGpuStatus::BufferTooSmall);
+        plan.fallbackReason = static_cast<int32_t>(FwbwGpuDbResidencyFallbackReason::BufferTooSmall);
+        return FwbwGpuStatus::BufferTooSmall;
+    }
+    if (outputChunks == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    outputChunks[plan.outputChunkCount] = chunk;
+    outputChunks[plan.outputChunkCount].planChunkIndex = plan.outputChunkCount;
+    ++plan.outputChunkCount;
+    return FwbwGpuStatus::Ok;
+}
+
+void dbResidencyRangesForResidues(
+    const FwbwGpuDbResidencyInput& input,
+    uint64_t residueBegin,
+    uint64_t residueEnd,
+    uint64_t& entryBegin,
+    uint64_t& entryEnd,
+    uint64_t& featureBegin,
+    uint64_t& featureEnd,
+    bool& ok
+) {
+    entryBegin = proportionalPrefix(input.totalEntries, residueBegin, input.totalResidues, ok);
+    entryEnd = proportionalPrefix(input.totalEntries, residueEnd, input.totalResidues, ok);
+    featureBegin = input.totalFeatureValues > 0
+        ? proportionalPrefix(input.totalFeatureValues, residueBegin, input.totalResidues, ok)
+        : 0;
+    featureEnd = input.totalFeatureValues > 0
+        ? proportionalPrefix(input.totalFeatureValues, residueEnd, input.totalResidues, ok)
+        : 0;
+}
+
+FwbwGpuStatus makeDbResidencyChunkForRange(
+    const FwbwGpuDbResidencyInput& db,
+    const FwbwGpuDbResidencyConfig& config,
+    const FwbwGpuDbResidencyDevice& device,
+    FwbwGpuDbResidencyLayoutMode layout,
+    uint64_t residueBegin,
+    uint64_t residueEnd,
+    int32_t deviceChunkIndex,
+    int32_t databaseChunkIndex,
+    int32_t databaseChunkCount,
+    uint64_t cacheGeneration,
+    uint64_t planId,
+    FwbwGpuDbResidencyChunk& chunk
+) {
+    clearDbResidencyChunk(chunk, FwbwGpuStatus::Ok, FwbwGpuDbResidencyFallbackReason::None);
+    bool ok = true;
+    uint64_t entryBegin = 0;
+    uint64_t entryEnd = 0;
+    uint64_t featureBegin = 0;
+    uint64_t featureEnd = 0;
+    dbResidencyRangesForResidues(db, residueBegin, residueEnd, entryBegin, entryEnd, featureBegin, featureEnd, ok);
+    if (!ok) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+
+    DbResidencyByteEstimate bytes;
+    FwbwGpuStatus status = estimateDbResidencyRangeBytes(
+        db,
+        config,
+        residueBegin,
+        residueEnd,
+        entryBegin,
+        entryEnd,
+        featureBegin,
+        featureEnd,
+        bytes
+    );
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    const uint64_t selectedBytes = dbResidencySelectedBytes(bytes, layout);
+    chunk.databaseId = db.databaseId;
+    chunk.deviceId = device.deviceId;
+    chunk.deviceChunkIndex = deviceChunkIndex;
+    chunk.databaseChunkIndex = databaseChunkIndex;
+    chunk.databaseChunkCount = databaseChunkCount;
+    chunk.layoutMode = static_cast<int32_t>(layout);
+    chunk.residueBegin = residueBegin;
+    chunk.residueEnd = residueEnd;
+    chunk.entryBegin = entryBegin;
+    chunk.entryEnd = entryEnd;
+    chunk.featureBegin = featureBegin;
+    chunk.featureEnd = featureEnd;
+    chunk.compactBytes = bytes.compactBytes;
+    chunk.paddedBytes = bytes.paddedBytes;
+    chunk.residentBytes = selectedBytes;
+    chunk.memoryBudgetBytes = device.memoryBudgetBytes;
+    chunk.firstUseTransferBytes = selectedBytes;
+    chunk.reuseCount = config.repeatedSearchCount > 1 ? config.repeatedSearchCount - 1 : 0;
+    chunk.repeatedSearchAvoidedTransferBytes = dbResidencyAvoidedBytes(selectedBytes, config.repeatedSearchCount);
+    chunk.cacheGeneration = cacheGeneration;
+    chunk.planId = planId;
+    return FwbwGpuStatus::Ok;
+}
+
 bool parseIntegrationMode(const char* value, FwbwGpuIntegrationMode& mode) {
     if (value == nullptr || tokenEquals(value, "0") || tokenEquals(value, "off") ||
         tokenEquals(value, "false") || tokenEquals(value, "cpu") || tokenEquals(value, "disabled")) {
@@ -4738,6 +5291,525 @@ FwbwGpuStatus buildFwbwGpuCandidateShardMergeMetadata(
         : FwbwGpuStatus::BufferTooSmall;
     stats.status = static_cast<int32_t>(status);
     return status;
+}
+
+FwbwGpuDbResidencyConfig defaultFwbwGpuDbResidencyConfig() {
+    FwbwGpuDbResidencyConfig config;
+    config.memoryBudgetPermille = 650;
+    config.memoryReserveBytes = 512ULL * 1024ULL * 1024ULL;
+    config.paddedResidueAlignment = 32;
+    config.paddedEntryAlignment = 8;
+    config.paddedFeatureAlignment = 32;
+    config.maxAutoPaddedOverheadPermille = 125;
+    config.repeatedSearchCount = 1;
+    config.serverModeRequested = 0;
+    config.planIdSeed = 0;
+    config.cacheGenerationStart = 1;
+    return config;
+}
+
+const char* fwbwGpuDbResidencyLayoutModeName(FwbwGpuDbResidencyLayoutMode mode) {
+    switch (mode) {
+        case FwbwGpuDbResidencyLayoutMode::Compact: return "compact";
+        case FwbwGpuDbResidencyLayoutMode::Padded: return "padded";
+        case FwbwGpuDbResidencyLayoutMode::Auto: return "auto";
+    }
+    return "unknown";
+}
+
+const char* fwbwGpuDbResidencyFallbackReasonName(FwbwGpuDbResidencyFallbackReason reason) {
+    switch (reason) {
+        case FwbwGpuDbResidencyFallbackReason::None: return "none";
+        case FwbwGpuDbResidencyFallbackReason::InvalidDatabase: return "invalid-database";
+        case FwbwGpuDbResidencyFallbackReason::InvalidDevice: return "invalid-device";
+        case FwbwGpuDbResidencyFallbackReason::NoSelectedDevice: return "no-selected-device";
+        case FwbwGpuDbResidencyFallbackReason::BufferTooSmall: return "buffer-too-small";
+        case FwbwGpuDbResidencyFallbackReason::BudgetTooSmall: return "budget-too-small";
+        case FwbwGpuDbResidencyFallbackReason::LayoutTooLarge: return "layout-too-large";
+        case FwbwGpuDbResidencyFallbackReason::UnsupportedLayout: return "unsupported-layout";
+        case FwbwGpuDbResidencyFallbackReason::ServerModeDeferred: return "server-mode-deferred";
+    }
+    return "unknown";
+}
+
+FwbwGpuStatus estimateFwbwGpuDbResidencyInput(
+    int32_t databaseId,
+    uint64_t totalResidues,
+    uint64_t totalEntries,
+    uint64_t totalFeatureValues,
+    uint64_t structureCoordinateBytes,
+    uint64_t sequenceProfileBytes,
+    uint64_t featureBytes,
+    uint64_t scoreMatrixSupportBytes,
+    uint64_t alignmentMetadataBytes,
+    FwbwGpuDbResidencyLayoutMode layoutMode,
+    FwbwGpuDbResidencyInput* outputInput
+) {
+    if (outputInput == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    clearDbResidencyInput(*outputInput, FwbwGpuStatus::InvalidInput);
+    outputInput->databaseId = databaseId;
+    outputInput->totalResidues = totalResidues;
+    outputInput->totalEntries = totalEntries;
+    outputInput->totalFeatureValues = totalFeatureValues;
+    outputInput->structureCoordinateBytes = structureCoordinateBytes;
+    outputInput->sequenceProfileBytes = sequenceProfileBytes;
+    outputInput->featureBytes = featureBytes;
+    outputInput->scoreMatrixSupportBytes = scoreMatrixSupportBytes;
+    outputInput->alignmentMetadataBytes = alignmentMetadataBytes;
+    outputInput->scoreMatrixSupportPresent = scoreMatrixSupportBytes != 0 ? 1 : 0;
+    outputInput->layoutMode = static_cast<int32_t>(layoutMode);
+
+    uint64_t compactBytes = 0;
+    const FwbwGpuStatus status = validateDbResidencyInput(*outputInput, compactBytes);
+    outputInput->compactBytes = compactBytes;
+    outputInput->status = static_cast<int32_t>(status);
+    return status;
+}
+
+FwbwGpuStatus buildFwbwGpuDbResidencyDevicesFromSelection(
+    const FwbwGpuDeviceDiscovery& discovery,
+    const FwbwGpuDeviceSelection& selection,
+    const FwbwGpuDbResidencyConfig& inputConfig,
+    FwbwGpuDbResidencyDevice* outputDevices,
+    int32_t outputCapacity,
+    int32_t* outputDeviceCount
+) {
+    if (outputDeviceCount == nullptr || outputCapacity < 0 ||
+        (outputCapacity > 0 && outputDevices == nullptr)) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    *outputDeviceCount = 0;
+    const FwbwGpuStatus discoveryStatus = static_cast<FwbwGpuStatus>(discovery.status);
+    if (discoveryStatus != FwbwGpuStatus::Ok) {
+        return discoveryStatus;
+    }
+    const FwbwGpuStatus selectionStatus = static_cast<FwbwGpuStatus>(selection.status);
+    if (selectionStatus != FwbwGpuStatus::Ok) {
+        return selectionStatus;
+    }
+    if (selection.selectedDeviceCount <= 0) {
+        return FwbwGpuStatus::CudaUnavailable;
+    }
+    if (outputCapacity < selection.selectedDeviceCount) {
+        return FwbwGpuStatus::BufferTooSmall;
+    }
+
+    const FwbwGpuDbResidencyConfig config = normalizeDbResidencyConfig(inputConfig);
+    for (int32_t i = 0; i < selection.selectedDeviceCount; ++i) {
+        const int32_t selectedDeviceId = selection.deviceIds[i];
+        const FwbwGpuDeviceProperties* properties = nullptr;
+        for (int32_t j = 0; j < discovery.storedDeviceCount; ++j) {
+            if (discovery.devices[j].deviceId == selectedDeviceId) {
+                properties = &discovery.devices[j];
+                break;
+            }
+        }
+        if (properties == nullptr) {
+            return FwbwGpuStatus::InvalidInput;
+        }
+        FwbwGpuDbResidencyDevice& device = outputDevices[i];
+        clearDbResidencyDevice(device, selectedDeviceId, FwbwGpuStatus::Ok);
+        device.runtimeDeviceCount = discovery.runtimeDeviceCount;
+        device.selected = 1;
+        device.simulated = 0;
+        device.totalGlobalMemBytes = properties->totalGlobalMemBytes;
+        device.memoryBudgetBytes = conservativeDbResidencyMemoryBudget(properties->totalGlobalMemBytes, config);
+        device.multiprocessorCount = properties->multiprocessorCount;
+        device.computeCapabilityMajor = properties->computeCapabilityMajor;
+        device.computeCapabilityMinor = properties->computeCapabilityMinor;
+        if (device.memoryBudgetBytes == 0) {
+            device.status = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+            return FwbwGpuStatus::InvalidInput;
+        }
+        ++(*outputDeviceCount);
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus buildFwbwGpuDbResidencyDevicesFromCandidateShards(
+    const FwbwGpuCandidateShardDevice* shardDevices,
+    int32_t shardDeviceCount,
+    const FwbwGpuDbResidencyConfig& inputConfig,
+    FwbwGpuDbResidencyDevice* outputDevices,
+    int32_t outputCapacity,
+    int32_t* outputDeviceCount
+) {
+    if (outputDeviceCount == nullptr || shardDeviceCount < 0 || outputCapacity < 0 ||
+        (shardDeviceCount > 0 && shardDevices == nullptr) ||
+        (outputCapacity > 0 && outputDevices == nullptr)) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    *outputDeviceCount = 0;
+    if (outputCapacity < shardDeviceCount) {
+        return FwbwGpuStatus::BufferTooSmall;
+    }
+
+    const FwbwGpuDbResidencyConfig config = normalizeDbResidencyConfig(inputConfig);
+    for (int32_t i = 0; i < shardDeviceCount; ++i) {
+        const FwbwGpuCandidateShardDevice& shardDevice = shardDevices[i];
+        FwbwGpuDbResidencyDevice& device = outputDevices[i];
+        clearDbResidencyDevice(device, shardDevice.deviceId, static_cast<FwbwGpuStatus>(shardDevice.status));
+        device.runtimeDeviceCount = shardDevice.runtimeDeviceCount;
+        device.selected = shardDevice.selected;
+        device.simulated = shardDevice.simulated;
+        device.totalGlobalMemBytes = shardDevice.totalGlobalMemBytes;
+        device.candidateShardBudgetBytes = shardDevice.memoryBudgetBytes;
+        device.memoryBudgetBytes = shardDevice.memoryBudgetBytes != 0
+            ? shardDevice.memoryBudgetBytes
+            : conservativeDbResidencyMemoryBudget(shardDevice.totalGlobalMemBytes, config);
+        device.multiprocessorCount = shardDevice.multiprocessorCount;
+        device.computeCapabilityMajor = shardDevice.computeCapabilityMajor;
+        device.computeCapabilityMinor = shardDevice.computeCapabilityMinor;
+        if (static_cast<FwbwGpuStatus>(device.status) == FwbwGpuStatus::Ok && device.memoryBudgetBytes == 0) {
+            device.status = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+        }
+        ++(*outputDeviceCount);
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus planFwbwGpuDbResidency(
+    const FwbwGpuDbResidencyInput* databases,
+    int32_t databaseCount,
+    const FwbwGpuDbResidencyDevice* devices,
+    int32_t deviceCount,
+    const FwbwGpuDbResidencyConfig& inputConfig,
+    FwbwGpuDbResidencyChunk* outputChunks,
+    int32_t outputChunkCapacity,
+    FwbwGpuDbResidencyDevicePlan* outputDevicePlans,
+    int32_t outputDevicePlanCapacity,
+    FwbwGpuDbResidencyPlan* outputPlan
+) {
+    if (outputPlan == nullptr || databaseCount < 0 || deviceCount < 0 ||
+        outputChunkCapacity < 0 || outputDevicePlanCapacity < 0 ||
+        (databaseCount > 0 && databases == nullptr) ||
+        (deviceCount > 0 && devices == nullptr) ||
+        (outputChunkCapacity > 0 && outputChunks == nullptr) ||
+        (outputDevicePlanCapacity > 0 && outputDevicePlans == nullptr)) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    const FwbwGpuDbResidencyConfig config = normalizeDbResidencyConfig(inputConfig);
+    FwbwGpuDbResidencyPlan& plan = *outputPlan;
+    clearDbResidencyPlan(plan, FwbwGpuStatus::Ok, FwbwGpuDbResidencyFallbackReason::None);
+    plan.databaseCount = databaseCount;
+    plan.serverModeRequested = config.serverModeRequested != 0 ? 1 : 0;
+    plan.serverModeScaffoldingOnly = config.serverModeRequested != 0 ? 1 : 0;
+    plan.planId = computeDbResidencyPlanId(databases, databaseCount, devices, deviceCount, config);
+    if (config.serverModeRequested != 0) {
+        copyFixedString(
+            plan.notes,
+            FWBW_GPU_DB_RESIDENCY_NOTE_CAPACITY,
+            "V9.3 db_residency_server_mode_scaffold_only; serverModeEnabled=0 production_dispatch_unchanged"
+        );
+    }
+
+    struct PlannerDevice {
+        FwbwGpuDbResidencyDevice device;
+        FwbwGpuDbResidencyDevicePlan plan;
+    };
+
+    std::vector<PlannerDevice> plannerDevices;
+    plannerDevices.reserve(static_cast<size_t>(deviceCount));
+    FwbwGpuStatus deviceHardStatus = FwbwGpuStatus::Ok;
+    for (int32_t i = 0; i < deviceCount; ++i) {
+        const FwbwGpuDbResidencyDevice& inputDevice = devices[i];
+        if (static_cast<FwbwGpuStatus>(inputDevice.status) != FwbwGpuStatus::Ok) {
+            deviceHardStatus = static_cast<FwbwGpuStatus>(inputDevice.status);
+            continue;
+        }
+        FwbwGpuDbResidencyDevice device = inputDevice;
+        if (device.memoryBudgetBytes == 0 && device.totalGlobalMemBytes != 0) {
+            device.memoryBudgetBytes = conservativeDbResidencyMemoryBudget(device.totalGlobalMemBytes, config);
+        }
+        if (device.memoryBudgetBytes == 0) {
+            deviceHardStatus = FwbwGpuStatus::InvalidInput;
+            continue;
+        }
+        PlannerDevice plannerDevice;
+        plannerDevice.device = device;
+        const uint64_t cacheGeneration =
+            config.cacheGenerationStart + static_cast<uint64_t>(plannerDevices.size());
+        clearDbResidencyDevicePlan(
+            plannerDevice.plan,
+            device.deviceId,
+            FwbwGpuStatus::Ok,
+            FwbwGpuDbResidencyFallbackReason::None
+        );
+        plannerDevice.plan.selected = device.selected;
+        plannerDevice.plan.simulated = device.simulated;
+        plannerDevice.plan.memoryBudgetBytes = device.memoryBudgetBytes;
+        plannerDevice.plan.cacheGeneration = cacheGeneration;
+        plannerDevice.plan.planId = plan.planId;
+        plannerDevices.push_back(plannerDevice);
+    }
+
+    if (outputDevicePlanCapacity < static_cast<int32_t>(plannerDevices.size())) {
+        plan.status = static_cast<int32_t>(FwbwGpuStatus::BufferTooSmall);
+        plan.fallbackReason = static_cast<int32_t>(FwbwGpuDbResidencyFallbackReason::BufferTooSmall);
+        return FwbwGpuStatus::BufferTooSmall;
+    }
+
+    if (databaseCount == 0) {
+        plan.deviceCount = static_cast<int32_t>(plannerDevices.size());
+        for (size_t i = 0; i < plannerDevices.size(); ++i) {
+            outputDevicePlans[i] = plannerDevices[i].plan;
+        }
+        return FwbwGpuStatus::Ok;
+    }
+
+    if (plannerDevices.empty()) {
+        for (int32_t dbIndex = 0; dbIndex < databaseCount; ++dbIndex) {
+            FwbwGpuDbResidencyChunk chunk;
+            clearDbResidencyChunk(chunk, FwbwGpuStatus::CudaUnavailable, FwbwGpuDbResidencyFallbackReason::NoSelectedDevice);
+            chunk.databaseId = databases[dbIndex].databaseId;
+            FwbwGpuStatus appendStatus = appendDbResidencyChunk(outputChunks, outputChunkCapacity, plan, chunk);
+            if (appendStatus != FwbwGpuStatus::Ok) {
+                return appendStatus;
+            }
+        }
+        plan.fallbackDatabases = databaseCount;
+        plan.status = static_cast<int32_t>(deviceHardStatus == FwbwGpuStatus::Ok ? FwbwGpuStatus::CudaUnavailable : deviceHardStatus);
+        plan.fallbackReason = static_cast<int32_t>(
+            deviceHardStatus == FwbwGpuStatus::Ok ? FwbwGpuDbResidencyFallbackReason::NoSelectedDevice :
+                                                     FwbwGpuDbResidencyFallbackReason::InvalidDevice
+        );
+        return static_cast<FwbwGpuStatus>(plan.status);
+    }
+
+    FwbwGpuStatus hardStatus = FwbwGpuStatus::Ok;
+    for (int32_t dbIndex = 0; dbIndex < databaseCount; ++dbIndex) {
+        const FwbwGpuDbResidencyInput& db = databases[dbIndex];
+        uint64_t compactBytes = 0;
+        FwbwGpuStatus dbStatus = validateDbResidencyInput(db, compactBytes);
+        if (dbStatus != FwbwGpuStatus::Ok) {
+            FwbwGpuDbResidencyChunk chunk;
+            clearDbResidencyChunk(chunk, dbStatus, FwbwGpuDbResidencyFallbackReason::InvalidDatabase);
+            chunk.databaseId = db.databaseId;
+            FwbwGpuStatus appendStatus = appendDbResidencyChunk(outputChunks, outputChunkCapacity, plan, chunk);
+            if (appendStatus != FwbwGpuStatus::Ok) {
+                return appendStatus;
+            }
+            plan.fallbackDatabases++;
+            if (dbStatus == FwbwGpuStatus::InvalidInput) {
+                plan.invalidDatabases++;
+                hardStatus = FwbwGpuStatus::InvalidInput;
+            } else {
+                plan.impossibleDatabases++;
+            }
+            continue;
+        }
+
+        DbResidencyByteEstimate wholeBytes;
+        dbStatus = estimateDbResidencyWholeBytes(db, config, wholeBytes);
+        if (dbStatus != FwbwGpuStatus::Ok) {
+            FwbwGpuDbResidencyChunk chunk;
+            clearDbResidencyChunk(chunk, dbStatus, FwbwGpuDbResidencyFallbackReason::LayoutTooLarge);
+            chunk.databaseId = db.databaseId;
+            FwbwGpuStatus appendStatus = appendDbResidencyChunk(outputChunks, outputChunkCapacity, plan, chunk);
+            if (appendStatus != FwbwGpuStatus::Ok) {
+                return appendStatus;
+            }
+            plan.fallbackDatabases++;
+            plan.impossibleDatabases++;
+            continue;
+        }
+        plan.totalCompactBytes = saturatingAddUint64(plan.totalCompactBytes, wholeBytes.compactBytes);
+        plan.totalPaddedBytes = saturatingAddUint64(plan.totalPaddedBytes, wholeBytes.paddedBytes);
+
+        for (size_t deviceIndex = 0; deviceIndex < plannerDevices.size(); ++deviceIndex) {
+            PlannerDevice& plannerDevice = plannerDevices[deviceIndex];
+            const FwbwGpuDbResidencyLayoutMode layout = chooseDbResidencyLayout(
+                db,
+                config,
+                plannerDevice.device.memoryBudgetBytes,
+                wholeBytes
+            );
+            const uint64_t wholeSelectedBytes = dbResidencySelectedBytes(wholeBytes, layout);
+            const uint64_t cacheGeneration = plannerDevice.plan.cacheGeneration;
+
+            if (wholeSelectedBytes <= plannerDevice.device.memoryBudgetBytes) {
+                FwbwGpuDbResidencyChunk chunk;
+                dbStatus = makeDbResidencyChunkForRange(
+                    db,
+                    config,
+                    plannerDevice.device,
+                    layout,
+                    0,
+                    db.totalResidues,
+                    plannerDevice.plan.chunkCount,
+                    0,
+                    1,
+                    cacheGeneration,
+                    plan.planId,
+                    chunk
+                );
+                if (dbStatus != FwbwGpuStatus::Ok || chunk.residentBytes > plannerDevice.device.memoryBudgetBytes) {
+                    clearDbResidencyChunk(chunk, dbStatus, FwbwGpuDbResidencyFallbackReason::LayoutTooLarge);
+                    chunk.databaseId = db.databaseId;
+                    chunk.deviceId = plannerDevice.device.deviceId;
+                    chunk.memoryBudgetBytes = plannerDevice.device.memoryBudgetBytes;
+                }
+                FwbwGpuStatus appendStatus = appendDbResidencyChunk(outputChunks, outputChunkCapacity, plan, chunk);
+                if (appendStatus != FwbwGpuStatus::Ok) {
+                    return appendStatus;
+                }
+                if (static_cast<FwbwGpuStatus>(chunk.status) == FwbwGpuStatus::Ok) {
+                    plannerDevice.plan.chunkCount++;
+                    plannerDevice.plan.residentDatabaseCount++;
+                    plannerDevice.plan.maxResidentBytes = std::max(plannerDevice.plan.maxResidentBytes, chunk.residentBytes);
+                    plannerDevice.plan.firstUseTransferBytes = saturatingAddUint64(plannerDevice.plan.firstUseTransferBytes, chunk.firstUseTransferBytes);
+                    plannerDevice.plan.repeatedSearchAvoidedTransferBytes =
+                        saturatingAddUint64(plannerDevice.plan.repeatedSearchAvoidedTransferBytes, chunk.repeatedSearchAvoidedTransferBytes);
+                    plan.residentChunks++;
+                    if (layout == FwbwGpuDbResidencyLayoutMode::Padded) {
+                        plan.paddedChunks++;
+                    } else {
+                        plan.compactChunks++;
+                    }
+                    plan.maxResidentBytes = std::max(plan.maxResidentBytes, chunk.residentBytes);
+                    plan.firstUseTransferBytes = saturatingAddUint64(plan.firstUseTransferBytes, chunk.firstUseTransferBytes);
+                    plan.repeatedSearchAvoidedTransferBytes =
+                        saturatingAddUint64(plan.repeatedSearchAvoidedTransferBytes, chunk.repeatedSearchAvoidedTransferBytes);
+                } else {
+                    plannerDevice.plan.fallbackDatabaseCount++;
+                    plannerDevice.plan.status = chunk.status;
+                    plannerDevice.plan.fallbackReason = chunk.fallbackReason;
+                    plan.fallbackDatabases++;
+                    plan.impossibleDatabases++;
+                }
+                continue;
+            }
+
+            std::vector<FwbwGpuDbResidencyChunk> chunksForDb;
+            uint64_t residueBegin = 0;
+            bool impossible = false;
+            while (residueBegin < db.totalResidues) {
+                uint64_t low = residueBegin + 1ULL;
+                uint64_t high = db.totalResidues;
+                uint64_t best = 0;
+                while (low <= high) {
+                    const uint64_t mid = low + (high - low) / 2ULL;
+                    FwbwGpuDbResidencyChunk probe;
+                    FwbwGpuStatus probeStatus = makeDbResidencyChunkForRange(
+                        db,
+                        config,
+                        plannerDevice.device,
+                        layout,
+                        residueBegin,
+                        mid,
+                        0,
+                        0,
+                        0,
+                        cacheGeneration,
+                        plan.planId,
+                        probe
+                    );
+                    if (probeStatus == FwbwGpuStatus::Ok && probe.residentBytes <= plannerDevice.device.memoryBudgetBytes) {
+                        best = mid;
+                        if (mid == db.totalResidues) {
+                            break;
+                        }
+                        low = mid + 1ULL;
+                    } else {
+                        if (mid == 0) {
+                            break;
+                        }
+                        high = mid - 1ULL;
+                    }
+                }
+                if (best <= residueBegin) {
+                    impossible = true;
+                    break;
+                }
+                FwbwGpuDbResidencyChunk chunk;
+                dbStatus = makeDbResidencyChunkForRange(
+                    db,
+                    config,
+                    plannerDevice.device,
+                    layout,
+                    residueBegin,
+                    best,
+                    plannerDevice.plan.chunkCount + static_cast<int32_t>(chunksForDb.size()),
+                    static_cast<int32_t>(chunksForDb.size()),
+                    0,
+                    cacheGeneration,
+                    plan.planId,
+                    chunk
+                );
+                if (dbStatus != FwbwGpuStatus::Ok || chunk.residentBytes > plannerDevice.device.memoryBudgetBytes) {
+                    impossible = true;
+                    break;
+                }
+                chunksForDb.push_back(chunk);
+                residueBegin = best;
+            }
+
+            if (impossible || chunksForDb.empty()) {
+                FwbwGpuDbResidencyChunk chunk;
+                clearDbResidencyChunk(chunk, FwbwGpuStatus::TooLargeForGpu, FwbwGpuDbResidencyFallbackReason::BudgetTooSmall);
+                chunk.databaseId = db.databaseId;
+                chunk.deviceId = plannerDevice.device.deviceId;
+                chunk.layoutMode = static_cast<int32_t>(layout);
+                chunk.memoryBudgetBytes = plannerDevice.device.memoryBudgetBytes;
+                FwbwGpuStatus appendStatus = appendDbResidencyChunk(outputChunks, outputChunkCapacity, plan, chunk);
+                if (appendStatus != FwbwGpuStatus::Ok) {
+                    return appendStatus;
+                }
+                plannerDevice.plan.fallbackDatabaseCount++;
+                plannerDevice.plan.status = static_cast<int32_t>(FwbwGpuStatus::TooLargeForGpu);
+                plannerDevice.plan.fallbackReason = static_cast<int32_t>(FwbwGpuDbResidencyFallbackReason::BudgetTooSmall);
+                plan.fallbackDatabases++;
+                plan.impossibleDatabases++;
+                continue;
+            }
+
+            const int32_t chunkCountForDb = static_cast<int32_t>(chunksForDb.size());
+            for (int32_t chunkIndex = 0; chunkIndex < chunkCountForDb; ++chunkIndex) {
+                chunksForDb[chunkIndex].databaseChunkCount = chunkCountForDb;
+                FwbwGpuStatus appendStatus = appendDbResidencyChunk(
+                    outputChunks,
+                    outputChunkCapacity,
+                    plan,
+                    chunksForDb[static_cast<size_t>(chunkIndex)]
+                );
+                if (appendStatus != FwbwGpuStatus::Ok) {
+                    return appendStatus;
+                }
+                const FwbwGpuDbResidencyChunk& chunk = chunksForDb[static_cast<size_t>(chunkIndex)];
+                plannerDevice.plan.chunkCount++;
+                plannerDevice.plan.maxResidentBytes = std::max(plannerDevice.plan.maxResidentBytes, chunk.residentBytes);
+                plannerDevice.plan.firstUseTransferBytes = saturatingAddUint64(plannerDevice.plan.firstUseTransferBytes, chunk.firstUseTransferBytes);
+                plannerDevice.plan.repeatedSearchAvoidedTransferBytes =
+                    saturatingAddUint64(plannerDevice.plan.repeatedSearchAvoidedTransferBytes, chunk.repeatedSearchAvoidedTransferBytes);
+                plan.residentChunks++;
+                if (layout == FwbwGpuDbResidencyLayoutMode::Padded) {
+                    plan.paddedChunks++;
+                } else {
+                    plan.compactChunks++;
+                }
+                plan.maxResidentBytes = std::max(plan.maxResidentBytes, chunk.residentBytes);
+                plan.firstUseTransferBytes = saturatingAddUint64(plan.firstUseTransferBytes, chunk.firstUseTransferBytes);
+                plan.repeatedSearchAvoidedTransferBytes =
+                    saturatingAddUint64(plan.repeatedSearchAvoidedTransferBytes, chunk.repeatedSearchAvoidedTransferBytes);
+            }
+            plannerDevice.plan.residentDatabaseCount++;
+            plannerDevice.plan.chunkedDatabaseCount++;
+            plan.chunkedDatabases++;
+        }
+    }
+
+    plan.deviceCount = static_cast<int32_t>(plannerDevices.size());
+    for (size_t i = 0; i < plannerDevices.size(); ++i) {
+        outputDevicePlans[i] = plannerDevices[i].plan;
+    }
+    plan.status = static_cast<int32_t>(hardStatus);
+    if (hardStatus != FwbwGpuStatus::Ok && plan.fallbackReason == static_cast<int32_t>(FwbwGpuDbResidencyFallbackReason::None)) {
+        plan.fallbackReason = static_cast<int32_t>(FwbwGpuDbResidencyFallbackReason::InvalidDatabase);
+    }
+    return hardStatus;
 }
 
 FwbwGpuStatus configureFwbwGpuIntegrationFromCli(

@@ -6847,6 +6847,447 @@ static bool runCandidateShardingTests() {
     return ok;
 }
 
+static FwbwGpuDbResidencyDevice makeSimulatedDbResidencyDevice(
+    int32_t deviceId,
+    uint64_t memoryBudgetBytes
+) {
+    FwbwGpuDbResidencyDevice device;
+    std::memset(&device, 0, sizeof(device));
+    device.deviceId = deviceId;
+    device.runtimeDeviceCount = 0;
+    device.selected = 1;
+    device.simulated = 1;
+    device.totalGlobalMemBytes = memoryBudgetBytes;
+    device.memoryBudgetBytes = memoryBudgetBytes;
+    device.multiprocessorCount = 64;
+    device.computeCapabilityMajor = 8;
+    device.computeCapabilityMinor = 9;
+    device.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    return device;
+}
+
+static FwbwGpuDbResidencyInput makeDbResidencyInput(
+    int32_t databaseId,
+    uint64_t totalResidues,
+    uint64_t totalEntries,
+    uint64_t totalFeatureValues,
+    uint64_t structureCoordinateBytes,
+    uint64_t sequenceProfileBytes,
+    uint64_t featureBytes,
+    uint64_t scoreMatrixSupportBytes,
+    uint64_t alignmentMetadataBytes,
+    FwbwGpuDbResidencyLayoutMode layoutMode
+) {
+    FwbwGpuDbResidencyInput input;
+    const FwbwGpuStatus status = estimateFwbwGpuDbResidencyInput(
+        databaseId,
+        totalResidues,
+        totalEntries,
+        totalFeatureValues,
+        structureCoordinateBytes,
+        sequenceProfileBytes,
+        featureBytes,
+        scoreMatrixSupportBytes,
+        alignmentMetadataBytes,
+        layoutMode,
+        &input
+    );
+    input.status = static_cast<int32_t>(status);
+    return input;
+}
+
+static bool runDbResidencyPlan(
+    const std::vector<FwbwGpuDbResidencyInput>& databases,
+    const std::vector<FwbwGpuDbResidencyDevice>& devices,
+    const FwbwGpuDbResidencyConfig& config,
+    int32_t chunkCapacity,
+    std::vector<FwbwGpuDbResidencyChunk>& chunks,
+    std::vector<FwbwGpuDbResidencyDevicePlan>& devicePlans,
+    FwbwGpuDbResidencyPlan& plan,
+    FwbwGpuStatus expectedStatus
+) {
+    chunks.assign(static_cast<size_t>(chunkCapacity), FwbwGpuDbResidencyChunk());
+    devicePlans.assign(devices.size(), FwbwGpuDbResidencyDevicePlan());
+    const FwbwGpuStatus status = planFwbwGpuDbResidency(
+        databases.data(),
+        static_cast<int32_t>(databases.size()),
+        devices.data(),
+        static_cast<int32_t>(devices.size()),
+        config,
+        chunks.data(),
+        static_cast<int32_t>(chunks.size()),
+        devicePlans.data(),
+        static_cast<int32_t>(devicePlans.size()),
+        &plan
+    );
+    chunks.resize(static_cast<size_t>(std::max(0, plan.outputChunkCount)));
+    return status == expectedStatus && static_cast<FwbwGpuStatus>(plan.status) == expectedStatus;
+}
+
+static bool sameDbResidencyChunks(
+    const std::vector<FwbwGpuDbResidencyChunk>& first,
+    const std::vector<FwbwGpuDbResidencyChunk>& second
+) {
+    if (first.size() != second.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < first.size(); ++i) {
+        if (first[i].databaseId != second[i].databaseId ||
+            first[i].deviceId != second[i].deviceId ||
+            first[i].databaseChunkIndex != second[i].databaseChunkIndex ||
+            first[i].databaseChunkCount != second[i].databaseChunkCount ||
+            first[i].layoutMode != second[i].layoutMode ||
+            first[i].status != second[i].status ||
+            first[i].residueBegin != second[i].residueBegin ||
+            first[i].residueEnd != second[i].residueEnd ||
+            first[i].entryBegin != second[i].entryBegin ||
+            first[i].entryEnd != second[i].entryEnd ||
+            first[i].residentBytes != second[i].residentBytes ||
+            first[i].firstUseTransferBytes != second[i].firstUseTransferBytes) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool runDbResidencyTests() {
+    bool ok = true;
+    FwbwGpuDbResidencyConfig config = defaultFwbwGpuDbResidencyConfig();
+
+    {
+        std::vector<FwbwGpuDbResidencyInput> databases;
+        databases.push_back(makeDbResidencyInput(10, 100, 10, 50, 1600, 100, 200, 0, 320, FwbwGpuDbResidencyLayoutMode::Compact));
+        std::vector<FwbwGpuDbResidencyDevice> devices;
+        devices.push_back(makeSimulatedDbResidencyDevice(0, 1024ULL * 1024ULL));
+        std::vector<FwbwGpuDbResidencyChunk> chunks;
+        std::vector<FwbwGpuDbResidencyDevicePlan> devicePlans;
+        FwbwGpuDbResidencyPlan plan;
+        bool pass = runDbResidencyPlan(databases, devices, config, 8, chunks, devicePlans, plan, FwbwGpuStatus::Ok);
+        pass = pass &&
+               chunks.size() == 1 &&
+               chunks[0].databaseId == 10 &&
+               chunks[0].deviceId == 0 &&
+               chunks[0].layoutMode == static_cast<int32_t>(FwbwGpuDbResidencyLayoutMode::Compact) &&
+               chunks[0].residentBytes == databases[0].compactBytes &&
+               chunks[0].firstUseTransferBytes == chunks[0].residentBytes &&
+               plan.defaultUnchanged == 1 &&
+               plan.productionDispatchUnchanged == 1 &&
+               plan.serverModeEnabled == 0 &&
+               devicePlans[0].maxResidentBytes == chunks[0].residentBytes;
+        std::printf(
+            "db-residency-v93 phase=V9.3 case=single-device-compact status=%d(%s) chunks=%d residentBytes=%llu transferBytes=%llu defaultUnchanged=%d productionDispatchUnchanged=%d serverModeEnabled=%d %s\n",
+            plan.status,
+            tokenString(fwbwGpuStatusMessage(static_cast<FwbwGpuStatus>(plan.status))).c_str(),
+            plan.outputChunkCount,
+            static_cast<unsigned long long>(chunks.empty() ? 0ULL : chunks[0].residentBytes),
+            static_cast<unsigned long long>(plan.firstUseTransferBytes),
+            plan.defaultUnchanged,
+            plan.productionDispatchUnchanged,
+            plan.serverModeEnabled,
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
+        std::vector<FwbwGpuDbResidencyInput> databases;
+        databases.push_back(makeDbResidencyInput(11, 33, 3, 17, 528, 33, 68, 0, 96, FwbwGpuDbResidencyLayoutMode::Padded));
+        std::vector<FwbwGpuDbResidencyDevice> devices;
+        devices.push_back(makeSimulatedDbResidencyDevice(0, 1024ULL * 1024ULL));
+        std::vector<FwbwGpuDbResidencyChunk> chunks;
+        std::vector<FwbwGpuDbResidencyDevicePlan> devicePlans;
+        FwbwGpuDbResidencyPlan plan;
+        bool pass = runDbResidencyPlan(databases, devices, config, 8, chunks, devicePlans, plan, FwbwGpuStatus::Ok);
+        pass = pass &&
+               chunks.size() == 1 &&
+               chunks[0].layoutMode == static_cast<int32_t>(FwbwGpuDbResidencyLayoutMode::Padded) &&
+               chunks[0].paddedBytes > chunks[0].compactBytes &&
+               chunks[0].residentBytes == chunks[0].paddedBytes &&
+               plan.paddedChunks == 1 &&
+               config.paddedResidueAlignment == 32 &&
+               config.paddedEntryAlignment == 8;
+        std::printf(
+            "db-residency-v93 phase=V9.3 case=padded-layout compactBytes=%llu paddedBytes=%llu overheadBytes=%llu residueAlign=%u entryAlign=%u layout=%s %s\n",
+            static_cast<unsigned long long>(chunks.empty() ? 0ULL : chunks[0].compactBytes),
+            static_cast<unsigned long long>(chunks.empty() ? 0ULL : chunks[0].paddedBytes),
+            static_cast<unsigned long long>(chunks.empty() ? 0ULL : chunks[0].paddedBytes - chunks[0].compactBytes),
+            config.paddedResidueAlignment,
+            config.paddedEntryAlignment,
+            tokenString(chunks.empty() ? "none" : fwbwGpuDbResidencyLayoutModeName(static_cast<FwbwGpuDbResidencyLayoutMode>(chunks[0].layoutMode))).c_str(),
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
+        std::vector<FwbwGpuDbResidencyInput> databases;
+        databases.push_back(makeDbResidencyInput(12, 100, 10, 0, 1000, 0, 0, 0, 0, FwbwGpuDbResidencyLayoutMode::Compact));
+        std::vector<FwbwGpuDbResidencyDevice> devices;
+        devices.push_back(makeSimulatedDbResidencyDevice(0, 260));
+        std::vector<FwbwGpuDbResidencyChunk> chunks;
+        std::vector<FwbwGpuDbResidencyDevicePlan> devicePlans;
+        FwbwGpuDbResidencyPlan plan;
+        bool pass = runDbResidencyPlan(databases, devices, config, 16, chunks, devicePlans, plan, FwbwGpuStatus::Ok);
+        pass = pass &&
+               chunks.size() == 4 &&
+               chunks[0].residueBegin == 0 && chunks[0].residueEnd == 26 &&
+               chunks[1].residueBegin == 26 && chunks[1].residueEnd == 52 &&
+               chunks[2].residueBegin == 52 && chunks[2].residueEnd == 78 &&
+               chunks[3].residueBegin == 78 && chunks[3].residueEnd == 100 &&
+               chunks[0].databaseChunkCount == 4 &&
+               devicePlans[0].chunkedDatabaseCount == 1 &&
+               plan.chunkedDatabases == 1;
+        for (size_t i = 0; i < chunks.size(); ++i) {
+            pass = pass && chunks[i].residentBytes <= devices[0].memoryBudgetBytes;
+        }
+        std::printf(
+            "db-residency-v93 phase=V9.3 case=oversized-db-chunked chunks=%d ranges=%llu-%llu,%llu-%llu,%llu-%llu,%llu-%llu maxResidentBytes=%llu budgetBytes=%llu deterministic=1 %s\n",
+            plan.outputChunkCount,
+            static_cast<unsigned long long>(chunks.size() > 0 ? chunks[0].residueBegin : 0ULL),
+            static_cast<unsigned long long>(chunks.size() > 0 ? chunks[0].residueEnd : 0ULL),
+            static_cast<unsigned long long>(chunks.size() > 1 ? chunks[1].residueBegin : 0ULL),
+            static_cast<unsigned long long>(chunks.size() > 1 ? chunks[1].residueEnd : 0ULL),
+            static_cast<unsigned long long>(chunks.size() > 2 ? chunks[2].residueBegin : 0ULL),
+            static_cast<unsigned long long>(chunks.size() > 2 ? chunks[2].residueEnd : 0ULL),
+            static_cast<unsigned long long>(chunks.size() > 3 ? chunks[3].residueBegin : 0ULL),
+            static_cast<unsigned long long>(chunks.size() > 3 ? chunks[3].residueEnd : 0ULL),
+            static_cast<unsigned long long>(plan.maxResidentBytes),
+            static_cast<unsigned long long>(devices[0].memoryBudgetBytes),
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
+        FwbwGpuDbResidencyConfig reuseConfig = config;
+        reuseConfig.repeatedSearchCount = 4;
+        reuseConfig.cacheGenerationStart = 17;
+        std::vector<FwbwGpuDbResidencyInput> databases;
+        databases.push_back(makeDbResidencyInput(13, 100, 10, 0, 1000, 0, 0, 0, 0, FwbwGpuDbResidencyLayoutMode::Compact));
+        std::vector<FwbwGpuDbResidencyDevice> devices;
+        devices.push_back(makeSimulatedDbResidencyDevice(0, 2000));
+        std::vector<FwbwGpuDbResidencyChunk> chunks;
+        std::vector<FwbwGpuDbResidencyDevicePlan> devicePlans;
+        FwbwGpuDbResidencyPlan plan;
+        bool pass = runDbResidencyPlan(databases, devices, reuseConfig, 8, chunks, devicePlans, plan, FwbwGpuStatus::Ok);
+        pass = pass &&
+               chunks.size() == 1 &&
+               chunks[0].reuseCount == 3 &&
+               chunks[0].firstUseTransferBytes == 1000ULL &&
+               chunks[0].repeatedSearchAvoidedTransferBytes == 3000ULL &&
+               plan.repeatedSearchAvoidedTransferBytes == 3000ULL &&
+               chunks[0].cacheGeneration == 17ULL &&
+               chunks[0].planId == plan.planId &&
+               plan.planId != 0ULL;
+        std::printf(
+            "db-residency-v93 phase=V9.3 case=repeated-search-reuse firstUseTransferBytes=%llu avoidedTransferBytes=%llu reuseCount=%d cacheGeneration=%llu planId=%llu %s\n",
+            static_cast<unsigned long long>(chunks.empty() ? 0ULL : chunks[0].firstUseTransferBytes),
+            static_cast<unsigned long long>(plan.repeatedSearchAvoidedTransferBytes),
+            chunks.empty() ? 0 : chunks[0].reuseCount,
+            static_cast<unsigned long long>(chunks.empty() ? 0ULL : chunks[0].cacheGeneration),
+            static_cast<unsigned long long>(plan.planId),
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
+        std::vector<FwbwGpuDbResidencyInput> databases;
+        databases.push_back(makeDbResidencyInput(14, 100, 10, 0, 1000, 0, 0, 0, 0, FwbwGpuDbResidencyLayoutMode::Compact));
+        std::vector<FwbwGpuDbResidencyDevice> devices;
+        devices.push_back(makeSimulatedDbResidencyDevice(0, 300));
+        devices.push_back(makeSimulatedDbResidencyDevice(1, 500));
+        std::vector<FwbwGpuDbResidencyChunk> chunksA;
+        std::vector<FwbwGpuDbResidencyDevicePlan> devicePlansA;
+        FwbwGpuDbResidencyPlan planA;
+        std::vector<FwbwGpuDbResidencyChunk> chunksB;
+        std::vector<FwbwGpuDbResidencyDevicePlan> devicePlansB;
+        FwbwGpuDbResidencyPlan planB;
+        bool pass = runDbResidencyPlan(databases, devices, config, 16, chunksA, devicePlansA, planA, FwbwGpuStatus::Ok);
+        pass = runDbResidencyPlan(databases, devices, config, 16, chunksB, devicePlansB, planB, FwbwGpuStatus::Ok) && pass;
+        pass = pass &&
+               sameDbResidencyChunks(chunksA, chunksB) &&
+               devicePlansA[0].chunkCount == 4 &&
+               devicePlansA[1].chunkCount == 2;
+        for (size_t i = 0; i < chunksA.size(); ++i) {
+            const uint64_t budget = chunksA[i].deviceId == 0 ? devices[0].memoryBudgetBytes : devices[1].memoryBudgetBytes;
+            pass = pass && chunksA[i].residentBytes <= budget;
+        }
+        std::printf(
+            "db-residency-v93 phase=V9.3 case=two-device-deterministic device0Chunks=%d device1Chunks=%d repeatStable=%d maxResident=%llu,%llu budgets=%llu,%llu simulatedMultiGpu=1 %s\n",
+            devicePlansA[0].chunkCount,
+            devicePlansA[1].chunkCount,
+            sameDbResidencyChunks(chunksA, chunksB) ? 1 : 0,
+            static_cast<unsigned long long>(devicePlansA[0].maxResidentBytes),
+            static_cast<unsigned long long>(devicePlansA[1].maxResidentBytes),
+            static_cast<unsigned long long>(devices[0].memoryBudgetBytes),
+            static_cast<unsigned long long>(devices[1].memoryBudgetBytes),
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
+        std::vector<FwbwGpuDbResidencyInput> invalidDatabases;
+        invalidDatabases.push_back(makeDbResidencyInput(15, 0, 10, 0, 1000, 0, 0, 0, 0, FwbwGpuDbResidencyLayoutMode::Compact));
+        std::vector<FwbwGpuDbResidencyDevice> devices;
+        devices.push_back(makeSimulatedDbResidencyDevice(0, 1024));
+        std::vector<FwbwGpuDbResidencyChunk> chunks;
+        std::vector<FwbwGpuDbResidencyDevicePlan> devicePlans;
+        FwbwGpuDbResidencyPlan plan;
+        bool pass = runDbResidencyPlan(invalidDatabases, devices, config, 4, chunks, devicePlans, plan, FwbwGpuStatus::InvalidInput);
+        pass = pass &&
+               chunks.size() == 1 &&
+               chunks[0].status == static_cast<int32_t>(FwbwGpuStatus::InvalidInput) &&
+               chunks[0].fallbackReason == static_cast<int32_t>(FwbwGpuDbResidencyFallbackReason::InvalidDatabase) &&
+               plan.invalidDatabases == 1;
+
+        std::vector<FwbwGpuDbResidencyInput> impossibleDatabases;
+        impossibleDatabases.push_back(makeDbResidencyInput(16, 10, 1, 0, 1000, 0, 0, 0, 0, FwbwGpuDbResidencyLayoutMode::Compact));
+        std::vector<FwbwGpuDbResidencyChunk> impossibleChunks;
+        std::vector<FwbwGpuDbResidencyDevicePlan> impossibleDevicePlans;
+        FwbwGpuDbResidencyPlan impossiblePlan;
+        std::vector<FwbwGpuDbResidencyDevice> tinyDevice;
+        tinyDevice.push_back(makeSimulatedDbResidencyDevice(0, 50));
+        pass = runDbResidencyPlan(impossibleDatabases, tinyDevice, config, 4, impossibleChunks, impossibleDevicePlans, impossiblePlan, FwbwGpuStatus::Ok) && pass;
+        pass = pass &&
+               impossibleChunks.size() == 1 &&
+               impossibleChunks[0].status == static_cast<int32_t>(FwbwGpuStatus::TooLargeForGpu) &&
+               impossibleChunks[0].fallbackReason == static_cast<int32_t>(FwbwGpuDbResidencyFallbackReason::BudgetTooSmall) &&
+               impossiblePlan.impossibleDatabases == 1 &&
+               impossiblePlan.productionDispatchUnchanged == 1;
+        std::printf(
+            "db-residency-v93 phase=V9.3 case=invalid-and-impossible invalidStatus=%d(%s) impossibleStatus=%d(%s) impossibleReason=%s productionDispatchUnchanged=%d %s\n",
+            chunks.empty() ? -1 : chunks[0].status,
+            tokenString(chunks.empty() ? "none" : fwbwGpuStatusMessage(static_cast<FwbwGpuStatus>(chunks[0].status))).c_str(),
+            impossibleChunks.empty() ? -1 : impossibleChunks[0].status,
+            tokenString(impossibleChunks.empty() ? "none" : fwbwGpuStatusMessage(static_cast<FwbwGpuStatus>(impossibleChunks[0].status))).c_str(),
+            tokenString(impossibleChunks.empty() ? "none" : fwbwGpuDbResidencyFallbackReasonName(static_cast<FwbwGpuDbResidencyFallbackReason>(impossibleChunks[0].fallbackReason))).c_str(),
+            impossiblePlan.productionDispatchUnchanged,
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
+        FwbwGpuDeviceDiscovery discovery;
+        std::memset(&discovery, 0, sizeof(discovery));
+        discovery.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+        discovery.cudaCompiled = 1;
+        discovery.runtimeDeviceCount = 2;
+        discovery.storedDeviceCount = 2;
+        discovery.defaultUnchanged = 1;
+        discovery.productionDispatchUnchanged = 1;
+        discovery.devices[0].deviceId = 0;
+        discovery.devices[0].totalGlobalMemBytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+        discovery.devices[0].multiprocessorCount = 64;
+        discovery.devices[0].computeCapabilityMajor = 8;
+        discovery.devices[0].computeCapabilityMinor = 0;
+        discovery.devices[1].deviceId = 1;
+        discovery.devices[1].totalGlobalMemBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+        discovery.devices[1].multiprocessorCount = 128;
+        discovery.devices[1].computeCapabilityMajor = 8;
+        discovery.devices[1].computeCapabilityMinor = 9;
+        FwbwGpuDeviceSelection selection;
+        const FwbwGpuStatus selectionStatus = parseFwbwGpuDeviceSelection("0,1", 2, &selection);
+        FwbwGpuDbResidencyDevice residencyDevices[2];
+        int32_t residencyDeviceCount = 0;
+        const FwbwGpuStatus buildStatus = buildFwbwGpuDbResidencyDevicesFromSelection(
+            discovery,
+            selection,
+            config,
+            residencyDevices,
+            2,
+            &residencyDeviceCount
+        );
+        const bool pass =
+            selectionStatus == FwbwGpuStatus::Ok &&
+            buildStatus == FwbwGpuStatus::Ok &&
+            residencyDeviceCount == 2 &&
+            residencyDevices[0].memoryBudgetBytes > 0 &&
+            residencyDevices[1].memoryBudgetBytes > residencyDevices[0].memoryBudgetBytes &&
+            residencyDevices[0].simulated == 0 &&
+            residencyDevices[1].simulated == 0;
+        std::printf(
+            "db-residency-v93 phase=V9.3 case=v91-selection-capacity selected=%d built=%d budgets=%llu,%llu runtimeDeviceCount=%d status=%d(%s) %s\n",
+            selection.selectedDeviceCount,
+            residencyDeviceCount,
+            static_cast<unsigned long long>(residencyDevices[0].memoryBudgetBytes),
+            static_cast<unsigned long long>(residencyDevices[1].memoryBudgetBytes),
+            selection.runtimeDeviceCount,
+            static_cast<int>(buildStatus),
+            tokenString(fwbwGpuStatusMessage(buildStatus)).c_str(),
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
+        FwbwGpuCandidateShardDevice shardDevices[2];
+        shardDevices[0] = makeSimulatedShardDevice(0, 64ULL * 1024ULL * 1024ULL, 64);
+        shardDevices[1] = makeSimulatedShardDevice(1, 128ULL * 1024ULL * 1024ULL, 128);
+        FwbwGpuDbResidencyDevice residencyDevices[2];
+        int32_t residencyDeviceCount = 0;
+        const FwbwGpuStatus buildStatus = buildFwbwGpuDbResidencyDevicesFromCandidateShards(
+            shardDevices,
+            2,
+            config,
+            residencyDevices,
+            2,
+            &residencyDeviceCount
+        );
+        const bool pass =
+            buildStatus == FwbwGpuStatus::Ok &&
+            residencyDeviceCount == 2 &&
+            residencyDevices[0].candidateShardBudgetBytes == shardDevices[0].memoryBudgetBytes &&
+            residencyDevices[1].memoryBudgetBytes == shardDevices[1].memoryBudgetBytes &&
+            residencyDevices[0].simulated == 1 &&
+            residencyDevices[1].simulated == 1;
+        std::printf(
+            "db-residency-v93 phase=V9.3 case=v92-capacity-import built=%d budgets=%llu,%llu candidateShardBudgetBytes=%llu,%llu cpuOnlySimulatedInputs=1 status=%d(%s) %s\n",
+            residencyDeviceCount,
+            static_cast<unsigned long long>(residencyDevices[0].memoryBudgetBytes),
+            static_cast<unsigned long long>(residencyDevices[1].memoryBudgetBytes),
+            static_cast<unsigned long long>(residencyDevices[0].candidateShardBudgetBytes),
+            static_cast<unsigned long long>(residencyDevices[1].candidateShardBudgetBytes),
+            static_cast<int>(buildStatus),
+            tokenString(fwbwGpuStatusMessage(buildStatus)).c_str(),
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
+        FwbwGpuDbResidencyConfig serverConfig = config;
+        serverConfig.serverModeRequested = 1;
+        std::vector<FwbwGpuDbResidencyInput> databases;
+        databases.push_back(makeDbResidencyInput(17, 10, 1, 0, 160, 10, 0, 0, 32, FwbwGpuDbResidencyLayoutMode::Auto));
+        std::vector<FwbwGpuDbResidencyDevice> devices;
+        devices.push_back(makeSimulatedDbResidencyDevice(0, 4096));
+        std::vector<FwbwGpuDbResidencyChunk> chunks;
+        std::vector<FwbwGpuDbResidencyDevicePlan> devicePlans;
+        FwbwGpuDbResidencyPlan plan;
+        bool pass = runDbResidencyPlan(databases, devices, serverConfig, 4, chunks, devicePlans, plan, FwbwGpuStatus::Ok);
+        pass = pass &&
+               plan.serverModeRequested == 1 &&
+               plan.serverModeEnabled == 0 &&
+               plan.serverModeScaffoldingOnly == 1 &&
+               plan.productionDispatchUnchanged == 1;
+        std::printf(
+            "db-residency-v93 phase=V9.3 case=server-mode-scaffold requested=%d enabled=%d scaffoldOnly=%d note=%s %s\n",
+            plan.serverModeRequested,
+            plan.serverModeEnabled,
+            plan.serverModeScaffoldingOnly,
+            tokenString(plan.notes).c_str(),
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    std::printf("db-residency-v93 tests %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool isOneOf(const std::string& value, const char* a, const char* b, const char* c = nullptr) {
     return value == a || value == b || (c != nullptr && value == c);
 }
@@ -7414,6 +7855,7 @@ int main(int argc, char** argv) {
     bool architectureOnly = false;
     bool deviceSelectionOnly = false;
     bool candidateShardingOnly = false;
+    bool dbResidencyOnly = false;
     bool pipelineIntegrationOnly = false;
     bool resultMergeOnly = false;
     bool realDataSmokeOnly = false;
@@ -7467,6 +7909,12 @@ int main(int argc, char** argv) {
                  std::strcmp(argv[i], "--gpu-sharding-v9") == 0 ||
                  std::strcmp(argv[i], "--candidate-sharding-v92") == 0 ||
                  std::strcmp(argv[i], "--gpu-sharding-v92") == 0) { candidateShardingOnly = true; }
+        else if (std::strcmp(argv[i], "--db-residency-v9") == 0 ||
+                 std::strcmp(argv[i], "--database-residency-v9") == 0 ||
+                 std::strcmp(argv[i], "--db-chunking-v9") == 0 ||
+                 std::strcmp(argv[i], "--db-residency-v93") == 0 ||
+                 std::strcmp(argv[i], "--database-residency-v93") == 0 ||
+                 std::strcmp(argv[i], "--db-chunking-v93") == 0) { dbResidencyOnly = true; }
         else if (std::strcmp(argv[i], "--pipeline-cli") == 0 ||
                  std::strcmp(argv[i], "--pipeline-entry") == 0 ||
                  std::strcmp(argv[i], "--integration-config") == 0 ||
@@ -7556,7 +8004,7 @@ int main(int argc, char** argv) {
         }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--device-selection-v9|--gpu-devices-v9|--candidate-sharding-v9|--gpu-sharding-v9|--pipeline-cli|--pipeline-entry|--integration-config|--pipeline-result-merge|--result-merge-v83|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--device-selection-v9|--gpu-devices-v9|--candidate-sharding-v9|--gpu-sharding-v9|--db-residency-v9|--database-residency-v9|--db-chunking-v9|--pipeline-cli|--pipeline-entry|--integration-config|--pipeline-result-merge|--result-merge-v83|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -7627,6 +8075,13 @@ int main(int argc, char** argv) {
     if (all || candidateShardingOnly) {
         ok = runCandidateShardingTests() && ok;
         if (candidateShardingOnly) {
+            return ok ? 0 : 1;
+        }
+    }
+
+    if (all || dbResidencyOnly) {
+        ok = runDbResidencyTests() && ok;
+        if (dbResidencyOnly) {
             return ok ? 0 : 1;
         }
     }
