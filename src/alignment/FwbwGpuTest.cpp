@@ -6298,6 +6298,166 @@ static bool runPipelineResultMergeTests() {
     return ok;
 }
 
+static bool expectDeviceSelection(
+    const char* name,
+    const char* spec,
+    int runtimeDeviceCount,
+    FwbwGpuStatus expectedStatus,
+    FwbwGpuDeviceSelectionMode expectedMode,
+    FwbwGpuDeviceSelectionError expectedError,
+    const std::vector<int>& expectedIds
+) {
+    FwbwGpuDeviceSelection selection;
+    const FwbwGpuStatus status = parseFwbwGpuDeviceSelection(spec, runtimeDeviceCount, &selection);
+    bool pass =
+        status == expectedStatus &&
+        static_cast<FwbwGpuStatus>(selection.status) == expectedStatus &&
+        static_cast<FwbwGpuDeviceSelectionMode>(selection.mode) == expectedMode &&
+        static_cast<FwbwGpuDeviceSelectionError>(selection.error) == expectedError &&
+        selection.selectedDeviceCount == static_cast<int32_t>(expectedIds.size()) &&
+        selection.defaultUnchanged == 1 &&
+        selection.productionDispatchUnchanged == 1;
+    for (size_t i = 0; i < expectedIds.size() && i < static_cast<size_t>(FWBW_GPU_MAX_SELECTED_DEVICES); ++i) {
+        if (selection.deviceIds[i] != expectedIds[i]) {
+            pass = false;
+        }
+    }
+    std::printf(
+        "device-selection-v91 phase=V9.1 case=%s spec=%s runtimeDeviceCount=%d mode=%s selectedCount=%d normalized=%s status=%d(%s) error=%s defaultUnchanged=%d productionDispatchUnchanged=%d reason=%s %s\n",
+        name,
+        tokenString(spec != nullptr ? spec : "null").c_str(),
+        runtimeDeviceCount,
+        tokenString(fwbwGpuDeviceSelectionModeName(static_cast<FwbwGpuDeviceSelectionMode>(selection.mode))).c_str(),
+        selection.selectedDeviceCount,
+        tokenString(selection.normalized).c_str(),
+        selection.status,
+        tokenString(fwbwGpuStatusMessage(static_cast<FwbwGpuStatus>(selection.status))).c_str(),
+        tokenString(fwbwGpuDeviceSelectionErrorName(static_cast<FwbwGpuDeviceSelectionError>(selection.error))).c_str(),
+        selection.defaultUnchanged,
+        selection.productionDispatchUnchanged,
+        tokenString(selection.reason).c_str(),
+        pass ? "PASS" : "FAIL"
+    );
+    return pass;
+}
+
+static bool runDeviceSelectionTests() {
+    bool ok = true;
+    ok = expectStatus("device-selection-null-output", parseFwbwGpuDeviceSelection("auto", -1, nullptr), FwbwGpuStatus::InvalidInput) && ok;
+    FwbwGpuDeviceSelection badRuntimeCountSelection;
+    ok = expectStatus("device-selection-bad-runtime-count", parseFwbwGpuDeviceSelection("auto", -2, &badRuntimeCountSelection), FwbwGpuStatus::InvalidInput) && ok;
+
+    ok = expectDeviceSelection("default-null-auto-unknown", nullptr, -1, FwbwGpuStatus::Ok, FwbwGpuDeviceSelectionMode::Auto, FwbwGpuDeviceSelectionError::None, std::vector<int>()) && ok;
+    ok = expectDeviceSelection("auto-runtime-four", " auto ", 4, FwbwGpuStatus::Ok, FwbwGpuDeviceSelectionMode::Auto, FwbwGpuDeviceSelectionError::None, std::vector<int>{0, 1, 2, 3}) && ok;
+    ok = expectDeviceSelection("single-device", "0", 1, FwbwGpuStatus::Ok, FwbwGpuDeviceSelectionMode::Explicit, FwbwGpuDeviceSelectionError::None, std::vector<int>{0}) && ok;
+    ok = expectDeviceSelection("comma-list", "0,1,2,3", 4, FwbwGpuStatus::Ok, FwbwGpuDeviceSelectionMode::Explicit, FwbwGpuDeviceSelectionError::None, std::vector<int>{0, 1, 2, 3}) && ok;
+    ok = expectDeviceSelection("whitespace-list", " 0, 1 , 2 ", 3, FwbwGpuStatus::Ok, FwbwGpuDeviceSelectionMode::Explicit, FwbwGpuDeviceSelectionError::None, std::vector<int>{0, 1, 2}) && ok;
+    ok = expectDeviceSelection("simulated-multi-gpu-list", "0,1,2,3", 4, FwbwGpuStatus::Ok, FwbwGpuDeviceSelectionMode::Explicit, FwbwGpuDeviceSelectionError::None, std::vector<int>{0, 1, 2, 3}) && ok;
+    ok = expectDeviceSelection("duplicate", "0,1,1", 4, FwbwGpuStatus::InvalidInput, FwbwGpuDeviceSelectionMode::Explicit, FwbwGpuDeviceSelectionError::DuplicateDevice, std::vector<int>()) && ok;
+    ok = expectDeviceSelection("empty-token", "0,,1", 4, FwbwGpuStatus::InvalidInput, FwbwGpuDeviceSelectionMode::Explicit, FwbwGpuDeviceSelectionError::EmptyToken, std::vector<int>()) && ok;
+    ok = expectDeviceSelection("negative", "-1", 4, FwbwGpuStatus::InvalidInput, FwbwGpuDeviceSelectionMode::Explicit, FwbwGpuDeviceSelectionError::NegativeIndex, std::vector<int>()) && ok;
+    ok = expectDeviceSelection("invalid-token", "0,gpu", 4, FwbwGpuStatus::InvalidInput, FwbwGpuDeviceSelectionMode::Explicit, FwbwGpuDeviceSelectionError::InvalidToken, std::vector<int>()) && ok;
+    ok = expectDeviceSelection("out-of-range", "0,2", 2, FwbwGpuStatus::InvalidInput, FwbwGpuDeviceSelectionMode::Explicit, FwbwGpuDeviceSelectionError::DeviceOutOfRange, std::vector<int>()) && ok;
+    ok = expectDeviceSelection("auto-runtime-zero", "auto", 0, FwbwGpuStatus::CudaUnavailable, FwbwGpuDeviceSelectionMode::Auto, FwbwGpuDeviceSelectionError::CudaUnavailable, std::vector<int>()) && ok;
+
+    FwbwGpuDeviceDiscovery discovery;
+    FwbwGpuStatus discoveryStatus = discoverFwbwGpuDevices(&discovery);
+    ok = expectStatus("device-discovery-null-output", discoverFwbwGpuDevices(nullptr), FwbwGpuStatus::InvalidInput) && ok;
+    const bool discoveryPass =
+        (discoveryStatus == FwbwGpuStatus::Ok &&
+         discovery.cudaCompiled != 0 &&
+         discovery.runtimeDeviceCount > 0 &&
+         discovery.storedDeviceCount > 0 &&
+         discovery.devices[0].totalGlobalMemBytes > 0 &&
+         discovery.devices[0].computeCapabilityMajor > 0 &&
+         discovery.devices[0].multiprocessorCount > 0 &&
+         discovery.devices[0].warpSize > 0 &&
+         discovery.defaultUnchanged == 1 &&
+         discovery.productionDispatchUnchanged == 1) ||
+        (discoveryStatus == FwbwGpuStatus::CudaUnavailable &&
+         discovery.storedDeviceCount == 0 &&
+         discovery.defaultUnchanged == 1 &&
+         discovery.productionDispatchUnchanged == 1);
+    std::printf(
+        "device-discovery-v91 phase=V9.1 status=%d(%s) cudaCompiled=%d runtimeDeviceCount=%d storedDeviceCount=%d currentDevice=%d truncated=%d cudaRuntimeVersion=%d cudaDriverVersion=%d defaultUnchanged=%d productionDispatchUnchanged=%d notes=%s %s\n",
+        discovery.status,
+        tokenString(fwbwGpuStatusMessage(static_cast<FwbwGpuStatus>(discovery.status))).c_str(),
+        discovery.cudaCompiled,
+        discovery.runtimeDeviceCount,
+        discovery.storedDeviceCount,
+        discovery.currentDevice,
+        discovery.truncated,
+        discovery.cudaRuntimeVersion,
+        discovery.cudaDriverVersion,
+        discovery.defaultUnchanged,
+        discovery.productionDispatchUnchanged,
+        tokenString(discovery.notes).c_str(),
+        discoveryPass ? "PASS" : "FAIL"
+    );
+    ok = discoveryPass && ok;
+    for (int32_t i = 0; i < discovery.storedDeviceCount; ++i) {
+        const FwbwGpuDeviceProperties& device = discovery.devices[i];
+        const bool devicePass =
+            device.deviceId == i &&
+            device.totalGlobalMemBytes > 0 &&
+            device.computeCapabilityMajor > 0 &&
+            device.multiprocessorCount > 0 &&
+            device.warpSize > 0;
+        std::printf(
+            "device-discovery-v91 phase=V9.1 device=%d name=%s vramBytes=%llu sm=%d.%d multiprocessors=%d warpSize=%d unifiedAddressing=%d cooperativeLaunch=%d concurrentKernels=%d canMapHostMemory=%d pciDomain=%d pciBus=%d pciDevice=%d asyncEngines=%d memoryClockKHz=%d memoryBusWidthBits=%d l2CacheBytes=%d peerAccessCapableCount=%d peerNativeAtomicCount=%d bestPeerPerformanceRank=%d interconnectHint=%s %s\n",
+            device.deviceId,
+            tokenString(device.name).c_str(),
+            static_cast<unsigned long long>(device.totalGlobalMemBytes),
+            device.computeCapabilityMajor,
+            device.computeCapabilityMinor,
+            device.multiprocessorCount,
+            device.warpSize,
+            device.unifiedAddressing,
+            device.cooperativeLaunch,
+            device.concurrentKernels,
+            device.canMapHostMemory,
+            device.pciDomainId,
+            device.pciBusId,
+            device.pciDeviceId,
+            device.asyncEngineCount,
+            device.memoryClockRateKHz,
+            device.memoryBusWidthBits,
+            device.l2CacheSizeBytes,
+            device.peerAccessCapableCount,
+            device.peerNativeAtomicCount,
+            device.bestPeerPerformanceRank,
+            tokenString(device.interconnectHint).c_str(),
+            devicePass ? "PASS" : "FAIL"
+        );
+        ok = devicePass && ok;
+    }
+
+    const int32_t actualRuntimeCount = discoveryStatus == FwbwGpuStatus::Ok ? discovery.runtimeDeviceCount : 0;
+    FwbwGpuDeviceSelection runtimeAuto;
+    const FwbwGpuStatus runtimeAutoStatus = configureFwbwGpuDeviceSelectionFromCli("auto", actualRuntimeCount, &runtimeAuto);
+    const bool runtimeAutoPass =
+        (discoveryStatus == FwbwGpuStatus::Ok &&
+         runtimeAutoStatus == FwbwGpuStatus::Ok &&
+         runtimeAuto.selectedDeviceCount == actualRuntimeCount) ||
+        (discoveryStatus == FwbwGpuStatus::CudaUnavailable &&
+         runtimeAutoStatus == FwbwGpuStatus::CudaUnavailable);
+    std::printf(
+        "device-selection-v91 phase=V9.1 case=runtime-auto actualRuntimeDeviceCount=%d selectedCount=%d status=%d(%s) error=%s singleGpuRuntime=%d multiGpuRuntimeValidated=%d note=%s %s\n",
+        actualRuntimeCount,
+        runtimeAuto.selectedDeviceCount,
+        runtimeAuto.status,
+        tokenString(fwbwGpuStatusMessage(static_cast<FwbwGpuStatus>(runtimeAuto.status))).c_str(),
+        tokenString(fwbwGpuDeviceSelectionErrorName(static_cast<FwbwGpuDeviceSelectionError>(runtimeAuto.error))).c_str(),
+        actualRuntimeCount == 1 ? 1 : 0,
+        actualRuntimeCount > 1 ? 1 : 0,
+        actualRuntimeCount > 1 ? "multi_gpu_selection_runtime_exercised_no_speedup_claim" : "multi_gpu_runtime_not_exercised_simulated_parser_cases_only",
+        runtimeAutoPass ? "PASS" : "FAIL"
+    );
+    ok = runtimeAutoPass && ok;
+    std::printf("device-selection-v91 tests %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool isOneOf(const std::string& value, const char* a, const char* b, const char* c = nullptr) {
     return value == a || value == b || (c != nullptr && value == c);
 }
@@ -6863,6 +7023,7 @@ int main(int argc, char** argv) {
     bool asyncStreamsOnly = false;
     bool cudaGraphsOnly = false;
     bool architectureOnly = false;
+    bool deviceSelectionOnly = false;
     bool pipelineIntegrationOnly = false;
     bool resultMergeOnly = false;
     bool realDataSmokeOnly = false;
@@ -6909,6 +7070,9 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--arch-optimization") == 0 ||
                  std::strcmp(argv[i], "--arch-info") == 0 ||
                  std::strcmp(argv[i], "--architecture") == 0) { architectureOnly = true; }
+        else if (std::strcmp(argv[i], "--device-selection-v9") == 0 ||
+                 std::strcmp(argv[i], "--gpu-devices-v9") == 0 ||
+                 std::strcmp(argv[i], "--gpu-device-discovery") == 0) { deviceSelectionOnly = true; }
         else if (std::strcmp(argv[i], "--pipeline-cli") == 0 ||
                  std::strcmp(argv[i], "--pipeline-entry") == 0 ||
                  std::strcmp(argv[i], "--integration-config") == 0 ||
@@ -6998,7 +7162,7 @@ int main(int argc, char** argv) {
         }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--pipeline-cli|--pipeline-entry|--integration-config|--pipeline-result-merge|--result-merge-v83|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--device-selection-v9|--gpu-devices-v9|--pipeline-cli|--pipeline-entry|--integration-config|--pipeline-result-merge|--result-merge-v83|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -7057,6 +7221,13 @@ int main(int argc, char** argv) {
     if (benchmarkV7Only) {
         ok = runBenchmarkV7(benchmarkV7) && ok;
         return ok ? 0 : 1;
+    }
+
+    if (all || deviceSelectionOnly) {
+        ok = runDeviceSelectionTests() && ok;
+        if (deviceSelectionOnly) {
+            return ok ? 0 : 1;
+        }
     }
 
     if (all || architectureOnly) {

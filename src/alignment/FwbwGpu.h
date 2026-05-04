@@ -336,6 +336,86 @@ struct FwbwGpuIntegrationDecision {
     char reason[FWBW_GPU_INTEGRATION_REASON_CAPACITY];
 };
 
+// V9.1 CPU-build-safe device discovery and selection scaffolding. These
+// helpers are diagnostics/config parsing only: default --fwbw-gpu 0 and all
+// production dispatch paths remain unchanged unless a caller explicitly opts
+// into later GPU execution work.
+static const int32_t FWBW_GPU_MAX_SELECTED_DEVICES = 32;
+static const int32_t FWBW_GPU_MAX_DISCOVERED_DEVICES = 32;
+static const int32_t FWBW_GPU_DEVICE_NAME_CAPACITY = 128;
+static const int32_t FWBW_GPU_DEVICE_HINT_CAPACITY = 96;
+static const int32_t FWBW_GPU_DEVICE_SELECTION_TEXT_CAPACITY = 160;
+
+enum class FwbwGpuDeviceSelectionMode : int32_t {
+    Auto = 0,
+    Explicit = 1
+};
+
+enum class FwbwGpuDeviceSelectionError : int32_t {
+    None = 0,
+    EmptyToken = 1,
+    InvalidToken = 2,
+    NegativeIndex = 3,
+    DuplicateDevice = 4,
+    TooManyDevices = 5,
+    DeviceOutOfRange = 6,
+    CudaUnavailable = 7
+};
+
+struct FwbwGpuDeviceSelection {
+    int32_t status;              // FwbwGpuStatus as int32_t.
+    int32_t mode;                // FwbwGpuDeviceSelectionMode as int32_t.
+    int32_t error;               // FwbwGpuDeviceSelectionError as int32_t.
+    int32_t runtimeDeviceCount;  // -1 means unknown/not checked.
+    int32_t selectedDeviceCount;
+    int32_t autoSelected;
+    int32_t defaultUnchanged;
+    int32_t productionDispatchUnchanged;
+    int32_t deviceIds[FWBW_GPU_MAX_SELECTED_DEVICES];
+    char normalized[FWBW_GPU_DEVICE_SELECTION_TEXT_CAPACITY];
+    char reason[FWBW_GPU_DEVICE_SELECTION_TEXT_CAPACITY];
+};
+
+struct FwbwGpuDeviceProperties {
+    int32_t deviceId;
+    char name[FWBW_GPU_DEVICE_NAME_CAPACITY];
+    uint64_t totalGlobalMemBytes;
+    int32_t computeCapabilityMajor;
+    int32_t computeCapabilityMinor;
+    int32_t multiprocessorCount;
+    int32_t warpSize;
+    int32_t unifiedAddressing;
+    int32_t cooperativeLaunch;
+    int32_t concurrentKernels;
+    int32_t canMapHostMemory;
+    int32_t pciDomainId;
+    int32_t pciBusId;
+    int32_t pciDeviceId;
+    int32_t asyncEngineCount;
+    int32_t memoryClockRateKHz;
+    int32_t memoryBusWidthBits;
+    int32_t l2CacheSizeBytes;
+    int32_t peerAccessCapableCount;
+    int32_t peerNativeAtomicCount;
+    int32_t bestPeerPerformanceRank;
+    char interconnectHint[FWBW_GPU_DEVICE_HINT_CAPACITY];
+};
+
+struct FwbwGpuDeviceDiscovery {
+    int32_t status; // FwbwGpuStatus as int32_t.
+    int32_t cudaCompiled;
+    int32_t runtimeDeviceCount;
+    int32_t storedDeviceCount;
+    int32_t currentDevice;
+    int32_t truncated;
+    int32_t cudaRuntimeVersion;
+    int32_t cudaDriverVersion;
+    int32_t defaultUnchanged;
+    int32_t productionDispatchUnchanged;
+    FwbwGpuDeviceProperties devices[FWBW_GPU_MAX_DISCOVERED_DEVICES];
+    char notes[FWBW_GPU_DEVICE_SELECTION_TEXT_CAPACITY];
+};
+
 // V6.1 host-only memory planning/instrumentation for explicit FwBw GPU
 // prototypes. This does not change dense, batch, Auto, or production dispatch.
 // The current serial FwBw kernel already uses the dense probability/output
@@ -1316,6 +1396,24 @@ const char* fwbwGpuIntegrationBacktraceModeName(FwbwGpuIntegrationBacktraceMode 
 const char* fwbwGpuIntegrationPrecisionName(FwbwGpuIntegrationPrecision precision);
 
 const char* fwbwGpuIntegrationFallbackReasonName(FwbwGpuIntegrationFallbackReason reason);
+
+const char* fwbwGpuDeviceSelectionModeName(FwbwGpuDeviceSelectionMode mode);
+
+const char* fwbwGpuDeviceSelectionErrorName(FwbwGpuDeviceSelectionError error);
+
+FwbwGpuStatus parseFwbwGpuDeviceSelection(
+    const char* gpuDevices,
+    int32_t runtimeDeviceCount,
+    FwbwGpuDeviceSelection* outputSelection
+);
+
+FwbwGpuStatus configureFwbwGpuDeviceSelectionFromCli(
+    const char* gpuDevices,
+    int32_t runtimeDeviceCount,
+    FwbwGpuDeviceSelection* outputSelection
+);
+
+FwbwGpuStatus discoverFwbwGpuDevices(FwbwGpuDeviceDiscovery* outputDiscovery);
 
 FwbwGpuStatus configureFwbwGpuIntegrationFromCli(
     const char* fwbwGpu,

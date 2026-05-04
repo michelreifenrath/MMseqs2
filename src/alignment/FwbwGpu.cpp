@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <vector>
 
 #ifdef HAVE_CUDA
@@ -69,6 +70,122 @@ bool tokenEquals(const char* lhs, const char* rhs) {
         ++rhs;
     }
     return *lhs == '\0' && *rhs == '\0';
+}
+
+std::string trimDeviceSelectionToken(const char* begin, const char* end) {
+    if (begin == nullptr || end == nullptr || end < begin) {
+        return std::string();
+    }
+    while (begin < end && std::isspace(static_cast<unsigned char>(*begin)) != 0) {
+        ++begin;
+    }
+    while (end > begin && std::isspace(static_cast<unsigned char>(*(end - 1))) != 0) {
+        --end;
+    }
+    return std::string(begin, end);
+}
+
+std::string trimDeviceSelectionString(const char* value) {
+    if (value == nullptr) {
+        return std::string();
+    }
+    const char* begin = value;
+    const char* end = value + std::strlen(value);
+    return trimDeviceSelectionToken(begin, end);
+}
+
+bool stringEqualsIgnoreCase(const std::string& lhs, const char* rhs) {
+    if (rhs == nullptr) {
+        return false;
+    }
+    const size_t rhsLen = std::strlen(rhs);
+    if (lhs.size() != rhsLen) {
+        return false;
+    }
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        const unsigned char l = static_cast<unsigned char>(lhs[i]);
+        const unsigned char r = static_cast<unsigned char>(rhs[i]);
+        if (std::tolower(l) != std::tolower(r)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void clearDeviceSelection(
+    FwbwGpuDeviceSelection& selection,
+    FwbwGpuStatus status,
+    FwbwGpuDeviceSelectionError error,
+    int32_t runtimeDeviceCount,
+    const char* normalized,
+    const char* reason
+) {
+    std::memset(&selection, 0, sizeof(selection));
+    selection.status = static_cast<int32_t>(status);
+    selection.mode = static_cast<int32_t>(FwbwGpuDeviceSelectionMode::Auto);
+    selection.error = static_cast<int32_t>(error);
+    selection.runtimeDeviceCount = runtimeDeviceCount;
+    selection.selectedDeviceCount = 0;
+    selection.autoSelected = 1;
+    selection.defaultUnchanged = 1;
+    selection.productionDispatchUnchanged = 1;
+    for (int32_t i = 0; i < FWBW_GPU_MAX_SELECTED_DEVICES; ++i) {
+        selection.deviceIds[i] = -1;
+    }
+    copyFixedString(selection.normalized, FWBW_GPU_DEVICE_SELECTION_TEXT_CAPACITY, normalized);
+    copyFixedString(selection.reason, FWBW_GPU_DEVICE_SELECTION_TEXT_CAPACITY, reason);
+}
+
+void setDeviceSelectionFailure(
+    FwbwGpuDeviceSelection& selection,
+    FwbwGpuStatus status,
+    FwbwGpuDeviceSelectionError error,
+    const char* reason
+) {
+    selection.status = static_cast<int32_t>(status);
+    selection.error = static_cast<int32_t>(error);
+    selection.selectedDeviceCount = 0;
+    for (int32_t i = 0; i < FWBW_GPU_MAX_SELECTED_DEVICES; ++i) {
+        selection.deviceIds[i] = -1;
+    }
+    copyFixedString(selection.reason, FWBW_GPU_DEVICE_SELECTION_TEXT_CAPACITY, reason);
+}
+
+void appendNormalizedDeviceId(std::string& normalized, int32_t deviceId) {
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%d", deviceId);
+    if (!normalized.empty()) {
+        normalized += ",";
+    }
+    normalized += buffer;
+}
+
+void clearDeviceProperties(FwbwGpuDeviceProperties& properties, int32_t deviceId) {
+    std::memset(&properties, 0, sizeof(properties));
+    properties.deviceId = deviceId;
+    properties.bestPeerPerformanceRank = -1;
+    copyFixedString(properties.name, FWBW_GPU_DEVICE_NAME_CAPACITY, "none");
+    copyFixedString(properties.interconnectHint, FWBW_GPU_DEVICE_HINT_CAPACITY, "not_reported");
+}
+
+void clearDeviceDiscovery(FwbwGpuDeviceDiscovery& discovery, FwbwGpuStatus status, const char* notes) {
+    std::memset(&discovery, 0, sizeof(discovery));
+    discovery.status = static_cast<int32_t>(status);
+#ifdef HAVE_CUDA
+    discovery.cudaCompiled = 1;
+#else
+    discovery.cudaCompiled = 0;
+#endif
+    discovery.runtimeDeviceCount = 0;
+    discovery.storedDeviceCount = 0;
+    discovery.currentDevice = -1;
+    discovery.truncated = 0;
+    discovery.defaultUnchanged = 1;
+    discovery.productionDispatchUnchanged = 1;
+    for (int32_t i = 0; i < FWBW_GPU_MAX_DISCOVERED_DEVICES; ++i) {
+        clearDeviceProperties(discovery.devices[i], -1);
+    }
+    copyFixedString(discovery.notes, FWBW_GPU_DEVICE_SELECTION_TEXT_CAPACITY, notes);
 }
 
 bool parseIntegrationMode(const char* value, FwbwGpuIntegrationMode& mode) {
@@ -3629,6 +3746,345 @@ const char* fwbwGpuIntegrationFallbackReasonName(FwbwGpuIntegrationFallbackReaso
         case FwbwGpuIntegrationFallbackReason::InvalidConfig: return "invalid_config";
     }
     return "unknown";
+}
+
+const char* fwbwGpuDeviceSelectionModeName(FwbwGpuDeviceSelectionMode mode) {
+    switch (mode) {
+        case FwbwGpuDeviceSelectionMode::Auto: return "auto";
+        case FwbwGpuDeviceSelectionMode::Explicit: return "explicit";
+    }
+    return "unknown";
+}
+
+const char* fwbwGpuDeviceSelectionErrorName(FwbwGpuDeviceSelectionError error) {
+    switch (error) {
+        case FwbwGpuDeviceSelectionError::None: return "none";
+        case FwbwGpuDeviceSelectionError::EmptyToken: return "empty_token";
+        case FwbwGpuDeviceSelectionError::InvalidToken: return "invalid_token";
+        case FwbwGpuDeviceSelectionError::NegativeIndex: return "negative_index";
+        case FwbwGpuDeviceSelectionError::DuplicateDevice: return "duplicate_device";
+        case FwbwGpuDeviceSelectionError::TooManyDevices: return "too_many_devices";
+        case FwbwGpuDeviceSelectionError::DeviceOutOfRange: return "device_out_of_range";
+        case FwbwGpuDeviceSelectionError::CudaUnavailable: return "cuda_unavailable";
+    }
+    return "unknown";
+}
+
+FwbwGpuStatus parseFwbwGpuDeviceSelection(
+    const char* gpuDevices,
+    int32_t runtimeDeviceCount,
+    FwbwGpuDeviceSelection* outputSelection
+) {
+    if (outputSelection == nullptr || runtimeDeviceCount < -1) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    const std::string trimmed = trimDeviceSelectionString(gpuDevices);
+    const bool isAuto = trimmed.empty() || stringEqualsIgnoreCase(trimmed, "auto");
+    clearDeviceSelection(
+        *outputSelection,
+        FwbwGpuStatus::Ok,
+        FwbwGpuDeviceSelectionError::None,
+        runtimeDeviceCount,
+        isAuto ? "auto" : trimmed.c_str(),
+        "device_selection_parsed_for_v9_1_only_default_dispatch_unchanged"
+    );
+
+    if (isAuto) {
+        outputSelection->mode = static_cast<int32_t>(FwbwGpuDeviceSelectionMode::Auto);
+        outputSelection->autoSelected = 1;
+        if (runtimeDeviceCount == 0) {
+            setDeviceSelectionFailure(
+                *outputSelection,
+                FwbwGpuStatus::CudaUnavailable,
+                FwbwGpuDeviceSelectionError::CudaUnavailable,
+                "auto_device_selection_requested_but_cuda_runtime_reports_no_devices"
+            );
+            return FwbwGpuStatus::CudaUnavailable;
+        }
+        if (runtimeDeviceCount > 0) {
+            const int32_t selected = std::min(runtimeDeviceCount, FWBW_GPU_MAX_SELECTED_DEVICES);
+            outputSelection->selectedDeviceCount = selected;
+            std::string normalized;
+            for (int32_t i = 0; i < selected; ++i) {
+                outputSelection->deviceIds[i] = i;
+                appendNormalizedDeviceId(normalized, i);
+            }
+            copyFixedString(
+                outputSelection->normalized,
+                FWBW_GPU_DEVICE_SELECTION_TEXT_CAPACITY,
+                normalized.empty() ? "auto" : normalized.c_str()
+            );
+            if (runtimeDeviceCount > FWBW_GPU_MAX_SELECTED_DEVICES) {
+                setDeviceSelectionFailure(
+                    *outputSelection,
+                    FwbwGpuStatus::TooLargeForGpu,
+                    FwbwGpuDeviceSelectionError::TooManyDevices,
+                    "auto_device_selection_exceeds_fixed_v9_1_selection_capacity"
+                );
+                return FwbwGpuStatus::TooLargeForGpu;
+            }
+        }
+        return FwbwGpuStatus::Ok;
+    }
+
+    outputSelection->mode = static_cast<int32_t>(FwbwGpuDeviceSelectionMode::Explicit);
+    outputSelection->autoSelected = 0;
+    std::string normalized;
+    const char* begin = trimmed.c_str();
+    const char* tokenBegin = begin;
+    const char* const end = begin + trimmed.size();
+    bool seen[FWBW_GPU_MAX_SELECTED_DEVICES] = {};
+
+    while (tokenBegin <= end) {
+        const char* tokenEnd = tokenBegin;
+        while (tokenEnd < end && *tokenEnd != ',') {
+            ++tokenEnd;
+        }
+
+        const std::string token = trimDeviceSelectionToken(tokenBegin, tokenEnd);
+        if (token.empty()) {
+            setDeviceSelectionFailure(
+                *outputSelection,
+                FwbwGpuStatus::InvalidInput,
+                FwbwGpuDeviceSelectionError::EmptyToken,
+                "gpu_devices_contains_empty_comma_token"
+            );
+            return FwbwGpuStatus::InvalidInput;
+        }
+        if (token[0] == '-') {
+            setDeviceSelectionFailure(
+                *outputSelection,
+                FwbwGpuStatus::InvalidInput,
+                FwbwGpuDeviceSelectionError::NegativeIndex,
+                "gpu_devices_contains_negative_device_index"
+            );
+            return FwbwGpuStatus::InvalidInput;
+        }
+
+        uint64_t parsed = 0;
+        for (size_t i = 0; i < token.size(); ++i) {
+            const unsigned char ch = static_cast<unsigned char>(token[i]);
+            if (std::isdigit(ch) == 0) {
+                setDeviceSelectionFailure(
+                    *outputSelection,
+                    FwbwGpuStatus::InvalidInput,
+                    FwbwGpuDeviceSelectionError::InvalidToken,
+                    "gpu_devices_contains_non_decimal_token"
+                );
+                return FwbwGpuStatus::InvalidInput;
+            }
+            const uint64_t digit = static_cast<uint64_t>(token[i] - '0');
+            if (parsed > (static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) - digit) / 10ULL) {
+                setDeviceSelectionFailure(
+                    *outputSelection,
+                    FwbwGpuStatus::InvalidInput,
+                    FwbwGpuDeviceSelectionError::InvalidToken,
+                    "gpu_devices_token_exceeds_int32_device_index_range"
+                );
+                return FwbwGpuStatus::InvalidInput;
+            }
+            parsed = parsed * 10ULL + digit;
+        }
+
+        const int32_t deviceId = static_cast<int32_t>(parsed);
+        if (runtimeDeviceCount >= 0 && deviceId >= runtimeDeviceCount) {
+            setDeviceSelectionFailure(
+                *outputSelection,
+                FwbwGpuStatus::InvalidInput,
+                FwbwGpuDeviceSelectionError::DeviceOutOfRange,
+                "gpu_devices_explicit_index_out_of_runtime_device_range"
+            );
+            return FwbwGpuStatus::InvalidInput;
+        }
+        if (deviceId < FWBW_GPU_MAX_SELECTED_DEVICES && seen[deviceId]) {
+            setDeviceSelectionFailure(
+                *outputSelection,
+                FwbwGpuStatus::InvalidInput,
+                FwbwGpuDeviceSelectionError::DuplicateDevice,
+                "gpu_devices_contains_duplicate_device_index"
+            );
+            return FwbwGpuStatus::InvalidInput;
+        }
+        for (int32_t i = 0; i < outputSelection->selectedDeviceCount; ++i) {
+            if (outputSelection->deviceIds[i] == deviceId) {
+                setDeviceSelectionFailure(
+                    *outputSelection,
+                    FwbwGpuStatus::InvalidInput,
+                    FwbwGpuDeviceSelectionError::DuplicateDevice,
+                    "gpu_devices_contains_duplicate_device_index"
+                );
+                return FwbwGpuStatus::InvalidInput;
+            }
+        }
+        if (outputSelection->selectedDeviceCount >= FWBW_GPU_MAX_SELECTED_DEVICES) {
+            setDeviceSelectionFailure(
+                *outputSelection,
+                FwbwGpuStatus::TooLargeForGpu,
+                FwbwGpuDeviceSelectionError::TooManyDevices,
+                "gpu_devices_exceeds_fixed_v9_1_selection_capacity"
+            );
+            return FwbwGpuStatus::TooLargeForGpu;
+        }
+
+        if (deviceId < FWBW_GPU_MAX_SELECTED_DEVICES) {
+            seen[deviceId] = true;
+        }
+        outputSelection->deviceIds[outputSelection->selectedDeviceCount++] = deviceId;
+        appendNormalizedDeviceId(normalized, deviceId);
+
+        if (tokenEnd == end) {
+            break;
+        }
+        tokenBegin = tokenEnd + 1;
+    }
+
+    copyFixedString(outputSelection->normalized, FWBW_GPU_DEVICE_SELECTION_TEXT_CAPACITY, normalized.c_str());
+    copyFixedString(
+        outputSelection->reason,
+        FWBW_GPU_DEVICE_SELECTION_TEXT_CAPACITY,
+        "explicit_device_selection_parsed_for_v9_1_only_default_dispatch_unchanged"
+    );
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus configureFwbwGpuDeviceSelectionFromCli(
+    const char* gpuDevices,
+    int32_t runtimeDeviceCount,
+    FwbwGpuDeviceSelection* outputSelection
+) {
+    return parseFwbwGpuDeviceSelection(gpuDevices, runtimeDeviceCount, outputSelection);
+}
+
+FwbwGpuStatus discoverFwbwGpuDevices(FwbwGpuDeviceDiscovery* outputDiscovery) {
+    if (outputDiscovery == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    clearDeviceDiscovery(
+        *outputDiscovery,
+        FwbwGpuStatus::CudaUnavailable,
+        "CUDA unavailable; V9.1 discovery is CPU-build-safe and production dispatch remains unchanged"
+    );
+
+#ifndef HAVE_CUDA
+    return FwbwGpuStatus::CudaUnavailable;
+#else
+    int count = 0;
+    cudaError_t err = cudaGetDeviceCount(&count);
+    if (err != cudaSuccess) {
+        cudaGetLastError();
+        copyFixedString(outputDiscovery->notes, FWBW_GPU_DEVICE_SELECTION_TEXT_CAPACITY, "cudaGetDeviceCount_failed; production_dispatch_unchanged");
+        return FwbwGpuStatus::CudaUnavailable;
+    }
+    outputDiscovery->runtimeDeviceCount = count;
+    if (count <= 0) {
+        copyFixedString(outputDiscovery->notes, FWBW_GPU_DEVICE_SELECTION_TEXT_CAPACITY, "cuda_runtime_reports_zero_devices; production_dispatch_unchanged");
+        return FwbwGpuStatus::CudaUnavailable;
+    }
+
+    int runtimeVersion = 0;
+    if (cudaRuntimeGetVersion(&runtimeVersion) == cudaSuccess) {
+        outputDiscovery->cudaRuntimeVersion = runtimeVersion;
+    } else {
+        cudaGetLastError();
+    }
+    int driverVersion = 0;
+    if (cudaDriverGetVersion(&driverVersion) == cudaSuccess) {
+        outputDiscovery->cudaDriverVersion = driverVersion;
+    } else {
+        cudaGetLastError();
+    }
+    int currentDevice = -1;
+    if (cudaGetDevice(&currentDevice) == cudaSuccess && currentDevice >= 0 && currentDevice < count) {
+        outputDiscovery->currentDevice = currentDevice;
+    } else {
+        cudaGetLastError();
+        outputDiscovery->currentDevice = -1;
+    }
+
+    const int32_t storedCount = std::min(count, FWBW_GPU_MAX_DISCOVERED_DEVICES);
+    outputDiscovery->storedDeviceCount = storedCount;
+    outputDiscovery->truncated = count > FWBW_GPU_MAX_DISCOVERED_DEVICES ? 1 : 0;
+    for (int32_t device = 0; device < storedCount; ++device) {
+        FwbwGpuDeviceProperties& out = outputDiscovery->devices[device];
+        clearDeviceProperties(out, device);
+        cudaDeviceProp prop;
+        err = cudaGetDeviceProperties(&prop, device);
+        if (err != cudaSuccess) {
+            cudaGetLastError();
+            clearDeviceDiscovery(
+                *outputDiscovery,
+                FwbwGpuStatus::CudaUnavailable,
+                "cudaGetDeviceProperties_failed; production_dispatch_unchanged"
+            );
+            outputDiscovery->runtimeDeviceCount = count;
+            return FwbwGpuStatus::CudaUnavailable;
+        }
+
+        out.deviceId = device;
+        copyFixedString(out.name, FWBW_GPU_DEVICE_NAME_CAPACITY, prop.name);
+        out.totalGlobalMemBytes = static_cast<uint64_t>(prop.totalGlobalMem);
+        out.computeCapabilityMajor = prop.major;
+        out.computeCapabilityMinor = prop.minor;
+        out.multiprocessorCount = prop.multiProcessorCount;
+        out.warpSize = prop.warpSize;
+        out.unifiedAddressing = prop.unifiedAddressing != 0 ? 1 : 0;
+        out.cooperativeLaunch = prop.cooperativeLaunch != 0 ? 1 : 0;
+        out.concurrentKernels = prop.concurrentKernels != 0 ? 1 : 0;
+        out.canMapHostMemory = prop.canMapHostMemory != 0 ? 1 : 0;
+        out.pciDomainId = prop.pciDomainID;
+        out.pciBusId = prop.pciBusID;
+        out.pciDeviceId = prop.pciDeviceID;
+        out.asyncEngineCount = prop.asyncEngineCount;
+        out.memoryClockRateKHz = prop.memoryClockRate;
+        out.memoryBusWidthBits = prop.memoryBusWidth;
+        out.l2CacheSizeBytes = prop.l2CacheSize;
+        out.bestPeerPerformanceRank = -1;
+        for (int32_t peer = 0; peer < storedCount; ++peer) {
+            if (peer == device) {
+                continue;
+            }
+            int canAccessPeer = 0;
+            err = cudaDeviceCanAccessPeer(&canAccessPeer, device, peer);
+            if (err != cudaSuccess) {
+                cudaGetLastError();
+                continue;
+            }
+            if (canAccessPeer == 0) {
+                continue;
+            }
+            out.peerAccessCapableCount++;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 8000
+            int nativeAtomic = 0;
+            if (cudaDeviceGetP2PAttribute(&nativeAtomic, cudaDevP2PAttrNativeAtomicSupported, device, peer) == cudaSuccess &&
+                nativeAtomic != 0) {
+                out.peerNativeAtomicCount++;
+            } else {
+                cudaGetLastError();
+            }
+            int performanceRank = 0;
+            if (cudaDeviceGetP2PAttribute(&performanceRank, cudaDevP2PAttrPerformanceRank, device, peer) == cudaSuccess) {
+                if (out.bestPeerPerformanceRank < 0 || performanceRank < out.bestPeerPerformanceRank) {
+                    out.bestPeerPerformanceRank = performanceRank;
+                }
+            } else {
+                cudaGetLastError();
+            }
+#endif
+        }
+        if (count <= 1) {
+            copyFixedString(out.interconnectHint, FWBW_GPU_DEVICE_HINT_CAPACITY, "single_device_no_peer_link_exercised");
+        } else if (out.peerAccessCapableCount > 0) {
+            copyFixedString(out.interconnectHint, FWBW_GPU_DEVICE_HINT_CAPACITY, "cuda_peer_access_available_interconnect_type_not_asserted");
+        } else {
+            copyFixedString(out.interconnectHint, FWBW_GPU_DEVICE_HINT_CAPACITY, "pcie_or_unknown_no_cuda_peer_access");
+        }
+    }
+
+    outputDiscovery->status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    copyFixedString(outputDiscovery->notes, FWBW_GPU_DEVICE_SELECTION_TEXT_CAPACITY, "V9.1 runtime_discovery_only; default_dense_full_matrix_and_production_dispatch_unchanged");
+    return FwbwGpuStatus::Ok;
+#endif
 }
 
 FwbwGpuStatus configureFwbwGpuIntegrationFromCli(

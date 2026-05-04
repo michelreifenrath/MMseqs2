@@ -761,6 +761,7 @@ public:
     int blocklen;
     int fwbwBacktraceMode;
     std::string fwbwGpu;
+    std::string fwbwGpuDevices;
     std::string fwbwGpuMode;
     std::string fwbwGpuBacktrace;
     size_t fwbwGpuMaxCells;
@@ -1166,6 +1167,7 @@ public:
     PARAMETER(PARAM_BLOCKLEN)
     PARAMETER(PARAM_FWBW_BACKTRACE_MODE)
     PARAMETER(PARAM_FWBW_GPU)
+    PARAMETER(PARAM_FWBW_GPU_DEVICES)
     PARAMETER(PARAM_FWBW_GPU_MODE)
     PARAMETER(PARAM_FWBW_GPU_BACKTRACE)
     PARAMETER(PARAM_FWBW_GPU_MAX_CELLS)

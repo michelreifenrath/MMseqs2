@@ -332,6 +332,7 @@ Parameters::Parameters():
         PARAM_BLOCKLEN(PARAM_BLOCKLEN_ID, "--blocklen", "Block length", "Block length for forward-backward", typeid(int), (void *) &blocklen, "^[1-9]{1}[0-9]*$", MMseqsParameter::COMMAND_EXPERT),
         PARAM_FWBW_BACKTRACE_MODE(PARAM_FWBW_BACKTRACE_MODE_ID, "--fwbw-backtrace-mode", "Backtrace mode", "Backtrace mode 0: no backtrace, 1: local", typeid(int), (void *) &fwbwBacktraceMode, "^[01]$", MMseqsParameter::COMMAND_EXPERT),
         PARAM_FWBW_GPU(PARAM_FWBW_GPU_ID, "--fwbw-gpu", "FwBw GPU integration", "FwBw GPU integration mode 0: off/CPU path, 1: explicit opt-in, auto: conservative selector", typeid(std::string), (void *) &fwbwGpu, "", MMseqsParameter::COMMAND_EXPERT),
+        PARAM_FWBW_GPU_DEVICES(PARAM_FWBW_GPU_DEVICES_ID, "--gpu-devices", "FwBw GPU devices", "FwBw GPU device selection for explicit diagnostics/prototypes: auto or comma-separated device ids, e.g. 0 or 0,1", typeid(std::string), (void *) &fwbwGpuDevices, "", MMseqsParameter::COMMAND_EXPERT),
         PARAM_FWBW_GPU_MODE(PARAM_FWBW_GPU_MODE_ID, "--fwbw-gpu-mode", "FwBw GPU mode", "FwBw GPU compute mode: dense, banded, auto", typeid(std::string), (void *) &fwbwGpuMode, "", MMseqsParameter::COMMAND_EXPERT),
         PARAM_FWBW_GPU_BACKTRACE(PARAM_FWBW_GPU_BACKTRACE_ID, "--fwbw-gpu-backtrace", "FwBw GPU backtrace", "FwBw GPU backtrace mode: cpu, gpu, auto", typeid(std::string), (void *) &fwbwGpuBacktrace, "", MMseqsParameter::COMMAND_EXPERT),
         PARAM_FWBW_GPU_MAX_CELLS(PARAM_FWBW_GPU_MAX_CELLS_ID, "--fwbw-gpu-max-cells", "FwBw GPU max cells", "Maximum cells per candidate pair for FwBw GPU integration; 0 uses the conservative default", typeid(size_t), (void *) &fwbwGpuMaxCells, "^[0-9]{1}[0-9]*$", MMseqsParameter::COMMAND_EXPERT),
@@ -1370,6 +1371,7 @@ Parameters::Parameters():
     fwbw.push_back(&PARAM_BLOCKLEN);
     fwbw.push_back(&PARAM_FWBW_BACKTRACE_MODE);
     fwbw.push_back(&PARAM_FWBW_GPU);
+    fwbw.push_back(&PARAM_FWBW_GPU_DEVICES);
     fwbw.push_back(&PARAM_FWBW_GPU_MODE);
     fwbw.push_back(&PARAM_FWBW_GPU_BACKTRACE);
     fwbw.push_back(&PARAM_FWBW_GPU_MAX_CELLS);
@@ -2839,6 +2841,7 @@ void Parameters::setDefaults() {
     blocklen = 16;
     fwbwBacktraceMode = 1;
     fwbwGpu = "0";
+    fwbwGpuDevices = "auto";
     fwbwGpuMode = "auto";
     fwbwGpuBacktrace = "cpu";
     fwbwGpuMaxCells = 0;
