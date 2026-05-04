@@ -43,3 +43,15 @@ NCBI_Bacteria_Orfs/
 build.old/
 .vscode/
 vsc.code-workspace
+
+# FwBw GPU validation generated artifacts
+validation/manifests/*.jsonl
+validation/processed/synthetic/*
+!validation/processed/synthetic/README.md
+!validation/processed/synthetic/.gitkeep
+validation/expected/cpu/*
+!validation/expected/cpu/README.md
+!validation/expected/cpu/.gitkeep
+validation/benchmarks/results/*
+!validation/benchmarks/results/README.md
+!validation/benchmarks/results/.gitkeep
