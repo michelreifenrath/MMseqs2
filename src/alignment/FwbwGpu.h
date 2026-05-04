@@ -227,6 +227,85 @@ struct FwbwGpuHalfStorageStats {
     int32_t status; // FwbwGpuStatus as int32_t.
 };
 
+// V6.3 explicit sparse posterior experimentation for prototype tests only.
+// This is a host-side CSR-like layout over an already materialized dense
+// posterior matrix. It is intentionally opt-in and is not wired into dense,
+// batch, Auto, Foldseek/MMseqs2 CLI, GPU-MAC, or production dispatch.
+//
+// Threshold mode stores cells with P > threshold. TopKPerRow mode stores the
+// top K values per row with deterministic ties: larger P first, then smaller
+// column index. Stored CSR columns are sorted ascending within each row.
+// Public headers expose only ordinary CPU-safe integer/float pointers.
+enum class FwbwGpuSparsePosteriorMode : int32_t {
+    Threshold = 0,
+    TopKPerRow = 1
+};
+
+enum class FwbwGpuSparsePosteriorFallbackReason : int32_t {
+    None = 0,
+    InvalidConfig = 1,
+    TooManyNonZeros = 2,
+    Diffuse = 3,
+    NoMemorySaving = 4,
+    BufferTooSmall = 5,
+    Overflow = 6,
+    InvalidLayout = 7
+};
+
+struct FwbwGpuSparsePosteriorConfig {
+    int32_t mode;                // FwbwGpuSparsePosteriorMode as int32_t.
+    float threshold;             // Used by Threshold mode; strict P > threshold.
+    int32_t topK;                // Used by TopKPerRow mode.
+    double maxDensity;           // Conservative diffuse fallback threshold.
+    uint64_t maxNnz;             // 0 means no explicit nnz cap.
+    int32_t requireMemorySaving; // Non-zero falls back when sparseBytes >= denseBytes.
+    int32_t defaultDense;        // Must stay non-zero for V6.3 experiments.
+};
+
+struct FwbwGpuSparsePosteriorStats {
+    int32_t rows;
+    int32_t cols;
+    int32_t selectedMode; // FwbwGpuSparsePosteriorMode as int32_t.
+    float threshold;
+    int32_t topK;
+    uint64_t denseCells;
+    uint64_t nnz;
+    double density;
+    uint64_t denseBytes;
+    uint64_t sparseBytes;
+    uint64_t savedBytes;
+    double savedRatio;
+    uint64_t rowPtrBytes;
+    uint64_t colIdxBytes;
+    uint64_t valueBytes;
+    int32_t fallbackReason;  // FwbwGpuSparsePosteriorFallbackReason as int32_t.
+    int32_t diffuseFlag;
+    int32_t validationStatus; // FwbwGpuStatus as int32_t.
+    int32_t defaultDense;
+    int32_t status;           // FwbwGpuStatus as int32_t.
+};
+
+struct FwbwGpuSparsePosteriorRow {
+    int32_t row;
+    uint64_t begin; // Inclusive CSR value index.
+    uint64_t end;   // Exclusive CSR value index.
+};
+
+struct FwbwGpuSparsePosteriorLayout {
+    int32_t rows;
+    int32_t cols;
+    int32_t selectedMode; // FwbwGpuSparsePosteriorMode as int32_t.
+    float threshold;
+    int32_t topK;
+    uint64_t nnz;
+    uint64_t* rowPtr;       // rows + 1 entries.
+    uint64_t rowPtrCapacity;
+    int32_t* colIdx;        // nnz entries.
+    uint64_t colIdxCapacity;
+    float* values;          // nnz entries.
+    uint64_t valueCapacity;
+};
+
 // V5.1 optional diagonal-banding preparation only. This model describes a
 // single row/column diagonal band for explicit prototype calls; it is not
 // anchor multi-banding, adaptive expansion, or production/batch dispatch.
@@ -919,6 +998,35 @@ FwbwGpuStatus measureFwbwGpuHalfStorageErrorCpu(
 int32_t isFwbwGpuHalfStorageWithinBudget(
     const FwbwGpuHalfStorageStats& stats,
     const FwbwGpuHalfStorageErrorBudget& budget
+);
+
+FwbwGpuSparsePosteriorConfig defaultFwbwGpuSparsePosteriorConfig();
+
+FwbwGpuStatus buildFwbwGpuSparsePosteriorLayoutCpu(
+    const float* posteriorRowMajor,
+    int32_t rows,
+    int32_t cols,
+    uint64_t posteriorStride,
+    const FwbwGpuSparsePosteriorConfig& config,
+    FwbwGpuSparsePosteriorLayout* outputLayout,
+    FwbwGpuSparsePosteriorStats* outputStats
+);
+
+FwbwGpuStatus validateFwbwGpuSparsePosteriorLayout(
+    const FwbwGpuSparsePosteriorLayout& layout,
+    FwbwGpuSparsePosteriorStats* outputStats
+);
+
+FwbwGpuStatus getFwbwGpuSparsePosteriorRow(
+    const FwbwGpuSparsePosteriorLayout& layout,
+    int32_t row,
+    FwbwGpuSparsePosteriorRow* outputRow
+);
+
+FwbwGpuStatus reconstructFwbwGpuSparsePosteriorToDenseCpu(
+    const FwbwGpuSparsePosteriorLayout& layout,
+    float* outputPosteriorRowMajor,
+    uint64_t outputPosteriorCapacity
 );
 
 FwbwGpuStatus runFwbwGpuBaseline(

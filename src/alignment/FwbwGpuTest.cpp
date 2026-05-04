@@ -2987,6 +2987,468 @@ static bool runHalfStorageTests() {
     return ok;
 }
 
+static const char* sparsePosteriorModeName(int32_t mode) {
+    switch (static_cast<FwbwGpuSparsePosteriorMode>(mode)) {
+        case FwbwGpuSparsePosteriorMode::Threshold: return "threshold";
+        case FwbwGpuSparsePosteriorMode::TopKPerRow: return "topk";
+    }
+    return "unknown";
+}
+
+static const char* sparsePosteriorFallbackReasonName(int32_t reason) {
+    switch (static_cast<FwbwGpuSparsePosteriorFallbackReason>(reason)) {
+        case FwbwGpuSparsePosteriorFallbackReason::None: return "none";
+        case FwbwGpuSparsePosteriorFallbackReason::InvalidConfig: return "invalid_config";
+        case FwbwGpuSparsePosteriorFallbackReason::TooManyNonZeros: return "too_many_nnz";
+        case FwbwGpuSparsePosteriorFallbackReason::Diffuse:
+        case FwbwGpuSparsePosteriorFallbackReason::NoMemorySaving:
+            return "diffuse_or_no_saving";
+        case FwbwGpuSparsePosteriorFallbackReason::BufferTooSmall: return "buffer_too_small";
+        case FwbwGpuSparsePosteriorFallbackReason::Overflow: return "overflow";
+        case FwbwGpuSparsePosteriorFallbackReason::InvalidLayout: return "invalid_layout";
+    }
+    return "unknown";
+}
+
+static bool expectSparsePosteriorStatus(const char* name, FwbwGpuStatus got, FwbwGpuStatus expected) {
+    const bool pass = got == expected;
+    std::printf("sparse-posterior-v63-api %s name=%s status=%d(%s) expected=%d(%s)\n",
+                pass ? "PASS" : "FAIL",
+                name,
+                static_cast<int>(got), fwbwGpuStatusMessage(got),
+                static_cast<int>(expected), fwbwGpuStatusMessage(expected));
+    return pass;
+}
+
+static FwbwGpuSparsePosteriorLayout makeSparsePosteriorLayoutBuffers(
+    int rows,
+    int cols,
+    const FwbwGpuSparsePosteriorConfig& config,
+    std::vector<uint64_t>& rowPtr,
+    std::vector<int32_t>& colIdx,
+    std::vector<float>& values,
+    uint64_t colValueCapacity
+) {
+    rowPtr.assign(static_cast<size_t>(rows) + 1U, FWBW_GPU_UNKNOWN_CELL_COUNT);
+    colIdx.assign(static_cast<size_t>(colValueCapacity), -1);
+    values.assign(static_cast<size_t>(colValueCapacity), -1.0f);
+    FwbwGpuSparsePosteriorLayout layout;
+    layout.rows = rows;
+    layout.cols = cols;
+    layout.selectedMode = config.mode;
+    layout.threshold = config.threshold;
+    layout.topK = config.topK;
+    layout.nnz = 0;
+    layout.rowPtr = rowPtr.empty() ? nullptr : rowPtr.data();
+    layout.rowPtrCapacity = static_cast<uint64_t>(rowPtr.size());
+    layout.colIdx = colIdx.empty() ? nullptr : colIdx.data();
+    layout.colIdxCapacity = static_cast<uint64_t>(colIdx.size());
+    layout.values = values.empty() ? nullptr : values.data();
+    layout.valueCapacity = static_cast<uint64_t>(values.size());
+    return layout;
+}
+
+static std::vector<float> makeSparseConcentratedPosterior(int rows, int cols) {
+    std::vector<float> posterior(static_cast<size_t>(rows) * static_cast<size_t>(cols), 1.0e-6f);
+    for (int row = 0; row < rows; ++row) {
+        posterior[static_cast<size_t>(row) * static_cast<size_t>(cols) + static_cast<size_t>(row)] =
+            0.95f - 0.03f * static_cast<float>(row);
+    }
+    posterior[2] = 2.0e-4f;
+    posterior[static_cast<size_t>(1) * cols + 3U] = 1.1e-4f;
+    posterior[static_cast<size_t>(4) * cols + 1U] = 2.2e-4f;
+    posterior[static_cast<size_t>(0) * cols + 4U] = 5.0e-5f;
+    posterior[static_cast<size_t>(1) * cols + 5U] = 9.0e-5f;
+    posterior[static_cast<size_t>(1) * cols + 6U] = 2.0e-5f;
+    posterior[static_cast<size_t>(2) * cols + 0U] = 8.0e-5f;
+    posterior[static_cast<size_t>(3) * cols + 5U] = 6.0e-5f;
+    posterior[static_cast<size_t>(5) * cols + 8U] = 4.0e-5f;
+    posterior[static_cast<size_t>(2) * cols + 7U] = 1.0e-5f;
+    posterior[static_cast<size_t>(3) * cols + 8U] = 1.0e-4f;
+    return posterior;
+}
+
+static bool sparsePosteriorRowsMonotonic(const FwbwGpuSparsePosteriorLayout& layout) {
+    if (layout.rowPtr == nullptr || layout.rowPtr[0] != 0 || layout.rowPtr[static_cast<uint64_t>(layout.rows)] != layout.nnz) {
+        return false;
+    }
+    for (int row = 0; row < layout.rows; ++row) {
+        FwbwGpuSparsePosteriorRow range;
+        if (getFwbwGpuSparsePosteriorRow(layout, row, &range) != FwbwGpuStatus::Ok ||
+            range.row != row ||
+            range.begin > range.end ||
+            range.end > layout.nnz ||
+            (row > 0 && range.begin < layout.rowPtr[static_cast<uint64_t>(row) - 1ULL])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool runSparsePosteriorMacCase(
+    const char* name,
+    const std::vector<float>& posterior,
+    int rows,
+    int cols,
+    const FwbwGpuSparsePosteriorConfig& config
+) {
+    std::vector<uint64_t> rowPtr;
+    std::vector<int32_t> colIdx;
+    std::vector<float> values;
+    FwbwGpuSparsePosteriorLayout layout =
+        makeSparsePosteriorLayoutBuffers(rows, cols, config, rowPtr, colIdx, values, cellsFor(rows, cols));
+    FwbwGpuSparsePosteriorStats stats;
+    FwbwGpuStatus status = buildFwbwGpuSparsePosteriorLayoutCpu(
+        posterior.data(), rows, cols, 0, config, &layout, &stats);
+    std::vector<float> reconstructed(static_cast<size_t>(rows) * static_cast<size_t>(cols), -1.0f);
+    const FwbwGpuStatus reconstructStatus =
+        reconstructFwbwGpuSparsePosteriorToDenseCpu(layout, reconstructed.data(), reconstructed.size());
+    DiffStats diff = compareMatrices(posterior, reconstructed, rows, cols);
+
+    FwbwMacResult denseMac;
+    FwbwMacResult sparseMac;
+    const FwbwMacStatus denseMacStatus =
+        computeFwbwMacAlignmentCpu(makeMacInput(posterior, rows, cols, 0.5f, FwbwMacMode::Local, nullptr, nullptr), &denseMac);
+    const FwbwMacStatus sparseMacStatus =
+        computeFwbwMacAlignmentCpu(makeMacInput(reconstructed, rows, cols, 0.5f, FwbwMacMode::Local, nullptr, nullptr), &sparseMac);
+    const double macScoreDelta = std::abs(static_cast<double>(denseMac.score) - static_cast<double>(sparseMac.score));
+    const int cigarSame = (denseMacStatus == FwbwMacStatus::Ok &&
+                           sparseMacStatus == FwbwMacStatus::Ok &&
+                           denseMac.cigar == sparseMac.cigar &&
+                           denseMac.qStart == sparseMac.qStart &&
+                           denseMac.qEnd == sparseMac.qEnd &&
+                           denseMac.tStart == sparseMac.tStart &&
+                           denseMac.tEnd == sparseMac.tEnd) ? 1 : 0;
+    const bool pass = status == FwbwGpuStatus::Ok &&
+                      stats.status == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+                      stats.validationStatus == static_cast<int32_t>(FwbwGpuStatus::Ok) &&
+                      reconstructStatus == FwbwGpuStatus::Ok &&
+                      stats.savedBytes > 0 &&
+                      stats.sparseBytes < stats.denseBytes &&
+                      stats.diffuseFlag == 0 &&
+                      sparsePosteriorRowsMonotonic(layout) &&
+                      denseMacStatus == FwbwMacStatus::Ok &&
+                      sparseMacStatus == FwbwMacStatus::Ok &&
+                      macScoreDelta <= 1.0e-6 &&
+                      diff.maxAbs <= std::max(1.0e-5, static_cast<double>(config.threshold)) &&
+                      cigarSame != 0;
+    std::printf("sparse-posterior-v63 %s rows=%d cols=%d mode=%s threshold=%.6g topK=%d denseCells=%llu nnz=%llu density=%.6f denseBytes=%llu sparseBytes=%llu savedBytes=%llu savedRatio=%.6f diffuseFallback=%d fallbackReason=%s macScoreDelta=%.9g maxPDelta=%.9g cigarSame=%d defaultDense=%d note=explicit-opt-in-no-production-dispatch path=host-csr-reconstruct-to-cpu-mac-reference case=%s\n",
+                pass ? "PASS" : "FAIL",
+                rows,
+                cols,
+                sparsePosteriorModeName(stats.selectedMode),
+                static_cast<double>(stats.threshold),
+                stats.topK,
+                static_cast<unsigned long long>(stats.denseCells),
+                static_cast<unsigned long long>(stats.nnz),
+                stats.density,
+                static_cast<unsigned long long>(stats.denseBytes),
+                static_cast<unsigned long long>(stats.sparseBytes),
+                static_cast<unsigned long long>(stats.savedBytes),
+                stats.savedRatio,
+                stats.diffuseFlag,
+                sparsePosteriorFallbackReasonName(stats.fallbackReason),
+                macScoreDelta,
+                diff.maxAbs,
+                cigarSame,
+                stats.defaultDense,
+                name);
+    return pass;
+}
+
+static bool runSparsePosteriorTopKTieTest() {
+    const int rows = 4;
+    const int cols = 8;
+    std::vector<float> posterior(static_cast<size_t>(rows) * static_cast<size_t>(cols), 1.0e-6f);
+    for (int row = 0; row < rows; ++row) {
+        posterior[static_cast<size_t>(row) * static_cast<size_t>(cols) + static_cast<size_t>(row + 2)] = 0.7f;
+    }
+    posterior[1] = 0.8f;
+    posterior[3] = 0.8f;
+    FwbwGpuSparsePosteriorConfig config = defaultFwbwGpuSparsePosteriorConfig();
+    config.mode = static_cast<int32_t>(FwbwGpuSparsePosteriorMode::TopKPerRow);
+    config.threshold = 0.0f;
+    config.topK = 1;
+
+    std::vector<uint64_t> rowPtr;
+    std::vector<int32_t> colIdx;
+    std::vector<float> values;
+    FwbwGpuSparsePosteriorLayout layout =
+        makeSparsePosteriorLayoutBuffers(rows, cols, config, rowPtr, colIdx, values, cellsFor(rows, cols));
+    FwbwGpuSparsePosteriorStats stats;
+    const FwbwGpuStatus status = buildFwbwGpuSparsePosteriorLayoutCpu(
+        posterior.data(), rows, cols, 0, config, &layout, &stats);
+    const bool pass = status == FwbwGpuStatus::Ok &&
+                      stats.nnz == static_cast<uint64_t>(rows) &&
+                      layout.colIdx[0] == 1 &&
+                      layout.colIdx[1] == 3 &&
+                      sparsePosteriorRowsMonotonic(layout) &&
+                      stats.savedBytes > 0;
+    std::printf("sparse-posterior-v63 topk-tie %s rows=%d cols=%d mode=%s threshold=%.6g topK=%d denseCells=%llu nnz=%llu density=%.6f denseBytes=%llu sparseBytes=%llu savedBytes=%llu savedRatio=%.6f selectedRow0Col=%d selectedRow1Col=%d tieBreak=lower-col-first defaultDense=%d\n",
+                pass ? "PASS" : "FAIL",
+                rows,
+                cols,
+                sparsePosteriorModeName(stats.selectedMode),
+                static_cast<double>(stats.threshold),
+                stats.topK,
+                static_cast<unsigned long long>(stats.denseCells),
+                static_cast<unsigned long long>(stats.nnz),
+                stats.density,
+                static_cast<unsigned long long>(stats.denseBytes),
+                static_cast<unsigned long long>(stats.sparseBytes),
+                static_cast<unsigned long long>(stats.savedBytes),
+                stats.savedRatio,
+                status == FwbwGpuStatus::Ok ? layout.colIdx[0] : -1,
+                status == FwbwGpuStatus::Ok ? layout.colIdx[1] : -1,
+                stats.defaultDense);
+    return pass;
+}
+
+static bool runSparsePosteriorGeneratedDenseSourceTest() {
+    const int rows = 9;
+    const int cols = 11;
+    ParamsCase pc = makeParams("A");
+    std::vector<float> raw = makeScores(rows, cols, "mostly_bad", 6303);
+    CpuOutput cpu = runCpuReference(raw, rows, cols, pc.params);
+
+    FwbwGpuSparsePosteriorConfig config = defaultFwbwGpuSparsePosteriorConfig();
+    config.mode = static_cast<int32_t>(FwbwGpuSparsePosteriorMode::TopKPerRow);
+    config.threshold = 0.0f;
+    config.topK = 2;
+    std::vector<uint64_t> rowPtr;
+    std::vector<int32_t> colIdx;
+    std::vector<float> values;
+    FwbwGpuSparsePosteriorLayout layout =
+        makeSparsePosteriorLayoutBuffers(rows, cols, config, rowPtr, colIdx, values, cellsFor(rows, cols));
+    FwbwGpuSparsePosteriorStats stats;
+    const FwbwGpuStatus status = buildFwbwGpuSparsePosteriorLayoutCpu(
+        cpu.prob.data(), rows, cols, 0, config, &layout, &stats);
+    const bool pass = status == FwbwGpuStatus::Ok &&
+                      stats.nnz == static_cast<uint64_t>(rows * config.topK) &&
+                      stats.savedBytes > 0 &&
+                      sparsePosteriorRowsMonotonic(layout);
+    std::printf("sparse-posterior-v63 generated-dense-source %s rows=%d cols=%d mode=%s threshold=%.6g topK=%d denseCells=%llu nnz=%llu density=%.6f denseBytes=%llu sparseBytes=%llu savedBytes=%llu savedRatio=%.6f source=FwBwCpuReference defaultDense=%d note=deterministic-existing-dense-posterior-fixture\n",
+                pass ? "PASS" : "FAIL",
+                rows,
+                cols,
+                sparsePosteriorModeName(stats.selectedMode),
+                static_cast<double>(stats.threshold),
+                stats.topK,
+                static_cast<unsigned long long>(stats.denseCells),
+                static_cast<unsigned long long>(stats.nnz),
+                stats.density,
+                static_cast<unsigned long long>(stats.denseBytes),
+                static_cast<unsigned long long>(stats.sparseBytes),
+                static_cast<unsigned long long>(stats.savedBytes),
+                stats.savedRatio,
+                stats.defaultDense);
+    return pass;
+}
+
+static bool runSparsePosteriorFallbackTest() {
+    const int rows = 8;
+    const int cols = 8;
+    std::vector<float> diffuse(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0.01f);
+    FwbwGpuSparsePosteriorConfig config = defaultFwbwGpuSparsePosteriorConfig();
+    config.mode = static_cast<int32_t>(FwbwGpuSparsePosteriorMode::Threshold);
+    config.threshold = 1.0e-5f;
+
+    std::vector<uint64_t> rowPtr;
+    std::vector<int32_t> colIdx;
+    std::vector<float> values;
+    FwbwGpuSparsePosteriorLayout layout =
+        makeSparsePosteriorLayoutBuffers(rows, cols, config, rowPtr, colIdx, values, cellsFor(rows, cols));
+    FwbwGpuSparsePosteriorStats stats;
+    const FwbwGpuStatus status = buildFwbwGpuSparsePosteriorLayoutCpu(
+        diffuse.data(), rows, cols, 0, config, &layout, &stats);
+    const bool fallbackReasonOk =
+        stats.fallbackReason == static_cast<int32_t>(FwbwGpuSparsePosteriorFallbackReason::Diffuse) ||
+        stats.fallbackReason == static_cast<int32_t>(FwbwGpuSparsePosteriorFallbackReason::NoMemorySaving);
+    const bool pass = status == FwbwGpuStatus::UnsupportedMode &&
+                      stats.diffuseFlag == 1 &&
+                      fallbackReasonOk &&
+                      stats.nnz == stats.denseCells &&
+                      stats.defaultDense == 1;
+    std::printf("sparse-posterior-v63 fallback rows=%d cols=%d mode=%s threshold=%.6g topK=%d density=%.6f sparseBytes=%llu denseBytes=%llu fallbackReason=%s defaultDense=%d %s\n",
+                rows,
+                cols,
+                sparsePosteriorModeName(stats.selectedMode),
+                static_cast<double>(stats.threshold),
+                stats.topK,
+                stats.density,
+                static_cast<unsigned long long>(stats.sparseBytes),
+                static_cast<unsigned long long>(stats.denseBytes),
+                sparsePosteriorFallbackReasonName(stats.fallbackReason),
+                stats.defaultDense,
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+static bool runSparsePosteriorApiNegativeTests() {
+    bool ok = true;
+    const int rows = 6;
+    const int cols = 10;
+    std::vector<float> posterior = makeSparseConcentratedPosterior(rows, cols);
+    FwbwGpuSparsePosteriorConfig config = defaultFwbwGpuSparsePosteriorConfig();
+    std::vector<uint64_t> rowPtr;
+    std::vector<int32_t> colIdx;
+    std::vector<float> values;
+    FwbwGpuSparsePosteriorLayout layout =
+        makeSparsePosteriorLayoutBuffers(rows, cols, config, rowPtr, colIdx, values, cellsFor(rows, cols));
+    FwbwGpuSparsePosteriorStats stats;
+
+    ok = expectSparsePosteriorStatus(
+        "invalid-dims",
+        buildFwbwGpuSparsePosteriorLayoutCpu(posterior.data(), 0, cols, 0, config, &layout, &stats),
+        FwbwGpuStatus::InvalidInput
+    ) && ok;
+    ok = expectSparsePosteriorStatus(
+        "null-posterior",
+        buildFwbwGpuSparsePosteriorLayoutCpu(nullptr, rows, cols, 0, config, &layout, &stats),
+        FwbwGpuStatus::InvalidInput
+    ) && ok;
+    ok = expectSparsePosteriorStatus(
+        "null-layout",
+        buildFwbwGpuSparsePosteriorLayoutCpu(posterior.data(), rows, cols, 0, config, nullptr, &stats),
+        FwbwGpuStatus::InvalidInput
+    ) && ok;
+    ok = expectSparsePosteriorStatus(
+        "null-stats",
+        buildFwbwGpuSparsePosteriorLayoutCpu(posterior.data(), rows, cols, 0, config, &layout, nullptr),
+        FwbwGpuStatus::InvalidInput
+    ) && ok;
+
+    FwbwGpuSparsePosteriorConfig badConfig = config;
+    badConfig.threshold = -1.0f;
+    ok = expectSparsePosteriorStatus(
+        "invalid-threshold",
+        buildFwbwGpuSparsePosteriorLayoutCpu(posterior.data(), rows, cols, 0, badConfig, &layout, &stats),
+        FwbwGpuStatus::InvalidInput
+    ) && ok;
+    badConfig = config;
+    badConfig.mode = static_cast<int32_t>(FwbwGpuSparsePosteriorMode::TopKPerRow);
+    badConfig.topK = 0;
+    ok = expectSparsePosteriorStatus(
+        "invalid-topk-zero",
+        buildFwbwGpuSparsePosteriorLayoutCpu(posterior.data(), rows, cols, 0, badConfig, &layout, &stats),
+        FwbwGpuStatus::InvalidInput
+    ) && ok;
+    badConfig.topK = cols + 1;
+    ok = expectSparsePosteriorStatus(
+        "invalid-topk-too-wide",
+        buildFwbwGpuSparsePosteriorLayoutCpu(posterior.data(), rows, cols, 0, badConfig, &layout, &stats),
+        FwbwGpuStatus::InvalidInput
+    ) && ok;
+    badConfig = config;
+    badConfig.maxNnz = 2;
+    ok = expectSparsePosteriorStatus(
+        "too-many-nnz-fallback",
+        buildFwbwGpuSparsePosteriorLayoutCpu(posterior.data(), rows, cols, 0, badConfig, &layout, &stats),
+        FwbwGpuStatus::UnsupportedMode
+    ) && ok;
+
+    std::vector<float> nonfinite = posterior;
+    nonfinite[3] = std::numeric_limits<float>::quiet_NaN();
+    ok = expectSparsePosteriorStatus(
+        "nonfinite-posterior",
+        buildFwbwGpuSparsePosteriorLayoutCpu(nonfinite.data(), rows, cols, 0, config, &layout, &stats),
+        FwbwGpuStatus::NumericError
+    ) && ok;
+
+    std::vector<uint64_t> smallRowPtr(static_cast<size_t>(rows), 0);
+    FwbwGpuSparsePosteriorLayout smallLayout = layout;
+    smallLayout.rowPtr = smallRowPtr.data();
+    smallLayout.rowPtrCapacity = static_cast<uint64_t>(smallRowPtr.size());
+    ok = expectSparsePosteriorStatus(
+        "rowptr-buffer-too-small",
+        buildFwbwGpuSparsePosteriorLayoutCpu(posterior.data(), rows, cols, 0, config, &smallLayout, &stats),
+        FwbwGpuStatus::BufferTooSmall
+    ) && ok;
+    std::vector<int32_t> smallCols(1, 0);
+    std::vector<float> smallValues(1, 0.0f);
+    smallLayout = layout;
+    smallLayout.colIdx = smallCols.data();
+    smallLayout.colIdxCapacity = static_cast<uint64_t>(smallCols.size());
+    smallLayout.values = smallValues.data();
+    smallLayout.valueCapacity = static_cast<uint64_t>(smallValues.size());
+    ok = expectSparsePosteriorStatus(
+        "value-buffer-too-small",
+        buildFwbwGpuSparsePosteriorLayoutCpu(posterior.data(), rows, cols, 0, config, &smallLayout, &stats),
+        FwbwGpuStatus::BufferTooSmall
+    ) && ok;
+
+    FwbwGpuSparsePosteriorLayout validLayout =
+        makeSparsePosteriorLayoutBuffers(rows, cols, config, rowPtr, colIdx, values, cellsFor(rows, cols));
+    ok = expectSparsePosteriorStatus(
+        "build-valid-for-negative-layout",
+        buildFwbwGpuSparsePosteriorLayoutCpu(posterior.data(), rows, cols, 0, config, &validLayout, &stats),
+        FwbwGpuStatus::Ok
+    ) && ok;
+    std::vector<uint64_t> badRowPtr = rowPtr;
+    if (badRowPtr.size() > 3) {
+        badRowPtr[2] = validLayout.nnz + 1ULL;
+    }
+    FwbwGpuSparsePosteriorLayout badLayout = validLayout;
+    badLayout.rowPtr = badRowPtr.data();
+    ok = expectSparsePosteriorStatus(
+        "validate-bad-rowptr",
+        validateFwbwGpuSparsePosteriorLayout(badLayout, &stats),
+        FwbwGpuStatus::InvalidInput
+    ) && ok;
+    std::vector<float> reconstructed(static_cast<size_t>(rows) * static_cast<size_t>(cols), 0.0f);
+    ok = expectSparsePosteriorStatus(
+        "reconstruct-small-buffer",
+        reconstructFwbwGpuSparsePosteriorToDenseCpu(validLayout, reconstructed.data(), reconstructed.size() - 1U),
+        FwbwGpuStatus::BufferTooSmall
+    ) && ok;
+    return ok;
+}
+
+static bool runSparsePosteriorTests() {
+    std::printf("sparse-posterior-v63 note=explicit V6.3 sparse/CSR-like posterior experiment only; default dense FP32 posterior remains unchanged; no batch/Auto/CLI/production dispatch\n");
+    std::printf("sparse-posterior-v63 supported-subset=host dense-posterior-to-CSR conversion plus host sparse-to-dense reconstruction feeding CPU MAC reference; cudaCompaction=deferred cudaSparseMac=deferred\n");
+    bool ok = true;
+    FwbwGpuSparsePosteriorConfig defaultConfig = defaultFwbwGpuSparsePosteriorConfig();
+    const bool defaultPass = defaultConfig.defaultDense == 1 &&
+                             defaultConfig.requireMemorySaving == 1 &&
+                             defaultConfig.mode == static_cast<int32_t>(FwbwGpuSparsePosteriorMode::Threshold);
+    std::printf("sparse-posterior-v63-default %s defaultDense=%d mode=%s threshold=%.6g topK=%d requireMemorySaving=%d note=default-config-keeps-dense-production-path-unchanged\n",
+                defaultPass ? "PASS" : "FAIL",
+                defaultConfig.defaultDense,
+                sparsePosteriorModeName(defaultConfig.mode),
+                static_cast<double>(defaultConfig.threshold),
+                defaultConfig.topK,
+                defaultConfig.requireMemorySaving);
+    ok = defaultPass && ok;
+    ok = runSparsePosteriorApiNegativeTests() && ok;
+
+    const int rows = 6;
+    const int cols = 10;
+    std::vector<float> concentrated = makeSparseConcentratedPosterior(rows, cols);
+    FwbwGpuSparsePosteriorConfig config = defaultFwbwGpuSparsePosteriorConfig();
+    config.threshold = 1.0e-4f;
+    ok = runSparsePosteriorMacCase("threshold-1e-4", concentrated, rows, cols, config) && ok;
+    config.threshold = 1.0e-5f;
+    ok = runSparsePosteriorMacCase("threshold-1e-5", concentrated, rows, cols, config) && ok;
+    config = defaultFwbwGpuSparsePosteriorConfig();
+    config.mode = static_cast<int32_t>(FwbwGpuSparsePosteriorMode::TopKPerRow);
+    config.threshold = 0.0f;
+    config.topK = 2;
+    std::vector<float> topkConcentrated(static_cast<size_t>(rows) * static_cast<size_t>(cols), 1.0e-6f);
+    for (int row = 0; row < rows; ++row) {
+        topkConcentrated[static_cast<size_t>(row) * static_cast<size_t>(cols) + static_cast<size_t>(row)] =
+            0.94f - 0.025f * static_cast<float>(row);
+        topkConcentrated[static_cast<size_t>(row) * static_cast<size_t>(cols) + static_cast<size_t>((row + 3) % cols)] =
+            8.0e-6f;
+    }
+    ok = runSparsePosteriorMacCase("topk-per-row-2", topkConcentrated, rows, cols, config) && ok;
+    ok = runSparsePosteriorTopKTieTest() && ok;
+    ok = runSparsePosteriorGeneratedDenseSourceTest() && ok;
+    ok = runSparsePosteriorFallbackTest() && ok;
+    std::printf("sparse-posterior-v63 tests %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool runDiagonalBandTests() {
     std::printf("diagonal-band note=V5.1 optional diagonal banding preparation only; dense/full-matrix remains reference/debug; no anchors, no adaptive expansion, no production or batch dispatch\n");
     std::printf("diagonal-band supported-subset=dense-score FwBw probability prototype with backtraceMode=0; MAC Local/SemiGlobal/Global dispatch is outside this V5.1 wrapper\n");
@@ -4230,6 +4692,7 @@ int main(int argc, char** argv) {
     bool structureOnTheFlyOnly = false;
     bool memoryPlanOnly = false;
     bool halfStorageOnly = false;
+    bool sparsePosteriorOnly = false;
     bool diagonalBandOnly = false;
     bool anchorMultiBandOnly = false;
     bool adaptiveBandOnly = false;
@@ -4253,6 +4716,7 @@ int main(int argc, char** argv) {
                  std::strcmp(argv[i], "--checkpoint-plan") == 0) { memoryPlanOnly = true; }
         else if (std::strcmp(argv[i], "--half-storage") == 0 ||
                  std::strcmp(argv[i], "--fp16-storage") == 0) { halfStorageOnly = true; }
+        else if (std::strcmp(argv[i], "--sparse-posterior") == 0) { sparsePosteriorOnly = true; }
         else if (std::strcmp(argv[i], "--diagonal-band") == 0 ||
                  std::strcmp(argv[i], "--banding") == 0) { diagonalBandOnly = true; }
         else if (std::strcmp(argv[i], "--anchor-multiband") == 0 ||
@@ -4275,7 +4739,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--seed") == 0) { seed = static_cast<uint32_t>(std::strtoul(argValue(i, argc, argv), nullptr, 10)); }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -4315,6 +4779,13 @@ int main(int argc, char** argv) {
     if (all || halfStorageOnly) {
         ok = runHalfStorageTests() && ok;
         if (halfStorageOnly) {
+            return ok ? 0 : 1;
+        }
+    }
+
+    if (all || sparsePosteriorOnly) {
+        ok = runSparsePosteriorTests() && ok;
+        if (sparsePosteriorOnly) {
             return ok ? 0 : 1;
         }
     }

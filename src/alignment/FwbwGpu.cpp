@@ -705,6 +705,244 @@ bool checkedBytesForCells(uint64_t cells, uint64_t elementBytes, uint64_t& out) 
     return checkedMul(cells, elementBytes, out);
 }
 
+bool isSupportedSparsePosteriorMode(int32_t mode) {
+    return mode == static_cast<int32_t>(FwbwGpuSparsePosteriorMode::Threshold) ||
+           mode == static_cast<int32_t>(FwbwGpuSparsePosteriorMode::TopKPerRow);
+}
+
+void clearSparsePosteriorStats(
+    FwbwGpuSparsePosteriorStats& stats,
+    int32_t rows,
+    int32_t cols,
+    int32_t selectedMode,
+    float threshold,
+    int32_t topK,
+    int32_t defaultDense
+) {
+    stats.rows = rows;
+    stats.cols = cols;
+    stats.selectedMode = selectedMode;
+    stats.threshold = threshold;
+    stats.topK = topK;
+    stats.denseCells = 0;
+    stats.nnz = 0;
+    stats.density = 0.0;
+    stats.denseBytes = 0;
+    stats.sparseBytes = 0;
+    stats.savedBytes = 0;
+    stats.savedRatio = 0.0;
+    stats.rowPtrBytes = 0;
+    stats.colIdxBytes = 0;
+    stats.valueBytes = 0;
+    stats.fallbackReason = static_cast<int32_t>(FwbwGpuSparsePosteriorFallbackReason::None);
+    stats.diffuseFlag = 0;
+    stats.validationStatus = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+    stats.defaultDense = defaultDense;
+    stats.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+}
+
+void setSparsePosteriorStatus(
+    FwbwGpuSparsePosteriorStats& stats,
+    FwbwGpuStatus status,
+    FwbwGpuSparsePosteriorFallbackReason reason
+) {
+    stats.status = static_cast<int32_t>(status);
+    stats.fallbackReason = static_cast<int32_t>(reason);
+    if (reason == FwbwGpuSparsePosteriorFallbackReason::Diffuse ||
+        reason == FwbwGpuSparsePosteriorFallbackReason::NoMemorySaving) {
+        stats.diffuseFlag = 1;
+    }
+}
+
+FwbwGpuStatus fillSparsePosteriorByteStats(
+    int32_t rows,
+    int32_t cols,
+    uint64_t nnz,
+    FwbwGpuSparsePosteriorStats& stats
+) {
+    uint64_t denseCells = 0;
+    if (!checkedMul(static_cast<uint64_t>(rows), static_cast<uint64_t>(cols), denseCells)) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    uint64_t rowPtrEntries = 0;
+    if (!checkedAdd(static_cast<uint64_t>(rows), 1ULL, rowPtrEntries) ||
+        !checkedBytesForCells(denseCells, sizeof(float), stats.denseBytes) ||
+        !checkedBytesForCells(rowPtrEntries, sizeof(uint64_t), stats.rowPtrBytes) ||
+        !checkedBytesForCells(nnz, sizeof(int32_t), stats.colIdxBytes) ||
+        !checkedBytesForCells(nnz, sizeof(float), stats.valueBytes)) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    uint64_t sparseBytes = 0;
+    if (!checkedAdd(stats.rowPtrBytes, stats.colIdxBytes, sparseBytes) ||
+        !checkedAdd(sparseBytes, stats.valueBytes, sparseBytes)) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    stats.denseCells = denseCells;
+    stats.nnz = nnz;
+    stats.sparseBytes = sparseBytes;
+    stats.density = denseCells == 0 ? 0.0 : static_cast<double>(nnz) / static_cast<double>(denseCells);
+    if (stats.denseBytes > stats.sparseBytes) {
+        stats.savedBytes = stats.denseBytes - stats.sparseBytes;
+        stats.savedRatio = static_cast<double>(stats.savedBytes) / static_cast<double>(stats.denseBytes);
+    } else {
+        stats.savedBytes = 0;
+        stats.savedRatio = 0.0;
+    }
+    if (!std::isfinite(stats.density) ||
+        !std::isfinite(stats.savedRatio) ||
+        stats.density < 0.0 ||
+        stats.savedRatio < 0.0) {
+        return FwbwGpuStatus::InternalError;
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus validateSparsePosteriorConfigInternal(
+    int32_t rows,
+    int32_t cols,
+    const FwbwGpuSparsePosteriorConfig& config,
+    FwbwGpuSparsePosteriorStats& stats
+) {
+    if (rows <= 0 || cols <= 0 ||
+        (config.requireMemorySaving != 0 && config.requireMemorySaving != 1) ||
+        (config.defaultDense != 0 && config.defaultDense != 1) ||
+        !std::isfinite(config.maxDensity) ||
+        !(config.maxDensity > 0.0) ||
+        config.maxDensity > 1.0) {
+        setSparsePosteriorStatus(stats, FwbwGpuStatus::InvalidInput, FwbwGpuSparsePosteriorFallbackReason::InvalidConfig);
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (config.defaultDense == 0) {
+        setSparsePosteriorStatus(stats, FwbwGpuStatus::UnsupportedMode, FwbwGpuSparsePosteriorFallbackReason::InvalidConfig);
+        return FwbwGpuStatus::UnsupportedMode;
+    }
+    if (!isSupportedSparsePosteriorMode(config.mode)) {
+        setSparsePosteriorStatus(stats, FwbwGpuStatus::UnsupportedMode, FwbwGpuSparsePosteriorFallbackReason::InvalidConfig);
+        return FwbwGpuStatus::UnsupportedMode;
+    }
+    if (config.mode == static_cast<int32_t>(FwbwGpuSparsePosteriorMode::Threshold)) {
+        if (!std::isfinite(config.threshold) || !(config.threshold >= 0.0f)) {
+            setSparsePosteriorStatus(stats, FwbwGpuStatus::InvalidInput, FwbwGpuSparsePosteriorFallbackReason::InvalidConfig);
+            return FwbwGpuStatus::InvalidInput;
+        }
+    } else if (config.topK <= 0 || config.topK > cols) {
+        setSparsePosteriorStatus(stats, FwbwGpuStatus::InvalidInput, FwbwGpuSparsePosteriorFallbackReason::InvalidConfig);
+        return FwbwGpuStatus::InvalidInput;
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+struct SparsePosteriorCandidate {
+    float value;
+    int32_t col;
+};
+
+bool sparsePosteriorCandidateBetter(const SparsePosteriorCandidate& lhs, const SparsePosteriorCandidate& rhs) {
+    if (lhs.value != rhs.value) {
+        return lhs.value > rhs.value;
+    }
+    return lhs.col < rhs.col;
+}
+
+bool sparsePosteriorCandidateColLess(const SparsePosteriorCandidate& lhs, const SparsePosteriorCandidate& rhs) {
+    return lhs.col < rhs.col;
+}
+
+FwbwGpuStatus countSparsePosteriorNnz(
+    const float* posteriorRowMajor,
+    int32_t rows,
+    int32_t cols,
+    uint64_t stride,
+    const FwbwGpuSparsePosteriorConfig& config,
+    uint64_t& nnz
+) {
+    nnz = 0;
+    if (posteriorRowMajor == nullptr || stride < static_cast<uint64_t>(cols)) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (rows > 1) {
+        uint64_t lastRowOffset = 0;
+        uint64_t lastCellOffset = 0;
+        if (!checkedMul(static_cast<uint64_t>(rows - 1), stride, lastRowOffset) ||
+            !checkedAdd(lastRowOffset, static_cast<uint64_t>(cols - 1), lastCellOffset)) {
+            (void)lastCellOffset;
+            return FwbwGpuStatus::TooLargeForGpu;
+        }
+    }
+    const bool thresholdMode = config.mode == static_cast<int32_t>(FwbwGpuSparsePosteriorMode::Threshold);
+    if (!thresholdMode) {
+        if (!checkedMul(static_cast<uint64_t>(rows), static_cast<uint64_t>(config.topK), nnz)) {
+            return FwbwGpuStatus::TooLargeForGpu;
+        }
+    }
+    for (int32_t row = 0; row < rows; ++row) {
+        const uint64_t rowOffset = static_cast<uint64_t>(row) * stride;
+        for (int32_t col = 0; col < cols; ++col) {
+            const float value = posteriorRowMajor[rowOffset + static_cast<uint64_t>(col)];
+            if (!std::isfinite(value) || value < 0.0f) {
+                return FwbwGpuStatus::NumericError;
+            }
+            if (thresholdMode && value > config.threshold) {
+                if (!checkedAdd(nnz, 1ULL, nnz)) {
+                    return FwbwGpuStatus::TooLargeForGpu;
+                }
+            }
+        }
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus fillSparsePosteriorLayout(
+    const float* posteriorRowMajor,
+    int32_t rows,
+    int32_t cols,
+    uint64_t stride,
+    const FwbwGpuSparsePosteriorConfig& config,
+    FwbwGpuSparsePosteriorLayout& layout
+) {
+    uint64_t cursor = 0;
+    const bool thresholdMode = config.mode == static_cast<int32_t>(FwbwGpuSparsePosteriorMode::Threshold);
+    layout.rowPtr[0] = 0;
+    if (thresholdMode) {
+        for (int32_t row = 0; row < rows; ++row) {
+            const uint64_t rowOffset = static_cast<uint64_t>(row) * stride;
+            layout.rowPtr[static_cast<uint64_t>(row)] = cursor;
+            for (int32_t col = 0; col < cols; ++col) {
+                const float value = posteriorRowMajor[rowOffset + static_cast<uint64_t>(col)];
+                if (value > config.threshold) {
+                    layout.colIdx[cursor] = col;
+                    layout.values[cursor] = value;
+                    ++cursor;
+                }
+            }
+        }
+    } else {
+        std::vector<SparsePosteriorCandidate> candidates(static_cast<size_t>(cols));
+        std::vector<SparsePosteriorCandidate> selected(static_cast<size_t>(config.topK));
+        for (int32_t row = 0; row < rows; ++row) {
+            const uint64_t rowOffset = static_cast<uint64_t>(row) * stride;
+            layout.rowPtr[static_cast<uint64_t>(row)] = cursor;
+            for (int32_t col = 0; col < cols; ++col) {
+                candidates[static_cast<size_t>(col)].value = posteriorRowMajor[rowOffset + static_cast<uint64_t>(col)];
+                candidates[static_cast<size_t>(col)].col = col;
+            }
+            std::sort(candidates.begin(), candidates.end(), sparsePosteriorCandidateBetter);
+            for (int32_t k = 0; k < config.topK; ++k) {
+                selected[static_cast<size_t>(k)] = candidates[static_cast<size_t>(k)];
+            }
+            std::sort(selected.begin(), selected.end(), sparsePosteriorCandidateColLess);
+            for (int32_t k = 0; k < config.topK; ++k) {
+                layout.colIdx[cursor] = selected[static_cast<size_t>(k)].col;
+                layout.values[cursor] = selected[static_cast<size_t>(k)].value;
+                ++cursor;
+            }
+        }
+    }
+    layout.rowPtr[static_cast<uint64_t>(rows)] = cursor;
+    layout.nnz = cursor;
+    return FwbwGpuStatus::Ok;
+}
+
 FwbwGpuStatus addPlanBytes(uint64_t value, uint64_t& total) {
     return checkedAdd(total, value, total) ? FwbwGpuStatus::Ok : FwbwGpuStatus::TooLargeForGpu;
 }
@@ -1888,6 +2126,213 @@ int32_t isFwbwGpuHalfStorageWithinBudget(
         return 0;
     }
     return 1;
+}
+
+FwbwGpuSparsePosteriorConfig defaultFwbwGpuSparsePosteriorConfig() {
+    FwbwGpuSparsePosteriorConfig config;
+    config.mode = static_cast<int32_t>(FwbwGpuSparsePosteriorMode::Threshold);
+    config.threshold = 1.0e-4f;
+    config.topK = 0;
+    config.maxDensity = 0.65;
+    config.maxNnz = 0;
+    config.requireMemorySaving = 1;
+    config.defaultDense = 1;
+    return config;
+}
+
+FwbwGpuStatus buildFwbwGpuSparsePosteriorLayoutCpu(
+    const float* posteriorRowMajor,
+    int32_t rows,
+    int32_t cols,
+    uint64_t posteriorStride,
+    const FwbwGpuSparsePosteriorConfig& config,
+    FwbwGpuSparsePosteriorLayout* outputLayout,
+    FwbwGpuSparsePosteriorStats* outputStats
+) {
+    if (outputStats == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    clearSparsePosteriorStats(*outputStats, rows, cols, config.mode, config.threshold, config.topK, config.defaultDense);
+    if (outputLayout == nullptr) {
+        setSparsePosteriorStatus(*outputStats, FwbwGpuStatus::InvalidInput, FwbwGpuSparsePosteriorFallbackReason::InvalidConfig);
+        return FwbwGpuStatus::InvalidInput;
+    }
+    outputLayout->rows = rows;
+    outputLayout->cols = cols;
+    outputLayout->selectedMode = config.mode;
+    outputLayout->threshold = config.threshold;
+    outputLayout->topK = config.topK;
+    outputLayout->nnz = 0;
+
+    FwbwGpuStatus status = validateSparsePosteriorConfigInternal(rows, cols, config, *outputStats);
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    const uint64_t stride = posteriorStride == 0 ? static_cast<uint64_t>(cols) : posteriorStride;
+    uint64_t nnz = 0;
+    status = countSparsePosteriorNnz(posteriorRowMajor, rows, cols, stride, config, nnz);
+    if (status != FwbwGpuStatus::Ok) {
+        const FwbwGpuSparsePosteriorFallbackReason reason =
+            status == FwbwGpuStatus::TooLargeForGpu ? FwbwGpuSparsePosteriorFallbackReason::Overflow :
+            FwbwGpuSparsePosteriorFallbackReason::InvalidConfig;
+        setSparsePosteriorStatus(*outputStats, status, reason);
+        return status;
+    }
+    status = fillSparsePosteriorByteStats(rows, cols, nnz, *outputStats);
+    if (status != FwbwGpuStatus::Ok) {
+        setSparsePosteriorStatus(*outputStats, status, FwbwGpuSparsePosteriorFallbackReason::Overflow);
+        return status;
+    }
+    if (config.maxNnz != 0 && nnz > config.maxNnz) {
+        setSparsePosteriorStatus(*outputStats, FwbwGpuStatus::UnsupportedMode, FwbwGpuSparsePosteriorFallbackReason::TooManyNonZeros);
+        return FwbwGpuStatus::UnsupportedMode;
+    }
+    if (outputStats->density > config.maxDensity) {
+        setSparsePosteriorStatus(*outputStats, FwbwGpuStatus::UnsupportedMode, FwbwGpuSparsePosteriorFallbackReason::Diffuse);
+        return FwbwGpuStatus::UnsupportedMode;
+    }
+    if (config.requireMemorySaving != 0 && outputStats->sparseBytes >= outputStats->denseBytes) {
+        setSparsePosteriorStatus(*outputStats, FwbwGpuStatus::UnsupportedMode, FwbwGpuSparsePosteriorFallbackReason::NoMemorySaving);
+        return FwbwGpuStatus::UnsupportedMode;
+    }
+
+    if (outputLayout->rowPtr == nullptr ||
+        outputLayout->rowPtrCapacity < static_cast<uint64_t>(rows) + 1ULL ||
+        (nnz != 0 && (outputLayout->colIdx == nullptr || outputLayout->values == nullptr)) ||
+        outputLayout->colIdxCapacity < nnz ||
+        outputLayout->valueCapacity < nnz) {
+        setSparsePosteriorStatus(*outputStats, FwbwGpuStatus::BufferTooSmall, FwbwGpuSparsePosteriorFallbackReason::BufferTooSmall);
+        return FwbwGpuStatus::BufferTooSmall;
+    }
+
+    status = fillSparsePosteriorLayout(posteriorRowMajor, rows, cols, stride, config, *outputLayout);
+    if (status != FwbwGpuStatus::Ok) {
+        setSparsePosteriorStatus(*outputStats, status, FwbwGpuSparsePosteriorFallbackReason::InvalidLayout);
+        return status;
+    }
+    FwbwGpuSparsePosteriorStats validationStats;
+    const FwbwGpuStatus validationStatus = validateFwbwGpuSparsePosteriorLayout(*outputLayout, &validationStats);
+    outputStats->validationStatus = static_cast<int32_t>(validationStatus);
+    if (validationStatus != FwbwGpuStatus::Ok || outputLayout->nnz != nnz) {
+        setSparsePosteriorStatus(*outputStats, FwbwGpuStatus::InternalError, FwbwGpuSparsePosteriorFallbackReason::InvalidLayout);
+        return FwbwGpuStatus::InternalError;
+    }
+    outputStats->status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    outputStats->fallbackReason = static_cast<int32_t>(FwbwGpuSparsePosteriorFallbackReason::None);
+    outputStats->diffuseFlag = 0;
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus validateFwbwGpuSparsePosteriorLayout(
+    const FwbwGpuSparsePosteriorLayout& layout,
+    FwbwGpuSparsePosteriorStats* outputStats
+) {
+    FwbwGpuSparsePosteriorStats localStats;
+    FwbwGpuSparsePosteriorStats& stats = outputStats != nullptr ? *outputStats : localStats;
+    clearSparsePosteriorStats(stats, layout.rows, layout.cols, layout.selectedMode, layout.threshold, layout.topK, 1);
+    if (layout.rows <= 0 || layout.cols <= 0 ||
+        !isSupportedSparsePosteriorMode(layout.selectedMode) ||
+        layout.rowPtr == nullptr ||
+        layout.rowPtrCapacity < static_cast<uint64_t>(layout.rows) + 1ULL ||
+        layout.colIdxCapacity < layout.nnz ||
+        layout.valueCapacity < layout.nnz ||
+        (layout.nnz != 0 && (layout.colIdx == nullptr || layout.values == nullptr))) {
+        setSparsePosteriorStatus(stats, FwbwGpuStatus::InvalidInput, FwbwGpuSparsePosteriorFallbackReason::InvalidLayout);
+        stats.validationStatus = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+        return FwbwGpuStatus::InvalidInput;
+    }
+    FwbwGpuStatus status = fillSparsePosteriorByteStats(layout.rows, layout.cols, layout.nnz, stats);
+    if (status != FwbwGpuStatus::Ok) {
+        setSparsePosteriorStatus(stats, status, FwbwGpuSparsePosteriorFallbackReason::Overflow);
+        stats.validationStatus = static_cast<int32_t>(status);
+        return status;
+    }
+    if (layout.rowPtr[0] != 0 || layout.rowPtr[static_cast<uint64_t>(layout.rows)] != layout.nnz) {
+        setSparsePosteriorStatus(stats, FwbwGpuStatus::InvalidInput, FwbwGpuSparsePosteriorFallbackReason::InvalidLayout);
+        stats.validationStatus = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+        return FwbwGpuStatus::InvalidInput;
+    }
+    uint64_t prevEnd = 0;
+    for (int32_t row = 0; row < layout.rows; ++row) {
+        const uint64_t begin = layout.rowPtr[static_cast<uint64_t>(row)];
+        const uint64_t end = layout.rowPtr[static_cast<uint64_t>(row) + 1ULL];
+        if (begin != prevEnd || begin > end || end > layout.nnz) {
+            setSparsePosteriorStatus(stats, FwbwGpuStatus::InvalidInput, FwbwGpuSparsePosteriorFallbackReason::InvalidLayout);
+            stats.validationStatus = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+            return FwbwGpuStatus::InvalidInput;
+        }
+        int32_t prevCol = -1;
+        for (uint64_t index = begin; index < end; ++index) {
+            const int32_t col = layout.colIdx[index];
+            const float value = layout.values[index];
+            if (col < 0 || col >= layout.cols || col <= prevCol ||
+                !std::isfinite(value) || value < 0.0f) {
+                setSparsePosteriorStatus(stats, FwbwGpuStatus::InvalidInput, FwbwGpuSparsePosteriorFallbackReason::InvalidLayout);
+                stats.validationStatus = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+                return FwbwGpuStatus::InvalidInput;
+            }
+            prevCol = col;
+        }
+        prevEnd = end;
+    }
+    stats.validationStatus = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    stats.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus getFwbwGpuSparsePosteriorRow(
+    const FwbwGpuSparsePosteriorLayout& layout,
+    int32_t row,
+    FwbwGpuSparsePosteriorRow* outputRow
+) {
+    if (outputRow == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    outputRow->row = row;
+    outputRow->begin = 0;
+    outputRow->end = 0;
+    if (row < 0 || row >= layout.rows) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    const FwbwGpuStatus status = validateFwbwGpuSparsePosteriorLayout(layout, nullptr);
+    if (status != FwbwGpuStatus::Ok) {
+        return status;
+    }
+    outputRow->begin = layout.rowPtr[static_cast<uint64_t>(row)];
+    outputRow->end = layout.rowPtr[static_cast<uint64_t>(row) + 1ULL];
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus reconstructFwbwGpuSparsePosteriorToDenseCpu(
+    const FwbwGpuSparsePosteriorLayout& layout,
+    float* outputPosteriorRowMajor,
+    uint64_t outputPosteriorCapacity
+) {
+    const FwbwGpuStatus validationStatus = validateFwbwGpuSparsePosteriorLayout(layout, nullptr);
+    if (validationStatus != FwbwGpuStatus::Ok) {
+        return validationStatus;
+    }
+    uint64_t denseCells = 0;
+    if (!checkedMul(static_cast<uint64_t>(layout.rows), static_cast<uint64_t>(layout.cols), denseCells)) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    if (outputPosteriorRowMajor == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (outputPosteriorCapacity < denseCells) {
+        return FwbwGpuStatus::BufferTooSmall;
+    }
+    std::fill(outputPosteriorRowMajor, outputPosteriorRowMajor + denseCells, 0.0f);
+    for (int32_t row = 0; row < layout.rows; ++row) {
+        const uint64_t begin = layout.rowPtr[static_cast<uint64_t>(row)];
+        const uint64_t end = layout.rowPtr[static_cast<uint64_t>(row) + 1ULL];
+        for (uint64_t index = begin; index < end; ++index) {
+            const int32_t col = layout.colIdx[index];
+            outputPosteriorRowMajor[static_cast<uint64_t>(row) * static_cast<uint64_t>(layout.cols) + static_cast<uint64_t>(col)] =
+                layout.values[index];
+        }
+    }
+    return FwbwGpuStatus::Ok;
 }
 
 FwbwGpuStatus getFwbwGpuMacTrace2BitInfo(
