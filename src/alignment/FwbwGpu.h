@@ -116,6 +116,39 @@ struct FwbwGpuDispatchInfo {
     int32_t fallbackStatus;      // FwbwGpuStatus explaining experimental fallback, or Ok.
 };
 
+// V7.3 explicit async streaming prototype for tests/benchmarks only. This path
+// uses caller-visible configuration, pinned host staging buffers, and multiple
+// CUDA streams when CUDA is enabled. It is not used by dense/full-matrix,
+// batch, Auto, Foldseek/MMseqs2 CLI, or production dispatch.
+struct FwbwGpuStreamConfig {
+    int32_t streamCount;          // Valid range: 1..32.
+    int32_t usePinnedHost;        // Must be non-zero for the V7.3 prototype.
+    int32_t copyPosterior;        // Non-zero copies dense posterior D2H.
+    uint64_t maxPinnedHostBytes;  // 0 means no test/config cap.
+};
+
+struct FwbwGpuStreamStats {
+    int32_t streamCount;
+    int32_t pairCount;
+    int32_t pinnedHostUsed;
+    int32_t h2dMeasured;
+    int32_t computeMeasured;
+    int32_t d2hMeasured;
+    int32_t copyPosterior;
+    int32_t status; // FwbwGpuStatus as int32_t.
+    uint64_t cellCount;
+    uint64_t scoreBytes;
+    uint64_t posteriorBytes;
+    uint64_t resultBytes;
+    uint64_t pinnedHostBytes;
+    double h2dMs;        // Sum of per-pair event H2D intervals.
+    double computeMs;    // Sum of per-pair event memset+kernel intervals.
+    double d2hMs;        // Sum of per-pair event D2H intervals.
+    double totalMs;      // Wall time from first enqueue through stream sync.
+    double stageSumMs;   // h2dMs + computeMs + d2hMs.
+    double overlapRatio; // stageSumMs / totalMs when measurable.
+};
+
 // V6.1 host-only memory planning/instrumentation for explicit FwBw GPU
 // prototypes. This does not change dense, batch, Auto, or production dispatch.
 // The current serial FwBw kernel already uses the dense probability/output
@@ -962,6 +995,8 @@ FwbwGpuLimits getDefaultFwbwGpuLimits();
 
 FwbwGpuExecutionConfig getDefaultFwbwGpuExecutionConfig();
 
+FwbwGpuStreamConfig defaultFwbwGpuStreamConfig();
+
 FwbwGpuStatus planFwbwGpuBatch(
     const FwbwGpuParams& params,
     const FwbwGpuPair* pairs,
@@ -1080,6 +1115,19 @@ FwbwGpuStatus runFwbwGpuBaselineWithLimits(
     float* outputProbRowMajor,
     uint64_t probCellCount,
     FwbwGpuResult* outputResults
+);
+
+FwbwGpuStatus runFwbwGpuAsyncStreamingPrototype(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair* pairs,
+    int numPairs,
+    const FwbwGpuStreamConfig& config,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResults,
+    FwbwGpuStreamStats* outputStats
 );
 
 FwbwGpuStatus runFwbwGpuBatchWithLimits(

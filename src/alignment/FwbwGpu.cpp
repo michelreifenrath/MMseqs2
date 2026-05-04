@@ -1,6 +1,7 @@
 #include "FwbwGpu.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
@@ -25,6 +26,7 @@ static const uint64_t FWBW_GPU_LARGE_CELLS = 1024ULL * 1024ULL;
 static const uint64_t FWBW_GPU_DEFAULT_MAX_CELLS_PER_PAIR = FWBW_GPU_LARGE_CELLS;
 static const uint64_t FWBW_GPU_DEFAULT_MAX_CELLS_PER_BATCH = FWBW_GPU_LARGE_CELLS;
 static const uint64_t FWBW_GPU_DEFAULT_MAX_SCRATCH_BYTES = 512ULL * 1024ULL * 1024ULL;
+static const int32_t FWBW_GPU_STREAM_MAX_COUNT_V73 = 32;
 static const int FWBW_GPU_MAC_MODE_LOCAL = 1;
 static const int FWBW_GPU_MAC_MODE_SEMIGLOBAL = 2;
 static const int FWBW_GPU_MAC_MODE_GLOBAL = 3;
@@ -1472,6 +1474,105 @@ void markResults(FwbwGpuResult* outputResults, const FwbwGpuPair* pairs, int num
     }
 }
 
+void clearStreamStats(FwbwGpuStreamStats& stats, const FwbwGpuStreamConfig& config) {
+    stats.streamCount = config.streamCount;
+    stats.pairCount = 0;
+    stats.pinnedHostUsed = 0;
+    stats.h2dMeasured = 0;
+    stats.computeMeasured = 0;
+    stats.d2hMeasured = 0;
+    stats.copyPosterior = config.copyPosterior != 0 ? 1 : 0;
+    stats.status = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+    stats.cellCount = 0;
+    stats.scoreBytes = 0;
+    stats.posteriorBytes = 0;
+    stats.resultBytes = 0;
+    stats.pinnedHostBytes = 0;
+    stats.h2dMs = 0.0;
+    stats.computeMs = 0.0;
+    stats.d2hMs = 0.0;
+    stats.totalMs = 0.0;
+    stats.stageSumMs = 0.0;
+    stats.overlapRatio = 0.0;
+}
+
+void setStreamStatsStatus(FwbwGpuStreamStats* stats, FwbwGpuStatus status) {
+    if (stats != nullptr) {
+        stats->status = static_cast<int32_t>(status);
+    }
+}
+
+FwbwGpuStatus validateStreamConfig(const FwbwGpuStreamConfig& config) {
+    if (config.streamCount < 1 || config.streamCount > FWBW_GPU_STREAM_MAX_COUNT_V73) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    if (config.usePinnedHost == 0) {
+        return FwbwGpuStatus::UnsupportedMode;
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus summarizeStreamPairs(
+    const FwbwGpuPair* pairs,
+    int numPairs,
+    uint64_t& totalCells,
+    uint64_t& maxPairCells
+) {
+    totalCells = 0;
+    maxPairCells = 0;
+    for (int i = 0; i < numPairs; ++i) {
+        uint64_t cells = 0;
+        if (!checkedMul(static_cast<uint64_t>(pairs[i].rowLen), static_cast<uint64_t>(pairs[i].colLen), cells)) {
+            return FwbwGpuStatus::TooLargeForGpu;
+        }
+        uint64_t nextTotal = 0;
+        if (!checkedAdd(totalCells, cells, nextTotal)) {
+            return FwbwGpuStatus::TooLargeForGpu;
+        }
+        totalCells = nextTotal;
+        maxPairCells = std::max(maxPairCells, cells);
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus fillStreamStatsPlan(
+    FwbwGpuStreamStats& stats,
+    const FwbwGpuStreamConfig& config,
+    int numPairs,
+    uint64_t totalCells,
+    uint64_t requiredScoreCells,
+    uint64_t requiredProbCells
+) {
+    stats.streamCount = config.streamCount;
+    stats.pairCount = numPairs;
+    stats.copyPosterior = config.copyPosterior != 0 ? 1 : 0;
+    stats.cellCount = totalCells;
+    uint64_t scoreBytes = 0;
+    uint64_t posteriorBytes = 0;
+    uint64_t resultBytes = 0;
+    uint64_t pairBytes = 0;
+    if (!checkedMul(requiredScoreCells, static_cast<uint64_t>(sizeof(float)), scoreBytes) ||
+        !checkedMul(config.copyPosterior != 0 ? requiredProbCells : 0ULL, static_cast<uint64_t>(sizeof(float)), posteriorBytes) ||
+        !checkedMul(static_cast<uint64_t>(numPairs), static_cast<uint64_t>(sizeof(FwbwGpuResult)), resultBytes) ||
+        !checkedMul(static_cast<uint64_t>(numPairs), static_cast<uint64_t>(sizeof(FwbwGpuPair)), pairBytes)) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    uint64_t pinnedBytes = 0;
+    if (!checkedAdd(scoreBytes, posteriorBytes, pinnedBytes) ||
+        !checkedAdd(pinnedBytes, resultBytes, pinnedBytes) ||
+        !checkedAdd(pinnedBytes, pairBytes, pinnedBytes)) {
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    stats.scoreBytes = scoreBytes;
+    stats.posteriorBytes = posteriorBytes;
+    stats.resultBytes = resultBytes;
+    stats.pinnedHostBytes = pinnedBytes;
+    if (config.maxPinnedHostBytes != 0 && pinnedBytes > config.maxPinnedHostBytes) {
+        return FwbwGpuStatus::OutOfMemory;
+    }
+    return FwbwGpuStatus::Ok;
+}
+
 void clearFwbwResult(FwbwGpuResult& result, FwbwGpuStatus status) {
     result.pairId = 0;
     result.status = static_cast<int32_t>(status);
@@ -1730,6 +1831,53 @@ public:
     void reset() {
         if (ptr != nullptr) {
             cudaFree(ptr);
+            ptr = nullptr;
+            count = 0;
+        }
+    }
+
+    T* data() { return ptr; }
+    const T* data() const { return ptr; }
+    size_t size() const { return count; }
+
+private:
+    T* ptr;
+    size_t count;
+};
+
+template <typename T>
+class PinnedHostBuffer {
+public:
+    PinnedHostBuffer() : ptr(nullptr), count(0) {}
+
+    ~PinnedHostBuffer() {
+        reset();
+    }
+
+    PinnedHostBuffer(const PinnedHostBuffer&) = delete;
+    PinnedHostBuffer& operator=(const PinnedHostBuffer&) = delete;
+
+    FwbwGpuStatus allocate(uint64_t newCount) {
+        reset();
+        if (newCount == 0) {
+            return FwbwGpuStatus::Ok;
+        }
+        if (newCount > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(T))) {
+            return FwbwGpuStatus::TooLargeForGpu;
+        }
+        count = static_cast<size_t>(newCount);
+        const cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&ptr), count * sizeof(T), cudaHostAllocDefault);
+        if (err != cudaSuccess) {
+            ptr = nullptr;
+            count = 0;
+            return mapCudaError(err);
+        }
+        return FwbwGpuStatus::Ok;
+    }
+
+    void reset() {
+        if (ptr != nullptr) {
+            cudaFreeHost(ptr);
             ptr = nullptr;
             count = 0;
         }
@@ -2809,6 +2957,15 @@ FwbwGpuExecutionConfig getDefaultFwbwGpuExecutionConfig() {
     FwbwGpuExecutionConfig config;
     config.mode = static_cast<int32_t>(FwbwGpuExecutionMode::Serial);
     config.allowSerialFallback = 1;
+    return config;
+}
+
+FwbwGpuStreamConfig defaultFwbwGpuStreamConfig() {
+    FwbwGpuStreamConfig config;
+    config.streamCount = 2;
+    config.usePinnedHost = 1;
+    config.copyPosterior = 1;
+    config.maxPinnedHostBytes = 0;
     return config;
 }
 
@@ -5572,6 +5729,307 @@ FwbwGpuStatus runFwbwGpuBaselineWithLimits(
         return status;
     }
     return aggregateResultStatus(outputResults, numPairs);
+#endif
+}
+
+FwbwGpuStatus runFwbwGpuAsyncStreamingPrototype(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair* pairs,
+    int numPairs,
+    const FwbwGpuStreamConfig& config,
+    const float* scaledScoreRowMajor,
+    uint64_t scoreCellCount,
+    float* outputProbRowMajor,
+    uint64_t probCellCount,
+    FwbwGpuResult* outputResults,
+    FwbwGpuStreamStats* outputStats
+) {
+    if (outputStats != nullptr) {
+        clearStreamStats(*outputStats, config);
+    }
+
+    FwbwGpuStatus status = validateStreamConfig(config);
+    if (status != FwbwGpuStatus::Ok) {
+        markResults(outputResults, pairs, numPairs, status);
+        setStreamStatsStatus(outputStats, status);
+        return status;
+    }
+
+    status = validateParams(params);
+    if (status != FwbwGpuStatus::Ok) {
+        markResults(outputResults, pairs, numPairs, status);
+        setStreamStatsStatus(outputStats, status);
+        return status;
+    }
+
+    uint64_t requiredScoreCells = 0;
+    uint64_t requiredProbCells = 0;
+    const uint64_t validatedProbCellCount = config.copyPosterior != 0 ? probCellCount : FWBW_GPU_UNKNOWN_CELL_COUNT;
+    status = validatePairs(
+        pairs,
+        numPairs,
+        scoreCellCount,
+        validatedProbCellCount,
+        &requiredScoreCells,
+        &requiredProbCells
+    );
+    if (status != FwbwGpuStatus::Ok) {
+        markResults(outputResults, pairs, numPairs, status);
+        setStreamStatsStatus(outputStats, status);
+        return status;
+    }
+
+    uint64_t totalCells = 0;
+    uint64_t maxPairCells = 0;
+    status = summarizeStreamPairs(pairs, numPairs, totalCells, maxPairCells);
+    if (status != FwbwGpuStatus::Ok) {
+        markResults(outputResults, pairs, numPairs, status);
+        setStreamStatsStatus(outputStats, status);
+        return status;
+    }
+
+    FwbwGpuStreamStats localStats;
+    FwbwGpuStreamStats& stats = outputStats != nullptr ? *outputStats : localStats;
+    if (outputStats == nullptr) {
+        clearStreamStats(stats, config);
+    }
+    status = fillStreamStatsPlan(stats, config, numPairs, totalCells, requiredScoreCells, requiredProbCells);
+    if (status != FwbwGpuStatus::Ok) {
+        markResults(outputResults, pairs, numPairs, status);
+        setStreamStatsStatus(outputStats, status);
+        return status;
+    }
+    if (numPairs == 0) {
+        stats.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+        return FwbwGpuStatus::Ok;
+    }
+    if (scaledScoreRowMajor == nullptr ||
+        outputResults == nullptr ||
+        (config.copyPosterior != 0 && outputProbRowMajor == nullptr)) {
+        markResults(outputResults, pairs, numPairs, FwbwGpuStatus::InvalidInput);
+        setStreamStatsStatus(outputStats, FwbwGpuStatus::InvalidInput);
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+#ifndef HAVE_CUDA
+    markResults(outputResults, pairs, numPairs, FwbwGpuStatus::CudaUnavailable);
+    stats.status = static_cast<int32_t>(FwbwGpuStatus::CudaUnavailable);
+    return FwbwGpuStatus::CudaUnavailable;
+#else
+    if (!isFwbwGpuAvailable()) {
+        markResults(outputResults, pairs, numPairs, FwbwGpuStatus::CudaUnavailable);
+        stats.status = static_cast<int32_t>(FwbwGpuStatus::CudaUnavailable);
+        return FwbwGpuStatus::CudaUnavailable;
+    }
+    if (requiredScoreCells == 0 || maxPairCells == 0 || requiredProbCells == 0) {
+        markResults(outputResults, pairs, numPairs, FwbwGpuStatus::InvalidInput);
+        stats.status = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    PinnedHostBuffer<float> hScores;
+    PinnedHostBuffer<float> hProbs;
+    PinnedHostBuffer<FwbwGpuPair> hPairs;
+    PinnedHostBuffer<FwbwGpuResult> hResults;
+
+    status = hScores.allocate(requiredScoreCells);
+    if (status == FwbwGpuStatus::Ok) { status = hPairs.allocate(static_cast<uint64_t>(numPairs)); }
+    if (status == FwbwGpuStatus::Ok) { status = hResults.allocate(static_cast<uint64_t>(numPairs)); }
+    if (status == FwbwGpuStatus::Ok && config.copyPosterior != 0) { status = hProbs.allocate(requiredProbCells); }
+    if (status != FwbwGpuStatus::Ok) {
+        markResults(outputResults, pairs, numPairs, status);
+        stats.status = static_cast<int32_t>(status);
+        return status;
+    }
+    stats.pinnedHostUsed = 1;
+
+    std::memcpy(hScores.data(), scaledScoreRowMajor, static_cast<size_t>(requiredScoreCells) * sizeof(float));
+    if (config.copyPosterior != 0) {
+        std::memset(hProbs.data(), 0, static_cast<size_t>(requiredProbCells) * sizeof(float));
+    }
+    for (int i = 0; i < numPairs; ++i) {
+        hPairs.data()[i] = pairs[i];
+        hPairs.data()[i].scoreOffset = 0;
+        hPairs.data()[i].probOffset = 0;
+        clearFwbwResult(hResults.data()[i], FwbwGpuStatus::InvalidInput);
+        hResults.data()[i].pairId = pairs[i].pairId;
+    }
+
+    const int streamCount = config.streamCount;
+    std::vector<cudaStream_t> streams(static_cast<size_t>(streamCount), 0);
+    for (int s = 0; s < streamCount && status == FwbwGpuStatus::Ok; ++s) {
+        const cudaError_t err = cudaStreamCreateWithFlags(&streams[static_cast<size_t>(s)], cudaStreamNonBlocking);
+        if (err != cudaSuccess) {
+            status = mapCudaError(err);
+        }
+    }
+
+    std::vector<DeviceBuffer<FwbwGpuPair> > dPairs(static_cast<size_t>(streamCount));
+    std::vector<DeviceBuffer<float> > dScores(static_cast<size_t>(streamCount));
+    std::vector<DeviceBuffer<float> > dProbs(static_cast<size_t>(streamCount));
+    std::vector<DeviceBuffer<FwbwGpuResult> > dResults(static_cast<size_t>(streamCount));
+    for (int s = 0; s < streamCount && status == FwbwGpuStatus::Ok; ++s) {
+        status = dPairs[static_cast<size_t>(s)].allocate(1);
+        if (status == FwbwGpuStatus::Ok) { status = dScores[static_cast<size_t>(s)].allocate(maxPairCells); }
+        if (status == FwbwGpuStatus::Ok) { status = dProbs[static_cast<size_t>(s)].allocate(maxPairCells); }
+        if (status == FwbwGpuStatus::Ok) { status = dResults[static_cast<size_t>(s)].allocate(1); }
+    }
+
+    struct StreamPairEvents {
+        cudaEvent_t start;
+        cudaEvent_t afterH2D;
+        cudaEvent_t afterCompute;
+        cudaEvent_t afterD2H;
+        StreamPairEvents() : start(0), afterH2D(0), afterCompute(0), afterD2H(0) {}
+    };
+    std::vector<StreamPairEvents> events(static_cast<size_t>(numPairs));
+    for (int i = 0; i < numPairs && status == FwbwGpuStatus::Ok; ++i) {
+        cudaError_t err = cudaEventCreate(&events[static_cast<size_t>(i)].start);
+        if (err == cudaSuccess) { err = cudaEventCreate(&events[static_cast<size_t>(i)].afterH2D); }
+        if (err == cudaSuccess) { err = cudaEventCreate(&events[static_cast<size_t>(i)].afterCompute); }
+        if (err == cudaSuccess) { err = cudaEventCreate(&events[static_cast<size_t>(i)].afterD2H); }
+        if (err != cudaSuccess) {
+            status = mapCudaError(err);
+        }
+    }
+
+    const std::chrono::steady_clock::time_point enqueueStart = std::chrono::steady_clock::now();
+    for (int i = 0; i < numPairs && status == FwbwGpuStatus::Ok; ++i) {
+        const int s = i % streamCount;
+        const size_t si = static_cast<size_t>(s);
+        const size_t idx = static_cast<size_t>(i);
+        const uint64_t cells64 = static_cast<uint64_t>(pairs[i].rowLen) * static_cast<uint64_t>(pairs[i].colLen);
+        const size_t cells = static_cast<size_t>(cells64);
+        cudaStream_t stream = streams[si];
+
+        cudaError_t err = cudaEventRecord(events[idx].start, stream);
+        if (err == cudaSuccess) {
+            err = cudaMemcpyAsync(
+                dPairs[si].data(),
+                hPairs.data() + i,
+                sizeof(FwbwGpuPair),
+                cudaMemcpyHostToDevice,
+                stream
+            );
+        }
+        if (err == cudaSuccess) {
+            err = cudaMemcpyAsync(
+                dScores[si].data(),
+                hScores.data() + static_cast<size_t>(pairs[i].scoreOffset),
+                cells * sizeof(float),
+                cudaMemcpyHostToDevice,
+                stream
+            );
+        }
+        if (err == cudaSuccess) {
+            err = cudaEventRecord(events[idx].afterH2D, stream);
+        }
+        if (err == cudaSuccess) {
+            err = cudaMemsetAsync(dProbs[si].data(), 0, cells * sizeof(float), stream);
+        }
+        if (err != cudaSuccess) {
+            status = mapCudaError(err);
+            break;
+        }
+
+        status = launchFwbwGpuBaselineKernelOnStream(
+            params,
+            dPairs[si].data(),
+            1,
+            dScores[si].data(),
+            dProbs[si].data(),
+            dResults[si].data(),
+            stream
+        );
+        if (status != FwbwGpuStatus::Ok) {
+            break;
+        }
+
+        err = cudaEventRecord(events[idx].afterCompute, stream);
+        if (err == cudaSuccess && config.copyPosterior != 0) {
+            err = cudaMemcpyAsync(
+                hProbs.data() + static_cast<size_t>(pairs[i].probOffset),
+                dProbs[si].data(),
+                cells * sizeof(float),
+                cudaMemcpyDeviceToHost,
+                stream
+            );
+        }
+        if (err == cudaSuccess) {
+            err = cudaMemcpyAsync(
+                hResults.data() + i,
+                dResults[si].data(),
+                sizeof(FwbwGpuResult),
+                cudaMemcpyDeviceToHost,
+                stream
+            );
+        }
+        if (err == cudaSuccess) {
+            err = cudaEventRecord(events[idx].afterD2H, stream);
+        }
+        if (err != cudaSuccess) {
+            status = mapCudaError(err);
+        }
+    }
+
+    cudaError_t syncErr = cudaSuccess;
+    for (int s = 0; s < streamCount; ++s) {
+        if (streams[static_cast<size_t>(s)] != 0) {
+            const cudaError_t err = cudaStreamSynchronize(streams[static_cast<size_t>(s)]);
+            if (syncErr == cudaSuccess && err != cudaSuccess) {
+                syncErr = err;
+            }
+        }
+    }
+    const std::chrono::steady_clock::time_point enqueueEnd = std::chrono::steady_clock::now();
+    if (status == FwbwGpuStatus::Ok && syncErr != cudaSuccess) {
+        status = mapCudaError(syncErr);
+    }
+
+    if (status == FwbwGpuStatus::Ok) {
+        for (int i = 0; i < numPairs; ++i) {
+            const size_t idx = static_cast<size_t>(i);
+            float ms = 0.0f;
+            if (cudaEventElapsedTime(&ms, events[idx].start, events[idx].afterH2D) == cudaSuccess) {
+                stats.h2dMs += static_cast<double>(ms);
+            }
+            if (cudaEventElapsedTime(&ms, events[idx].afterH2D, events[idx].afterCompute) == cudaSuccess) {
+                stats.computeMs += static_cast<double>(ms);
+            }
+            if (cudaEventElapsedTime(&ms, events[idx].afterCompute, events[idx].afterD2H) == cudaSuccess) {
+                stats.d2hMs += static_cast<double>(ms);
+            }
+        }
+        const std::chrono::duration<double, std::milli> totalDuration = enqueueEnd - enqueueStart;
+        stats.totalMs = totalDuration.count();
+        stats.stageSumMs = stats.h2dMs + stats.computeMs + stats.d2hMs;
+        stats.overlapRatio = stats.totalMs > 0.0 ? stats.stageSumMs / stats.totalMs : 0.0;
+        stats.h2dMeasured = 1;
+        stats.computeMeasured = 1;
+        stats.d2hMeasured = 1;
+        std::memcpy(outputResults, hResults.data(), static_cast<size_t>(numPairs) * sizeof(FwbwGpuResult));
+        if (config.copyPosterior != 0) {
+            std::memcpy(outputProbRowMajor, hProbs.data(), static_cast<size_t>(requiredProbCells) * sizeof(float));
+        }
+        status = aggregateResultStatus(outputResults, numPairs);
+    } else {
+        markResults(outputResults, pairs, numPairs, status);
+    }
+
+    for (size_t i = 0; i < events.size(); ++i) {
+        if (events[i].start != 0) { cudaEventDestroy(events[i].start); }
+        if (events[i].afterH2D != 0) { cudaEventDestroy(events[i].afterH2D); }
+        if (events[i].afterCompute != 0) { cudaEventDestroy(events[i].afterCompute); }
+        if (events[i].afterD2H != 0) { cudaEventDestroy(events[i].afterD2H); }
+    }
+    for (size_t s = 0; s < streams.size(); ++s) {
+        if (streams[s] != 0) {
+            cudaStreamDestroy(streams[s]);
+        }
+    }
+
+    stats.status = static_cast<int32_t>(status);
+    return status;
 #endif
 }
 

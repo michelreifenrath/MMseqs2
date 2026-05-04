@@ -806,6 +806,299 @@ static DiffStats compareMatrices(const std::vector<float>& cpu, const std::vecto
     return stats;
 }
 
+struct AsyncStreamCaseData {
+    int rows = 0;
+    int cols = 0;
+    uint64_t offset = 0;
+    CpuOutput cpu;
+    GpuOutput serial;
+};
+
+struct AsyncStreamCompareSummary {
+    double cpuMaxAbs = 0.0;
+    double cpuMaxRel = 0.0;
+    double cpuMaxPDiff = 0.0;
+    double serialMaxAbs = 0.0;
+    double serialMaxRel = 0.0;
+    double serialMaxPDiff = 0.0;
+    int cellsAboveTolerance = 0;
+    int nanCount = 0;
+    int infCount = 0;
+};
+
+static std::vector<float> sliceMatrix(const std::vector<float>& data, uint64_t offset, int rows, int cols) {
+    const size_t cells = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    std::vector<float> out(cells, 0.0f);
+    if (cells != 0) {
+        std::copy(data.begin() + static_cast<size_t>(offset), data.begin() + static_cast<size_t>(offset) + cells, out.begin());
+    }
+    return out;
+}
+
+static void updateAsyncSummary(
+    const AsyncStreamCaseData& item,
+    const std::vector<float>& asyncProb,
+    const FwbwGpuResult& asyncResult,
+    bool haveSerial,
+    AsyncStreamCompareSummary& summary
+) {
+    const std::vector<float> asyncSlice = sliceMatrix(asyncProb, item.offset, item.rows, item.cols);
+    const DiffStats cpuDiff = compareMatrices(item.cpu.prob, asyncSlice, item.rows, item.cols);
+    summary.cpuMaxAbs = std::max(summary.cpuMaxAbs, cpuDiff.maxAbs);
+    summary.cpuMaxRel = std::max(summary.cpuMaxRel, cpuDiff.maxRel);
+    summary.cpuMaxPDiff = std::max(summary.cpuMaxPDiff, std::abs(static_cast<double>(item.cpu.maxP) - static_cast<double>(asyncResult.maxP)));
+    summary.cellsAboveTolerance += cpuDiff.cellsAboveTolerance;
+    summary.nanCount += cpuDiff.nanCount;
+    summary.infCount += cpuDiff.infCount;
+
+    if (haveSerial) {
+        const DiffStats serialDiff = compareMatrices(item.serial.prob, asyncSlice, item.rows, item.cols);
+        summary.serialMaxAbs = std::max(summary.serialMaxAbs, serialDiff.maxAbs);
+        summary.serialMaxRel = std::max(summary.serialMaxRel, serialDiff.maxRel);
+        summary.serialMaxPDiff = std::max(summary.serialMaxPDiff, std::abs(static_cast<double>(item.serial.result.maxP) - static_cast<double>(asyncResult.maxP)));
+    }
+}
+
+static bool asyncResultsOk(const std::vector<FwbwGpuResult>& results) {
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (results[i].status != static_cast<int32_t>(FwbwGpuStatus::Ok)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool printAsyncNegativeStatus(const char* name, FwbwGpuStatus got, FwbwGpuStatus expected) {
+    const bool pass = got == expected;
+    std::printf("async-streams-v73-negative %s status=%d(%s) expected=%d(%s) %s\n",
+                name,
+                static_cast<int>(got), fwbwGpuStatusMessage(got),
+                static_cast<int>(expected), fwbwGpuStatusMessage(expected),
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+static bool runAsyncStreamingTests() {
+    ParamsCase pc = makeParams("A");
+    struct Spec {
+        int rows;
+        int cols;
+        const char* scoreMode;
+        uint32_t seed;
+    };
+    const Spec specs[] = {
+        {8, 8, "diagonal", 1001},
+        {17, 33, "random_uniform", 1002},
+        {32, 24, "anchors", 1003},
+        {48, 40, "mostly_bad", 1004}
+    };
+
+    std::vector<FwbwGpuPair> pairs;
+    std::vector<float> scaledFlat;
+    std::vector<AsyncStreamCaseData> cases;
+    uint64_t totalCells = 0;
+    for (size_t i = 0; i < sizeof(specs) / sizeof(specs[0]); ++i) {
+        const uint64_t cells = cellsFor(specs[i].rows, specs[i].cols);
+        const std::vector<float> raw = makeScores(specs[i].rows, specs[i].cols, specs[i].scoreMode, specs[i].seed);
+        std::vector<float> scaled(raw.size(), 0.0f);
+        for (size_t j = 0; j < raw.size(); ++j) {
+            scaled[j] = raw[j] / pc.params.temperature;
+            scaledFlat.push_back(scaled[j]);
+        }
+        FwbwGpuPair pair = makePair(static_cast<int32_t>(730 + i), specs[i].rows, specs[i].cols, totalCells, totalCells);
+        pairs.push_back(pair);
+
+        AsyncStreamCaseData item;
+        item.rows = specs[i].rows;
+        item.cols = specs[i].cols;
+        item.offset = totalCells;
+        item.cpu = runCpuReference(raw, specs[i].rows, specs[i].cols, pc.params);
+        if (isFwbwGpuAvailable()) {
+            item.serial = runGpuBaseline(scaled, specs[i].rows, specs[i].cols, pc.params);
+        }
+        cases.push_back(item);
+        totalCells += cells;
+    }
+
+    bool ok = true;
+    FwbwGpuStreamConfig invalid = defaultFwbwGpuStreamConfig();
+    invalid.streamCount = 0;
+    std::vector<float> negativeProb(static_cast<size_t>(totalCells), 0.0f);
+    std::vector<FwbwGpuResult> negativeResults(pairs.size());
+    FwbwGpuStreamStats negativeStats;
+    ok = printAsyncNegativeStatus(
+        "zero-streams",
+        runFwbwGpuAsyncStreamingPrototype(
+            pc.params,
+            pairs.data(),
+            static_cast<int>(pairs.size()),
+            invalid,
+            scaledFlat.data(),
+            static_cast<uint64_t>(scaledFlat.size()),
+            negativeProb.data(),
+            static_cast<uint64_t>(negativeProb.size()),
+            negativeResults.data(),
+            &negativeStats
+        ),
+        FwbwGpuStatus::InvalidInput
+    ) && ok;
+
+    invalid = defaultFwbwGpuStreamConfig();
+    invalid.usePinnedHost = 0;
+    ok = printAsyncNegativeStatus(
+        "unpinned-disabled",
+        runFwbwGpuAsyncStreamingPrototype(
+            pc.params,
+            pairs.data(),
+            static_cast<int>(pairs.size()),
+            invalid,
+            scaledFlat.data(),
+            static_cast<uint64_t>(scaledFlat.size()),
+            negativeProb.data(),
+            static_cast<uint64_t>(negativeProb.size()),
+            negativeResults.data(),
+            &negativeStats
+        ),
+        FwbwGpuStatus::UnsupportedMode
+    ) && ok;
+
+    invalid = defaultFwbwGpuStreamConfig();
+    invalid.maxPinnedHostBytes = 1;
+    ok = printAsyncNegativeStatus(
+        "pinned-cap-too-small",
+        runFwbwGpuAsyncStreamingPrototype(
+            pc.params,
+            pairs.data(),
+            static_cast<int>(pairs.size()),
+            invalid,
+            scaledFlat.data(),
+            static_cast<uint64_t>(scaledFlat.size()),
+            negativeProb.data(),
+            static_cast<uint64_t>(negativeProb.size()),
+            negativeResults.data(),
+            &negativeStats
+        ),
+        FwbwGpuStatus::OutOfMemory
+    ) && ok;
+
+    const bool cudaAvailable = isFwbwGpuAvailable();
+    const int streamCounts[] = {1, 2, 4};
+    for (size_t sc = 0; sc < sizeof(streamCounts) / sizeof(streamCounts[0]); ++sc) {
+        FwbwGpuStreamConfig config = defaultFwbwGpuStreamConfig();
+        config.streamCount = streamCounts[sc];
+        config.copyPosterior = 1;
+        std::vector<float> asyncProb(static_cast<size_t>(totalCells), 0.0f);
+        std::vector<FwbwGpuResult> asyncResults(pairs.size());
+        FwbwGpuStreamStats stats;
+        const FwbwGpuStatus status = runFwbwGpuAsyncStreamingPrototype(
+            pc.params,
+            pairs.data(),
+            static_cast<int>(pairs.size()),
+            config,
+            scaledFlat.data(),
+            static_cast<uint64_t>(scaledFlat.size()),
+            asyncProb.data(),
+            static_cast<uint64_t>(asyncProb.size()),
+            asyncResults.data(),
+            &stats
+        );
+        AsyncStreamCompareSummary summary;
+        if (status == FwbwGpuStatus::Ok) {
+            for (size_t i = 0; i < cases.size(); ++i) {
+                updateAsyncSummary(cases[i], asyncProb, asyncResults[i], cudaAvailable, summary);
+            }
+        }
+        const bool pass = cudaAvailable ?
+            (status == FwbwGpuStatus::Ok &&
+             asyncResultsOk(asyncResults) &&
+             summary.nanCount == 0 &&
+             summary.infCount == 0 &&
+             summary.cellsAboveTolerance == 0 &&
+             summary.cpuMaxAbs <= kAbsTolerance &&
+             summary.cpuMaxRel <= kRelTolerance &&
+             summary.cpuMaxPDiff <= kMaxPDiffTolerance &&
+             summary.serialMaxAbs <= kAbsTolerance &&
+             summary.serialMaxRel <= kRelTolerance &&
+             summary.serialMaxPDiff <= kMaxPDiffTolerance) :
+            (status == FwbwGpuStatus::CudaUnavailable);
+        ok = pass && ok;
+        std::printf("async-streams-v73 %s streamCount=%d pairCount=%d cellCount=%llu pinnedHostBytes=%llu h2dMeasured=%d computeMeasured=%d d2hMeasured=%d h2dMs=%.6f computeMs=%.6f d2hMs=%.6f totalMs=%.6f stageSumMs=%.6f overlapRatio=%.6f status=%d(%s) maxAbs=%.9g maxRel=%.9g maxPDiff=%.9g serialMaxAbs=%.9g serialMaxRel=%.9g serialMaxPDiff=%.9g note=explicit-pinned-host-multi-stream-prototype-no-production-dispatch;stage-sums-may-exceed-wall-time-when-stream-work-overlaps %s\n",
+                    pass ? "PASS" : "FAIL",
+                    streamCounts[sc],
+                    static_cast<int>(pairs.size()),
+                    static_cast<unsigned long long>(stats.cellCount),
+                    static_cast<unsigned long long>(stats.pinnedHostBytes),
+                    stats.h2dMeasured,
+                    stats.computeMeasured,
+                    stats.d2hMeasured,
+                    stats.h2dMs,
+                    stats.computeMs,
+                    stats.d2hMs,
+                    stats.totalMs,
+                    stats.stageSumMs,
+                    stats.overlapRatio,
+                    static_cast<int>(status),
+                    fwbwGpuStatusMessage(status),
+                    summary.cpuMaxAbs,
+                    summary.cpuMaxRel,
+                    summary.cpuMaxPDiff,
+                    summary.serialMaxAbs,
+                    summary.serialMaxRel,
+                    summary.serialMaxPDiff,
+                    pass ? "PASS" : "FAIL");
+    }
+
+    FwbwGpuStreamConfig resultOnlyConfig = defaultFwbwGpuStreamConfig();
+    resultOnlyConfig.streamCount = 2;
+    resultOnlyConfig.copyPosterior = 0;
+    std::vector<FwbwGpuResult> resultOnly(pairs.size());
+    FwbwGpuStreamStats resultOnlyStats;
+    const FwbwGpuStatus resultOnlyStatus = runFwbwGpuAsyncStreamingPrototype(
+        pc.params,
+        pairs.data(),
+        static_cast<int>(pairs.size()),
+        resultOnlyConfig,
+        scaledFlat.data(),
+        static_cast<uint64_t>(scaledFlat.size()),
+        nullptr,
+        0,
+        resultOnly.data(),
+        &resultOnlyStats
+    );
+    double resultOnlyMaxPDiff = 0.0;
+    if (resultOnlyStatus == FwbwGpuStatus::Ok) {
+        for (size_t i = 0; i < cases.size(); ++i) {
+            resultOnlyMaxPDiff = std::max(resultOnlyMaxPDiff, std::abs(static_cast<double>(cases[i].cpu.maxP) - static_cast<double>(resultOnly[i].maxP)));
+        }
+    }
+    const bool resultOnlyPass = cudaAvailable ?
+        (resultOnlyStatus == FwbwGpuStatus::Ok && asyncResultsOk(resultOnly) && resultOnlyMaxPDiff <= kMaxPDiffTolerance) :
+        (resultOnlyStatus == FwbwGpuStatus::CudaUnavailable);
+    ok = resultOnlyPass && ok;
+    std::printf("async-streams-v73-results-only %s streamCount=%d pairCount=%d cellCount=%llu pinnedHostBytes=%llu h2dMeasured=%d computeMeasured=%d d2hMeasured=%d h2dMs=%.6f computeMs=%.6f d2hMs=%.6f totalMs=%.6f stageSumMs=%.6f overlapRatio=%.6f status=%d(%s) maxPDiff=%.9g note=D2H-results-only-mode-skips-dense-posterior-copy-when-caller-does-not-request-it %s\n",
+                resultOnlyPass ? "PASS" : "FAIL",
+                resultOnlyConfig.streamCount,
+                static_cast<int>(pairs.size()),
+                static_cast<unsigned long long>(resultOnlyStats.cellCount),
+                static_cast<unsigned long long>(resultOnlyStats.pinnedHostBytes),
+                resultOnlyStats.h2dMeasured,
+                resultOnlyStats.computeMeasured,
+                resultOnlyStats.d2hMeasured,
+                resultOnlyStats.h2dMs,
+                resultOnlyStats.computeMs,
+                resultOnlyStats.d2hMs,
+                resultOnlyStats.totalMs,
+                resultOnlyStats.stageSumMs,
+                resultOnlyStats.overlapRatio,
+                static_cast<int>(resultOnlyStatus),
+                fwbwGpuStatusMessage(resultOnlyStatus),
+                resultOnlyMaxPDiff,
+                resultOnlyPass ? "PASS" : "FAIL");
+
+    std::printf("async-streams-v73 tests %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static MatrixStats matrixStats(const std::vector<float>& data, int rows, int cols) {
     MatrixStats stats;
     bool initialized = false;
@@ -5747,6 +6040,7 @@ int main(int argc, char** argv) {
     bool diagonalBandOnly = false;
     bool anchorMultiBandOnly = false;
     bool adaptiveBandOnly = false;
+    bool asyncStreamsOnly = false;
     bool realDataSmokeOnly = false;
     bool gpuMacOnly = false;
     bool gpuMacTraceOnly = false;
@@ -5782,6 +6076,9 @@ int main(int argc, char** argv) {
                  std::strcmp(argv[i], "--anchor-bands") == 0) { anchorMultiBandOnly = true; }
         else if (std::strcmp(argv[i], "--adaptive-band") == 0 ||
                  std::strcmp(argv[i], "--adaptive-banding") == 0) { adaptiveBandOnly = true; }
+        else if (std::strcmp(argv[i], "--async-streams") == 0 ||
+                 std::strcmp(argv[i], "--streaming") == 0 ||
+                 std::strcmp(argv[i], "--streams") == 0) { asyncStreamsOnly = true; }
         else if (std::strcmp(argv[i], "--real-data-smoke") == 0 ||
                  std::strcmp(argv[i], "--real-smoke") == 0) { realDataSmokeOnly = true; }
         else if (std::strcmp(argv[i], "--gpu-mac") == 0) { gpuMacOnly = true; }
@@ -5861,7 +6158,7 @@ int main(int argc, char** argv) {
         }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--real-data-smoke|--real-smoke|--gpu-mac|--gpu-mac-trace|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -5920,6 +6217,13 @@ int main(int argc, char** argv) {
     if (benchmarkV7Only) {
         ok = runBenchmarkV7(benchmarkV7) && ok;
         return ok ? 0 : 1;
+    }
+
+    if (all || asyncStreamsOnly) {
+        ok = runAsyncStreamingTests() && ok;
+        if (asyncStreamsOnly) {
+            return ok ? 0 : 1;
+        }
     }
 
     if (!isFwbwGpuAvailable()) {

@@ -2,6 +2,7 @@
 #define FWBW_GPU_KERNELS_CUH
 
 #include "FwbwGpu.h"
+#include <cuda_runtime.h>
 
 FwbwGpuStatus launchFwbwGpuBaselineKernel(
     const FwbwGpuParams& params,
@@ -10,6 +11,16 @@ FwbwGpuStatus launchFwbwGpuBaselineKernel(
     const float* d_scaledScore,
     float* d_outputProb,
     FwbwGpuResult* d_results
+);
+
+FwbwGpuStatus launchFwbwGpuBaselineKernelOnStream(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair* d_pairs,
+    int numPairs,
+    const float* d_scaledScore,
+    float* d_outputProb,
+    FwbwGpuResult* d_results,
+    cudaStream_t stream
 );
 
 FwbwGpuStatus launchFwbwGpuMacPrototypeKernel(

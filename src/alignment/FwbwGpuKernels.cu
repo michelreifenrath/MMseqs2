@@ -1235,6 +1235,26 @@ FwbwGpuStatus launchFwbwGpuBaselineKernel(
     float* d_outputProb,
     FwbwGpuResult* d_results
 ) {
+    return launchFwbwGpuBaselineKernelOnStream(
+        params,
+        d_pairs,
+        numPairs,
+        d_scaledScore,
+        d_outputProb,
+        d_results,
+        0
+    );
+}
+
+FwbwGpuStatus launchFwbwGpuBaselineKernelOnStream(
+    const FwbwGpuParams& params,
+    const FwbwGpuPair* d_pairs,
+    int numPairs,
+    const float* d_scaledScore,
+    float* d_outputProb,
+    FwbwGpuResult* d_results,
+    cudaStream_t stream
+) {
     if (numPairs < 0) {
         return FwbwGpuStatus::InvalidInput;
     }
@@ -1243,14 +1263,14 @@ FwbwGpuStatus launchFwbwGpuBaselineKernel(
     }
     const int threads = 32;
     const int blocks = (numPairs + threads - 1) / threads;
-    fwbwGpuBaselineSerialKernel<<<blocks, threads>>>(params, d_pairs, numPairs, d_scaledScore, d_outputProb, d_results);
+    fwbwGpuBaselineSerialKernel<<<blocks, threads, 0, stream>>>(params, d_pairs, numPairs, d_scaledScore, d_outputProb, d_results);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         return FwbwGpuStatus::KernelLaunchFailed;
     }
     const char* debugSync = std::getenv("FWBW_GPU_DEBUG_SYNC");
     if (debugSync != nullptr && debugSync[0] != '\0' && debugSync[0] != '0') {
-        err = cudaDeviceSynchronize();
+        err = cudaStreamSynchronize(stream);
         if (err != cudaSuccess) {
             return FwbwGpuStatus::KernelLaunchFailed;
         }
