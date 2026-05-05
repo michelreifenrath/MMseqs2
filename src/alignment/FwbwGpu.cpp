@@ -36,7 +36,7 @@ static const uint64_t FWBW_GPU_SMALL_CELLS = 64ULL * 1024ULL;
 static const uint64_t FWBW_GPU_MEDIUM_CELLS = 256ULL * 1024ULL;
 static const uint64_t FWBW_GPU_LARGE_CELLS = 1024ULL * 1024ULL;
 static const uint64_t FWBW_GPU_DEFAULT_MAX_CELLS_PER_PAIR = FWBW_GPU_LARGE_CELLS;
-static const uint64_t FWBW_GPU_DEFAULT_MAX_CELLS_PER_BATCH = FWBW_GPU_LARGE_CELLS;
+static const uint64_t FWBW_GPU_DEFAULT_MAX_CELLS_PER_BATCH = 64ULL * 1024ULL * 1024ULL;
 static const uint64_t FWBW_GPU_DEFAULT_MAX_SCRATCH_BYTES = 512ULL * 1024ULL * 1024ULL;
 static const int32_t FWBW_GPU_STREAM_MAX_COUNT_V73 = 32;
 static const int32_t FWBW_GPU_GRAPH_MAX_REPEATS_V74 = 10000;
@@ -2976,6 +2976,14 @@ private:
     T* ptr;
     size_t count;
 };
+
+template <typename T>
+FwbwGpuStatus ensureDeviceBufferCapacity(DeviceBuffer<T>& buffer, uint64_t minCount) {
+    if (minCount == 0 || buffer.size() >= minCount) {
+        return FwbwGpuStatus::Ok;
+    }
+    return buffer.allocate(minCount);
+}
 
 template <typename T>
 class PinnedHostBuffer {
@@ -8881,26 +8889,29 @@ FwbwGpuStatus runFwbwGpuBaselineWithLimits(
         return FwbwGpuStatus::InvalidInput;
     }
 
-    DeviceBuffer<FwbwGpuPair> dPairs;
-    DeviceBuffer<float> dScores;
-    DeviceBuffer<float> dProbs;
-    DeviceBuffer<FwbwGpuResult> dResults;
+    struct BaselineWorkspace {
+        DeviceBuffer<FwbwGpuPair> dPairs;
+        DeviceBuffer<float> dScores;
+        DeviceBuffer<float> dProbs;
+        DeviceBuffer<FwbwGpuResult> dResults;
+    };
+    static thread_local BaselineWorkspace workspace;
 
-    FwbwGpuStatus status = dPairs.allocate(static_cast<uint64_t>(numPairs));
-    if (status == FwbwGpuStatus::Ok) { status = dScores.allocate(requiredScoreCells); }
-    if (status == FwbwGpuStatus::Ok) { status = dProbs.allocate(requiredProbCells); }
-    if (status == FwbwGpuStatus::Ok) { status = dResults.allocate(static_cast<uint64_t>(numPairs)); }
+    FwbwGpuStatus status = ensureDeviceBufferCapacity(workspace.dPairs, static_cast<uint64_t>(numPairs));
+    if (status == FwbwGpuStatus::Ok) { status = ensureDeviceBufferCapacity(workspace.dScores, requiredScoreCells); }
+    if (status == FwbwGpuStatus::Ok) { status = ensureDeviceBufferCapacity(workspace.dProbs, requiredProbCells); }
+    if (status == FwbwGpuStatus::Ok) { status = ensureDeviceBufferCapacity(workspace.dResults, static_cast<uint64_t>(numPairs)); }
     if (status != FwbwGpuStatus::Ok) {
         markResults(outputResults, pairs, numPairs, status);
         return status;
     }
 
-    cudaError_t err = cudaMemcpy(dPairs.data(), pairs, static_cast<size_t>(numPairs) * sizeof(FwbwGpuPair), cudaMemcpyHostToDevice);
+    cudaError_t err = cudaMemcpy(workspace.dPairs.data(), pairs, static_cast<size_t>(numPairs) * sizeof(FwbwGpuPair), cudaMemcpyHostToDevice);
     if (err == cudaSuccess) {
-        err = cudaMemcpy(dScores.data(), scaledScoreRowMajor, static_cast<size_t>(requiredScoreCells) * sizeof(float), cudaMemcpyHostToDevice);
+        err = cudaMemcpy(workspace.dScores.data(), scaledScoreRowMajor, static_cast<size_t>(requiredScoreCells) * sizeof(float), cudaMemcpyHostToDevice);
     }
     if (err == cudaSuccess) {
-        err = cudaMemset(dProbs.data(), 0, static_cast<size_t>(requiredProbCells) * sizeof(float));
+        err = cudaMemset(workspace.dProbs.data(), 0, static_cast<size_t>(requiredProbCells) * sizeof(float));
     }
     if (err != cudaSuccess) {
         status = mapCudaError(err);
@@ -8908,19 +8919,19 @@ FwbwGpuStatus runFwbwGpuBaselineWithLimits(
         return status;
     }
 
-    status = launchFwbwGpuBaselineKernel(params, dPairs.data(), numPairs, dScores.data(), dProbs.data(), dResults.data());
+    status = launchFwbwGpuBaselineKernel(params, workspace.dPairs.data(), numPairs, workspace.dScores.data(), workspace.dProbs.data(), workspace.dResults.data());
     if (status != FwbwGpuStatus::Ok) {
         markResults(outputResults, pairs, numPairs, status);
         return status;
     }
 
     if (status == FwbwGpuStatus::Ok) {
-        err = cudaMemcpy(outputProbRowMajor, dProbs.data(), static_cast<size_t>(requiredProbCells) * sizeof(float), cudaMemcpyDeviceToHost);
+        err = cudaMemcpy(outputProbRowMajor, workspace.dProbs.data(), static_cast<size_t>(requiredProbCells) * sizeof(float), cudaMemcpyDeviceToHost);
         if (err != cudaSuccess) {
             status = mapCudaError(err);
         }
     }
-    cudaError_t resultCopyErr = cudaMemcpy(outputResults, dResults.data(), static_cast<size_t>(numPairs) * sizeof(FwbwGpuResult), cudaMemcpyDeviceToHost);
+    cudaError_t resultCopyErr = cudaMemcpy(outputResults, workspace.dResults.data(), static_cast<size_t>(numPairs) * sizeof(FwbwGpuResult), cudaMemcpyDeviceToHost);
     if (resultCopyErr != cudaSuccess) {
         status = mapCudaError(resultCopyErr);
         markResults(outputResults, pairs, numPairs, status);
