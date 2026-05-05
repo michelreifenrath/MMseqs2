@@ -8294,6 +8294,7 @@ struct ProductionRealBenchmarkConfig {
     std::string outputPath;
     std::string runId;
     bool includeLarge = true;
+    bool resultOnly = false;
 };
 
 struct ProductionRealCase {
@@ -8323,6 +8324,19 @@ struct ProductionRealTimingStats {
     double p95Ms = std::numeric_limits<double>::quiet_NaN();
     double minMs = std::numeric_limits<double>::quiet_NaN();
     double maxMs = std::numeric_limits<double>::quiet_NaN();
+};
+
+struct ProductionRealResultOnlyStats {
+    bool graphAttempted = false;
+    bool measured = false;
+    bool skipped = true;
+    bool gpuAvailable = false;
+    bool shapeSupported = false;
+    FwbwGpuStatus status = FwbwGpuStatus::UnsupportedMode;
+    FwbwGpuResult result = {};
+    FwbwGpuGraphStats graph = {};
+    double maxPDelta = std::numeric_limits<double>::quiet_NaN();
+    std::string notes;
 };
 
 struct ProductionRealFastest {
@@ -8655,6 +8669,198 @@ static bool productionRealSupportedCurrentGpuMacShape(const ProductionRealCase& 
            cells <= FWBW_GPU_MAC_PROTOTYPE_MAX_CELLS;
 }
 
+static double valueIfGraphAttempted(const ProductionRealResultOnlyStats& stats, double value) {
+    return stats.graphAttempted ? value : std::numeric_limits<double>::quiet_NaN();
+}
+
+static ProductionRealResultOnlyStats measureProductionRealResultOnlyGraph(
+    const ProductionRealCase& testCase,
+    const FwbwGpuParams& params,
+    const ProductionRealPathResult& cpuReference,
+    int warmup,
+    int repeats,
+    bool gpuAvailable,
+    volatile double& sink
+) {
+    ProductionRealResultOnlyStats out;
+    out.gpuAvailable = gpuAvailable;
+    out.shapeSupported = productionRealSupportedCurrentGpuShape(testCase);
+    out.result.pairId = 0;
+    out.result.status = static_cast<int32_t>(FwbwGpuStatus::UnsupportedMode);
+
+    const int rows = static_cast<int>(testCase.targetSeq.size());
+    const int cols = static_cast<int>(testCase.querySeq.size());
+    const uint64_t cells = cellsFor(rows, cols);
+
+    FwbwGpuGraphConfig graphConfig = defaultFwbwGpuGraphConfig();
+    graphConfig.copyPosterior = 0;
+    graphConfig.measureNormalLaunches = 1;
+    graphConfig.allowFallback = 1;
+    graphConfig.updateMode = static_cast<int32_t>(FwbwGpuGraphUpdateMode::FixedShapeExecUpdate);
+    graphConfig.repeatCount = std::max(1, repeats);
+
+    out.graph.copyPosterior = graphConfig.copyPosterior;
+    out.graph.repeats = graphConfig.repeatCount;
+    out.graph.pairCount = 1;
+    out.graph.cellCount = cells;
+    out.graph.status = static_cast<int32_t>(out.status);
+
+    if (!out.shapeSupported) {
+        out.status = FwbwGpuStatus::TooLargeForGpu;
+        out.result.status = static_cast<int32_t>(out.status);
+        out.graph.status = static_cast<int32_t>(out.status);
+        out.notes = "skipped_current_PR2_shape_limit_exceeded";
+        return out;
+    }
+    if (!gpuAvailable) {
+        out.status = FwbwGpuStatus::CudaUnavailable;
+        out.result.status = static_cast<int32_t>(out.status);
+        out.graph.status = static_cast<int32_t>(out.status);
+        out.notes = "skipped_cuda_unavailable_cpu_build_safe";
+        return out;
+    }
+
+    std::vector<float> raw = makeRealProteinScores(testCase.targetSeq.c_str(), testCase.querySeq.c_str(), rows, cols);
+    std::vector<float> scaled = scaledFromRaw(raw, params);
+    std::vector<FwbwGpuPair> pairs;
+    pairs.push_back(makePair(0, rows, cols, 0, 0));
+    std::vector<FwbwGpuResult> results(1);
+
+    if (warmup > 0) {
+        FwbwGpuGraphConfig warmupConfig = graphConfig;
+        warmupConfig.repeatCount = warmup;
+        FwbwGpuGraphStats warmupStats;
+        const FwbwGpuStatus warmupStatus = runFwbwGpuCudaGraphPrototype(
+            params,
+            pairs.data(),
+            static_cast<int>(pairs.size()),
+            warmupConfig,
+            scaled.data(),
+            static_cast<uint64_t>(scaled.size()),
+            nullptr,
+            0,
+            results.data(),
+            &warmupStats
+        );
+        if (warmupStatus != FwbwGpuStatus::Ok) {
+            out.graphAttempted = true;
+            out.status = warmupStatus;
+            out.result = results[0];
+            out.graph = warmupStats;
+            out.notes = std::string("skipped_warmup_status_") + fwbwGpuStatusMessage(warmupStatus);
+            return out;
+        }
+    }
+
+    out.graphAttempted = true;
+    FwbwGpuGraphStats graphStats;
+    const FwbwGpuStatus status = runFwbwGpuCudaGraphPrototype(
+        params,
+        pairs.data(),
+        static_cast<int>(pairs.size()),
+        graphConfig,
+        scaled.data(),
+        static_cast<uint64_t>(scaled.size()),
+        nullptr,
+        0,
+        results.data(),
+        &graphStats
+    );
+    out.status = status;
+    out.result = results[0];
+    out.graph = graphStats;
+
+    const FwbwGpuStatus resultStatus = static_cast<FwbwGpuStatus>(out.result.status);
+    if (status == FwbwGpuStatus::Ok && resultStatus == FwbwGpuStatus::Ok) {
+        out.measured = true;
+        out.skipped = false;
+        out.maxPDelta = std::abs(static_cast<double>(cpuReference.fwbwResult.maxP) - static_cast<double>(out.result.maxP));
+        sink += out.result.maxP;
+        out.notes = "performance_only_cuda_graph_result_d2h_no_full_posterior_copy_no_correctness_acceptance_no_fastest_feed";
+    } else {
+        out.notes = std::string("skipped_graph_status_") + fwbwGpuStatusMessage(status);
+        if (status == FwbwGpuStatus::Ok) {
+            out.notes += std::string("_result_status_") + fwbwGpuStatusMessage(resultStatus);
+        }
+    }
+    return out;
+}
+
+static void writeProductionRealResultOnlyRecord(
+    std::ostream& out,
+    const std::string& runId,
+    const std::string& head,
+    const std::string& gpuName,
+    const ProductionRealCase& testCase,
+    const ProductionRealResultOnlyStats& stats,
+    int warmup,
+    int repeats
+) {
+    const int rows = static_cast<int>(testCase.targetSeq.size());
+    const int cols = static_cast<int>(testCase.querySeq.size());
+    const uint64_t cells = cellsFor(rows, cols);
+    const std::string bucket = fwbwGpuBucketName(classifyFwbwGpuBucket(cells));
+    const FwbwGpuStatus resultStatus = static_cast<FwbwGpuStatus>(stats.result.status);
+
+    out << '{';
+    writeJsonString(out, "recordType", "result_only_performance");
+    writeJsonString(out, "phase", "PR2-B");
+    writeJsonString(out, "runId", runId);
+    writeJsonString(out, "head", head);
+    writeJsonString(out, "gpuName", gpuName);
+    writeJsonString(out, "caseId", testCase.caseId);
+    writeJsonString(out, "bucket", bucket);
+    out << "\"performanceOnly\":1,";
+    out << "\"accepted\":0,";
+    out << "\"feedsFastestAcceptedGpu\":0,";
+    out << "\"rows\":" << rows << ',';
+    out << "\"cols\":" << cols << ',';
+    out << "\"cells\":" << static_cast<unsigned long long>(cells) << ',';
+    out << "\"pairCount\":1,";
+    out << "\"warmup\":" << warmup << ',';
+    out << "\"repeats\":" << repeats << ',';
+    writeJsonString(out, "mode", "gpu_cuda_graph_fwbw_result_only");
+    writeJsonString(out, "pathName", "CUDA Graph prototype FwBw result D2H only; dense posterior remains device-only");
+    out << "\"gpuAvailable\":" << (stats.gpuAvailable ? 1 : 0) << ',';
+    out << "\"shapeSupported\":" << (stats.shapeSupported ? 1 : 0) << ',';
+    out << "\"graphAttempted\":" << (stats.graphAttempted ? 1 : 0) << ',';
+    out << "\"measured\":" << (stats.measured ? 1 : 0) << ',';
+    out << "\"skipped\":" << (stats.skipped ? 1 : 0) << ',';
+    writeJsonString(out, "status", fwbwGpuStatusMessage(stats.status));
+    writeJsonString(out, "resultStatus", fwbwGpuStatusMessage(resultStatus));
+    out << "\"copyPosterior\":" << stats.graph.copyPosterior << ',';
+    out << "\"fullPosteriorD2H\":0,";
+    out << "\"resultD2H\":1,";
+    out << "\"normalLaunchMeasured\":" << stats.graph.normalMeasured << ',';
+    out << "\"graphEnabled\":" << stats.graph.graphEnabled << ',';
+    out << "\"fallbackUsed\":" << stats.graph.fallbackUsed << ',';
+    writeJsonString(out, "updateMode", graphUpdateModeName(stats.graph.updateMode));
+    out << "\"updateAttempted\":" << stats.graph.updateAttempted << ',';
+    out << "\"updateSucceeded\":" << stats.graph.updateSucceeded << ',';
+    out << "\"graphPairCount\":" << stats.graph.pairCount << ',';
+    out << "\"graphCellCount\":" << static_cast<unsigned long long>(stats.graph.cellCount) << ',';
+    out << "\"scoreBytes\":" << static_cast<unsigned long long>(stats.graph.scoreBytes) << ',';
+    out << "\"posteriorBytes\":" << static_cast<unsigned long long>(stats.graph.posteriorBytes) << ',';
+    out << "\"resultBytes\":" << static_cast<unsigned long long>(stats.graph.resultBytes) << ',';
+    out << "\"pairBytes\":" << static_cast<unsigned long long>(stats.graph.pairBytes) << ',';
+    out << "\"pinnedHostBytes\":" << static_cast<unsigned long long>(stats.graph.pinnedHostBytes) << ',';
+    writeJsonNullableDouble(out, "captureMs", valueIfGraphAttempted(stats, stats.graph.captureMs));
+    writeJsonNullableDouble(out, "instantiateMs", valueIfGraphAttempted(stats, stats.graph.instantiateMs));
+    writeJsonNullableDouble(out, "updateMs", valueIfGraphAttempted(stats, stats.graph.updateMs));
+    writeJsonNullableDouble(out, "firstLaunchMs", valueIfGraphAttempted(stats, stats.graph.firstLaunchMs));
+    writeJsonNullableDouble(out, "replayMedianMs", valueIfGraphAttempted(stats, stats.graph.replayMedianMs));
+    writeJsonNullableDouble(out, "replayP95Ms", valueIfGraphAttempted(stats, stats.graph.replayP95Ms));
+    writeJsonNullableDouble(out, "normalMedianMs", valueIfGraphAttempted(stats, stats.graph.normalMedianMs));
+    writeJsonNullableDouble(out, "normalP95Ms", valueIfGraphAttempted(stats, stats.graph.normalP95Ms));
+    writeJsonNullableDouble(out, "maxP", stats.measured ? static_cast<double>(stats.result.maxP) : std::numeric_limits<double>::quiet_NaN());
+    writeJsonNullableDouble(out, "maxPDelta", stats.maxPDelta);
+    writeJsonString(out, "targetSource", testCase.targetSource);
+    writeJsonString(out, "querySource", testCase.querySource);
+    writeJsonString(out, "caseNote", testCase.note);
+    writeJsonString(out, "notes", stats.notes, false);
+    out << "}\n";
+}
+
 static int deltaInt(int lhs, int rhs) {
     return lhs - rhs;
 }
@@ -8976,6 +9182,7 @@ static bool runProductionRealBenchmark(const ProductionRealBenchmarkConfig& inpu
     volatile double sink = 0.0;
     bool ok = true;
     int acceptedCount = 0;
+    int resultOnlyMeasuredCount = 0;
 
     for (size_t c = 0; c < cases.size(); ++c) {
         const ProductionRealCase& testCase = cases[c];
@@ -8992,6 +9199,31 @@ static bool runProductionRealBenchmark(const ProductionRealBenchmarkConfig& inpu
         );
         ProductionRealTimingStats cpuTiming = makeProductionRealTimingStats(samples);
         ok = cpuMeasured && ok;
+
+        if (config.resultOnly) {
+            ProductionRealResultOnlyStats resultOnly = measureProductionRealResultOnlyGraph(
+                testCase,
+                pc.params,
+                cpuReference,
+                config.warmup,
+                config.repeats,
+                gpuAvailable,
+                sink
+            );
+            if (resultOnly.measured) {
+                ++resultOnlyMeasuredCount;
+            }
+            writeProductionRealResultOnlyRecord(
+                *out,
+                config.runId,
+                head,
+                gpuName,
+                testCase,
+                resultOnly,
+                config.warmup,
+                config.repeats
+            );
+        }
 
         struct Candidate {
             const char* mode;
@@ -9066,10 +9298,11 @@ static bool runProductionRealBenchmark(const ProductionRealBenchmarkConfig& inpu
     }
 
     if (!config.outputPath.empty()) {
-        std::printf("production-real-benchmark output=%s runId=%s acceptedGpuRecords=%d sink=%.9g\n",
+        std::printf("production-real-benchmark output=%s runId=%s acceptedGpuRecords=%d resultOnlyMeasuredRecords=%d sink=%.9g\n",
                     config.outputPath.c_str(),
                     config.runId.c_str(),
                     acceptedCount,
+                    resultOnlyMeasuredCount,
                     static_cast<double>(sink));
     }
     return ok;
@@ -9425,6 +9658,12 @@ int main(int argc, char** argv) {
                  std::strcmp(argv[i], "--real-smoke") == 0) { realDataSmokeOnly = true; }
         else if (std::strcmp(argv[i], "--production-real-benchmark") == 0 ||
                  std::strcmp(argv[i], "--real-benchmark-production") == 0) { productionRealBenchmarkOnly = true; }
+        else if (std::strcmp(argv[i], "--production-benchmark-result-only") == 0 ||
+                 std::strcmp(argv[i], "--production-real-result-only") == 0 ||
+                 std::strcmp(argv[i], "--production-result-only") == 0) {
+            productionRealBenchmarkOnly = true;
+            productionRealBenchmark.resultOnly = true;
+        }
         else if (std::strcmp(argv[i], "--gpu-mac") == 0) { gpuMacOnly = true; }
         else if (std::strcmp(argv[i], "--gpu-mac-trace") == 0) { gpuMacTraceOnly = true; }
         else if (std::strcmp(argv[i], "--benchmark") == 0) { benchmarkOnly = true; }
@@ -9563,7 +9802,7 @@ int main(int argc, char** argv) {
         }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--device-selection-v9|--gpu-devices-v9|--candidate-sharding-v9|--gpu-sharding-v9|--db-residency-v9|--database-residency-v9|--db-chunking-v9|--pipeline-cli|--pipeline-entry|--integration-config|--pipeline-result-merge|--result-merge-v83|--real-data-smoke|--real-smoke|--production-real-benchmark [--production-benchmark-output PATH] [--production-benchmark-repeat N] [--production-benchmark-warmup N] [--production-run-id ID] [--production-benchmark-no-large]|--gpu-mac|--gpu-mac-trace|--validation-artifacts --validation-output DIR --validation-score-matrix PATH --validation-case-id ID --rows N --cols N [--validation-dataset NAME] [--validation-pattern NAME] [--validation-seed N] [--validation-gpu 0|1] [--validation-variant full|banded|mixed] [--validation-band-radius N] [--validation-band-diagonal-offset N] [--validation-mixed-precision] [--params A|B|C]|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--device-selection-v9|--gpu-devices-v9|--candidate-sharding-v9|--gpu-sharding-v9|--db-residency-v9|--database-residency-v9|--db-chunking-v9|--pipeline-cli|--pipeline-entry|--integration-config|--pipeline-result-merge|--result-merge-v83|--real-data-smoke|--real-smoke|--production-real-benchmark [--production-benchmark-result-only] [--production-benchmark-output PATH] [--production-benchmark-repeat N] [--production-benchmark-warmup N] [--production-run-id ID] [--production-benchmark-no-large]|--gpu-mac|--gpu-mac-trace|--validation-artifacts --validation-output DIR --validation-score-matrix PATH --validation-case-id ID --rows N --cols N [--validation-dataset NAME] [--validation-pattern NAME] [--validation-seed N] [--validation-gpu 0|1] [--validation-variant full|banded|mixed] [--validation-band-radius N] [--validation-band-diagonal-offset N] [--validation-mixed-precision] [--params A|B|C]|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
