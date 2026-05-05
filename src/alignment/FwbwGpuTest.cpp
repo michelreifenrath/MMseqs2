@@ -8295,6 +8295,9 @@ struct ProductionRealBenchmarkConfig {
     std::string runId;
     bool includeLarge = true;
     bool resultOnly = false;
+    bool batchSweep = false;
+    bool emitCorrectnessRecords = true;
+    std::vector<int> batchSizes;
 };
 
 struct ProductionRealCase {
@@ -8304,6 +8307,16 @@ struct ProductionRealCase {
     std::string targetSeq;
     std::string querySeq;
     std::string note;
+};
+
+struct ProductionRealBatchData {
+    int rows = 0;
+    int cols = 0;
+    uint64_t cellsPerPair = 0;
+    uint64_t totalCells = 0;
+    std::vector<float> raw;
+    std::vector<float> scaledFlat;
+    std::vector<FwbwGpuPair> pairs;
 };
 
 struct ProductionRealPathResult {
@@ -8861,6 +8874,179 @@ static void writeProductionRealResultOnlyRecord(
     out << "}\n";
 }
 
+static bool productionRealBatchSweepSupportedBucket(const ProductionRealCase& testCase) {
+    const uint64_t cells = cellsFor(static_cast<int>(testCase.targetSeq.size()), static_cast<int>(testCase.querySeq.size()));
+    const FwbwGpuBucket bucket = classifyFwbwGpuBucket(cells);
+    return productionRealSupportedCurrentGpuShape(testCase) &&
+           (bucket == FwbwGpuBucket::Tiny || bucket == FwbwGpuBucket::Small || bucket == FwbwGpuBucket::Medium);
+}
+
+static FwbwGpuLimits productionRealBatchSweepLimits(uint64_t totalCells) {
+    FwbwGpuLimits limits = getDefaultFwbwGpuLimits();
+    if (totalCells > limits.maxCellsPerBatch) {
+        limits.maxCellsPerBatch = totalCells;
+    }
+    return limits;
+}
+
+static bool buildProductionRealBatchData(
+    const ProductionRealCase& testCase,
+    const FwbwGpuParams& params,
+    int pairCount,
+    bool includeScaledFlat,
+    ProductionRealBatchData& data
+) {
+    data = ProductionRealBatchData();
+    if (pairCount <= 0) {
+        return false;
+    }
+    data.rows = static_cast<int>(testCase.targetSeq.size());
+    data.cols = static_cast<int>(testCase.querySeq.size());
+    if (data.rows <= 0 || data.cols <= 0) {
+        return false;
+    }
+    data.cellsPerPair = cellsFor(data.rows, data.cols);
+    if (data.cellsPerPair == 0 ||
+        static_cast<uint64_t>(pairCount) > std::numeric_limits<uint64_t>::max() / data.cellsPerPair) {
+        return false;
+    }
+    data.totalCells = data.cellsPerPair * static_cast<uint64_t>(pairCount);
+    data.raw = makeRealProteinScores(testCase.targetSeq.c_str(), testCase.querySeq.c_str(), data.rows, data.cols);
+    std::vector<float> scaled;
+    if (includeScaledFlat) {
+        scaled = scaledFromRaw(data.raw, params);
+        data.scaledFlat.reserve(static_cast<size_t>(data.totalCells));
+    }
+    data.pairs.reserve(static_cast<size_t>(pairCount));
+    for (int i = 0; i < pairCount; ++i) {
+        const uint64_t offset = data.cellsPerPair * static_cast<uint64_t>(i);
+        data.pairs.push_back(makePair(static_cast<int32_t>(i), data.rows, data.cols, offset, offset));
+        if (includeScaledFlat) {
+            data.scaledFlat.insert(data.scaledFlat.end(), scaled.begin(), scaled.end());
+        }
+    }
+    return true;
+}
+
+static FwbwGpuStatus firstNonOkBatchEntryStatus(const std::vector<FwbwGpuBatchEntry>& entries) {
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const FwbwGpuStatus status = static_cast<FwbwGpuStatus>(entries[i].status);
+        if (status != FwbwGpuStatus::Ok) {
+            return status;
+        }
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+static FwbwGpuStatus firstNonOkBatchResultStatus(const std::vector<FwbwGpuResult>& results) {
+    for (size_t i = 0; i < results.size(); ++i) {
+        const FwbwGpuStatus status = static_cast<FwbwGpuStatus>(results[i].status);
+        if (status != FwbwGpuStatus::Ok) {
+            return status;
+        }
+    }
+    return FwbwGpuStatus::Ok;
+}
+
+static double throughputAlignmentsPerSecond(const ProductionRealTimingStats& timing, int pairCount) {
+    if (!timing.measured || timing.medianMs <= 0.0 || pairCount <= 0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return (static_cast<double>(pairCount) * 1000.0) / timing.medianMs;
+}
+
+static double throughputCellsPerSecond(const ProductionRealTimingStats& timing, uint64_t totalCells) {
+    if (!timing.measured || timing.medianMs <= 0.0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return (static_cast<double>(totalCells) * 1000.0) / timing.medianMs;
+}
+
+static double throughputPerPairMs(const ProductionRealTimingStats& timing, int pairCount) {
+    if (!timing.measured || pairCount <= 0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return timing.medianMs / static_cast<double>(pairCount);
+}
+
+static void writeProductionRealBatchSweepRecord(
+    std::ostream& out,
+    const std::string& runId,
+    const std::string& head,
+    const std::string& gpuName,
+    const ProductionRealCase& testCase,
+    int pairCount,
+    int warmup,
+    int repeats,
+    const ProductionRealTimingStats& cpuTiming,
+    const ProductionRealTimingStats& gpuTiming,
+    FwbwGpuStatus gpuStatus,
+    const FwbwGpuBatchPlan& plan,
+    bool supportedBucket,
+    bool planSupported,
+    const std::string& notes
+) {
+    const int rows = static_cast<int>(testCase.targetSeq.size());
+    const int cols = static_cast<int>(testCase.querySeq.size());
+    const uint64_t cellsPerPair = cellsFor(rows, cols);
+    const uint64_t totalCells = cellsPerPair * static_cast<uint64_t>(std::max(pairCount, 0));
+    const std::string bucket = fwbwGpuBucketName(classifyFwbwGpuBucket(cellsPerPair));
+    const bool timingComparable = cpuTiming.measured && gpuTiming.measured;
+    const ProductionRealTimingStats& selectedTiming = gpuTiming.measured ? gpuTiming : cpuTiming;
+    const char* throughputSource = gpuTiming.measured ? "gpu" : (cpuTiming.measured ? "cpu" : "none");
+
+    out << '{';
+    writeJsonString(out, "recordType", "production_real_batch_sweep");
+    writeJsonString(out, "phase", "PR2-C");
+    writeJsonString(out, "runId", runId);
+    writeJsonString(out, "head", head);
+    writeJsonString(out, "gpuName", gpuName);
+    writeJsonString(out, "bucket", bucket);
+    writeJsonString(out, "caseId", testCase.caseId);
+    out << "\"rows\":" << rows << ',';
+    out << "\"cols\":" << cols << ',';
+    out << "\"pairCount\":" << pairCount << ',';
+    out << "\"cellsPerPair\":" << static_cast<unsigned long long>(cellsPerPair) << ',';
+    out << "\"totalCells\":" << static_cast<unsigned long long>(totalCells) << ',';
+    out << "\"warmup\":" << warmup << ',';
+    out << "\"repeats\":" << repeats << ',';
+    out << "\"cpuMeasured\":" << (cpuTiming.measured ? 1 : 0) << ',';
+    writeJsonNullableDouble(out, "cpuMedianMs", cpuTiming.medianMs);
+    writeJsonNullableDouble(out, "cpuP95Ms", cpuTiming.p95Ms);
+    writeJsonNullableDouble(out, "cpuMinMs", cpuTiming.minMs);
+    writeJsonNullableDouble(out, "cpuMaxMs", cpuTiming.maxMs);
+    writeJsonNullableDouble(out, "cpuAlignmentsPerSecond", throughputAlignmentsPerSecond(cpuTiming, pairCount));
+    writeJsonNullableDouble(out, "cpuCellsPerSecond", throughputCellsPerSecond(cpuTiming, totalCells));
+    writeJsonNullableDouble(out, "cpuPerPairMs", throughputPerPairMs(cpuTiming, pairCount));
+    out << "\"gpuMeasured\":" << (gpuTiming.measured ? 1 : 0) << ',';
+    writeJsonNullableDouble(out, "gpuMedianMs", gpuTiming.medianMs);
+    writeJsonNullableDouble(out, "gpuP95Ms", gpuTiming.p95Ms);
+    writeJsonNullableDouble(out, "gpuMinMs", gpuTiming.minMs);
+    writeJsonNullableDouble(out, "gpuMaxMs", gpuTiming.maxMs);
+    writeJsonNullableDouble(out, "gpuAlignmentsPerSecond", throughputAlignmentsPerSecond(gpuTiming, pairCount));
+    writeJsonNullableDouble(out, "gpuCellsPerSecond", throughputCellsPerSecond(gpuTiming, totalCells));
+    writeJsonNullableDouble(out, "gpuPerPairMs", throughputPerPairMs(gpuTiming, pairCount));
+    writeJsonString(out, "throughputSource", throughputSource);
+    writeJsonNullableDouble(out, "alignmentsPerSecond", throughputAlignmentsPerSecond(selectedTiming, pairCount));
+    writeJsonNullableDouble(out, "cellsPerSecond", throughputCellsPerSecond(selectedTiming, totalCells));
+    writeJsonNullableDouble(out, "perPairMs", throughputPerPairMs(selectedTiming, pairCount));
+    out << "\"accepted\":0,";
+    out << "\"comparable\":0,";
+    out << "\"timingComparable\":" << (timingComparable ? 1 : 0) << ',';
+    out << "\"supportedBucket\":" << (supportedBucket ? 1 : 0) << ',';
+    out << "\"gpuPlanSupported\":" << (planSupported ? 1 : 0) << ',';
+    writeJsonString(out, "gpuStatus", fwbwGpuStatusMessage(gpuStatus));
+    writeJsonString(out, "gpuPlanStatus", fwbwGpuStatusMessage(static_cast<FwbwGpuStatus>(plan.status)));
+    out << "\"gpuEligiblePairs\":" << plan.eligiblePairs << ',';
+    out << "\"gpuFallbackPairs\":" << plan.fallbackPairs << ',';
+    out << "\"benchmarkMaxCellsPerBatch\":" << static_cast<unsigned long long>(productionRealBatchSweepLimits(totalCells).maxCellsPerBatch) << ',';
+    writeJsonString(out, "targetSource", testCase.targetSource);
+    writeJsonString(out, "querySource", testCase.querySource);
+    writeJsonString(out, "caseNote", testCase.note);
+    writeJsonString(out, "notes", notes, false);
+    out << "}\n";
+}
+
 static int deltaInt(int lhs, int rhs) {
     return lhs - rhs;
 }
@@ -8937,12 +9123,60 @@ static ProductionRealComparisonChecks makeProductionRealComparisonChecks(
     return checks;
 }
 
+static std::vector<int> defaultProductionRealBatchSizes() {
+    const int values[] = {1, 8, 32, 128, 512};
+    return std::vector<int>(values, values + sizeof(values) / sizeof(values[0]));
+}
+
 static void appendProductionRealNote(std::string& notes, const std::string& note) {
     if (!notes.empty()) {
         notes += ';';
     }
     notes += note;
 }
+
+static bool parseProductionRealBatchSizes(const char* value, std::vector<int>& sizes, std::string& error) {
+    sizes.clear();
+    error.clear();
+    if (value == nullptr || value[0] == '\0') {
+        error = "empty batch-size list";
+        return false;
+    }
+    const char* p = value;
+    while (*p != '\0') {
+        while (std::isspace(static_cast<unsigned char>(*p)) != 0) {
+            ++p;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        char* end = nullptr;
+        const long parsed = std::strtol(p, &end, 10);
+        if (end == p || parsed <= 0 || parsed > 1000000L) {
+            error = std::string("invalid batch size near '") + p + "'";
+            return false;
+        }
+        sizes.push_back(static_cast<int>(parsed));
+        p = end;
+        while (std::isspace(static_cast<unsigned char>(*p)) != 0) {
+            ++p;
+        }
+        if (*p == ',') {
+            ++p;
+            continue;
+        }
+        if (*p != '\0') {
+            error = std::string("expected comma in batch-size list near '") + p + "'";
+            return false;
+        }
+    }
+    if (sizes.empty()) {
+        error = "empty batch-size list";
+        return false;
+    }
+    return true;
+}
+
 
 static void writeProductionRealCaseRecord(
     std::ostream& out,
@@ -9146,6 +9380,171 @@ static void updateProductionRealFastest(
     }
 }
 
+static bool runProductionRealBatchSweepRecords(
+    std::ostream& out,
+    const ProductionRealBenchmarkConfig& config,
+    const std::string& head,
+    const std::string& gpuName,
+    const FwbwGpuParams& params,
+    volatile double& sink
+) {
+    std::vector<int> batchSizes = config.batchSizes.empty() ? defaultProductionRealBatchSizes() : config.batchSizes;
+    std::vector<ProductionRealCase> cases = buildProductionRealCases(config.includeLarge);
+    const bool gpuAvailable = isFwbwGpuAvailable();
+    bool ok = true;
+
+    for (size_t c = 0; c < cases.size(); ++c) {
+        const ProductionRealCase& testCase = cases[c];
+        const bool supportedBucket = productionRealBatchSweepSupportedBucket(testCase);
+        for (size_t b = 0; b < batchSizes.size(); ++b) {
+            const int pairCount = batchSizes[b];
+            ProductionRealBatchData data;
+            FwbwGpuBatchPlan plan = {};
+            FwbwGpuStatus planStatus = FwbwGpuStatus::InvalidInput;
+            FwbwGpuStatus gpuStatus = gpuAvailable ? FwbwGpuStatus::UnsupportedMode : FwbwGpuStatus::CudaUnavailable;
+            ProductionRealTimingStats cpuTiming;
+            ProductionRealTimingStats gpuTiming;
+            std::string notes = "throughput_only_not_correctness_accepted;not_used_for_fastest_accepted_gpu";
+
+            if (!buildProductionRealBatchData(testCase, params, pairCount, false, data)) {
+                appendProductionRealNote(notes, "invalid_batch_sweep_case_or_pair_count");
+                writeProductionRealBatchSweepRecord(
+                    out, config.runId, head, gpuName, testCase, pairCount, config.warmup, config.repeats,
+                    cpuTiming, gpuTiming, gpuStatus, plan, false, false, notes
+                );
+                ok = false;
+                continue;
+            }
+
+            std::vector<FwbwGpuBatchEntry> entries(static_cast<size_t>(pairCount));
+            const FwbwGpuLimits limits = productionRealBatchSweepLimits(data.totalCells);
+            if (limits.maxCellsPerBatch > getDefaultFwbwGpuLimits().maxCellsPerBatch) {
+                appendProductionRealNote(notes, "benchmark_local_batch_limit_raised_for_requested_pair_count_production_defaults_unchanged");
+            }
+            planStatus = planFwbwGpuBatch(
+                params,
+                data.pairs.empty() ? nullptr : data.pairs.data(),
+                static_cast<int>(data.pairs.size()),
+                limits,
+                data.totalCells,
+                data.totalCells,
+                entries.empty() ? nullptr : entries.data(),
+                &plan
+            );
+            const bool planSupported = planStatus == FwbwGpuStatus::Ok &&
+                                       plan.eligiblePairs == pairCount &&
+                                       plan.fallbackPairs == 0;
+            if (planStatus != FwbwGpuStatus::Ok) {
+                gpuStatus = planStatus;
+            } else if (!planSupported) {
+                gpuStatus = firstNonOkBatchEntryStatus(entries);
+                if (gpuStatus == FwbwGpuStatus::Ok) {
+                    gpuStatus = FwbwGpuStatus::TooLargeForGpu;
+                }
+            } else if (gpuAvailable) {
+                gpuStatus = FwbwGpuStatus::Ok;
+            }
+
+            if (supportedBucket) {
+                std::vector<double> samples;
+                const bool cpuMeasured = measureV7Metric(
+                    config.warmup,
+                    config.repeats,
+                    [&](volatile double& metricSink) -> bool {
+                        for (int i = 0; i < pairCount; ++i) {
+                            CpuOutput cpu = runCpuReference(data.raw, data.rows, data.cols, params);
+                            metricSink += cpu.maxP;
+                        }
+                        return true;
+                    },
+                    samples,
+                    sink
+                );
+                cpuTiming = makeProductionRealTimingStats(samples);
+                if (!cpuMeasured || !cpuTiming.measured) {
+                    appendProductionRealNote(notes, "cpu_batch_measurement_failed");
+                    ok = false;
+                }
+            } else {
+                appendProductionRealNote(notes, "unsupported_large_or_future_shape_cpu_timing_skipped");
+            }
+
+            if (!gpuAvailable) {
+                appendProductionRealNote(notes, "cuda_unavailable_cpu_build_safe_gpu_timing_skipped");
+            } else if (!supportedBucket) {
+                appendProductionRealNote(notes, "unsupported_large_or_future_shape_gpu_timing_skipped");
+            } else if (!planSupported) {
+                appendProductionRealNote(notes, "requested_batch_exceeds_current_gpu_batch_plan");
+            } else {
+                ProductionRealBatchData gpuData;
+                if (!buildProductionRealBatchData(testCase, params, pairCount, true, gpuData)) {
+                    appendProductionRealNote(notes, "gpu_batch_data_build_failed");
+                    gpuStatus = FwbwGpuStatus::InvalidInput;
+                } else {
+                    std::vector<double> samples;
+                    const bool gpuMeasured = measureV7Metric(
+                        config.warmup,
+                        config.repeats,
+                        [&](volatile double& metricSink) -> bool {
+                            BatchOutput batch = runGpuBatch(
+                                gpuData.pairs,
+                                gpuData.scaledFlat,
+                                gpuData.totalCells,
+                                params,
+                                limits,
+                                makeExecutionConfig(FwbwGpuExecutionMode::Serial, true)
+                            );
+                            gpuStatus = batch.status;
+                            if (gpuStatus != FwbwGpuStatus::Ok) {
+                                return false;
+                            }
+                            if (batch.results.size() != static_cast<size_t>(pairCount)) {
+                                gpuStatus = FwbwGpuStatus::InternalError;
+                                return false;
+                            }
+                            gpuStatus = firstNonOkBatchResultStatus(batch.results);
+                            if (gpuStatus != FwbwGpuStatus::Ok) {
+                                return false;
+                            }
+                            for (size_t i = 0; i < batch.results.size(); ++i) {
+                                metricSink += batch.results[i].maxP;
+                            }
+                            return true;
+                        },
+                        samples,
+                        sink
+                    );
+                    if (gpuMeasured) {
+                        gpuTiming = makeProductionRealTimingStats(samples);
+                    } else {
+                        appendProductionRealNote(notes, "gpu_batch_measurement_failed");
+                    }
+                }
+            }
+
+            writeProductionRealBatchSweepRecord(
+                out,
+                config.runId,
+                head,
+                gpuName,
+                testCase,
+                pairCount,
+                config.warmup,
+                config.repeats,
+                cpuTiming,
+                gpuTiming,
+                gpuStatus,
+                plan,
+                supportedBucket,
+                planSupported,
+                notes
+            );
+        }
+    }
+
+    return ok;
+}
+
 static bool runProductionRealBenchmark(const ProductionRealBenchmarkConfig& inputConfig) {
     ProductionRealBenchmarkConfig config = inputConfig;
     if (config.repeats <= 0) {
@@ -9173,128 +9572,136 @@ static bool runProductionRealBenchmark(const ProductionRealBenchmarkConfig& inpu
         out = &outFile;
     }
 
-    std::vector<ProductionRealCase> cases = buildProductionRealCases(config.includeLarge);
-    std::vector<ProductionRealFastest> fastest(static_cast<size_t>(FWBW_GPU_BUCKET_COUNT));
-    for (int i = 0; i < FWBW_GPU_BUCKET_COUNT; ++i) {
-        fastest[static_cast<size_t>(i)].bucket = fwbwGpuBucketName(static_cast<FwbwGpuBucket>(i));
-    }
-
     volatile double sink = 0.0;
     bool ok = true;
     int acceptedCount = 0;
     int resultOnlyMeasuredCount = 0;
 
-    for (size_t c = 0; c < cases.size(); ++c) {
-        const ProductionRealCase& testCase = cases[c];
-        ProductionRealPathResult cpuReference = computeProductionRealCpuReference(testCase, pc.params);
-        ok = (cpuReference.macStatus == FwbwMacStatus::Ok) && ok;
+    if (config.emitCorrectnessRecords) {
+        std::vector<ProductionRealCase> cases = buildProductionRealCases(config.includeLarge);
+        std::vector<ProductionRealFastest> fastest(static_cast<size_t>(FWBW_GPU_BUCKET_COUNT));
+        for (int i = 0; i < FWBW_GPU_BUCKET_COUNT; ++i) {
+            fastest[static_cast<size_t>(i)].bucket = fwbwGpuBucketName(static_cast<FwbwGpuBucket>(i));
+        }
 
-        std::vector<double> samples;
-        const bool cpuMeasured = measureProductionRealPath(
-            config.warmup,
-            config.repeats,
-            [&]() -> ProductionRealPathResult { return computeProductionRealCpuReference(testCase, pc.params); },
-            samples,
-            sink
-        );
-        ProductionRealTimingStats cpuTiming = makeProductionRealTimingStats(samples);
-        ok = cpuMeasured && ok;
 
-        if (config.resultOnly) {
-            ProductionRealResultOnlyStats resultOnly = measureProductionRealResultOnlyGraph(
-                testCase,
-                pc.params,
-                cpuReference,
+        for (size_t c = 0; c < cases.size(); ++c) {
+            const ProductionRealCase& testCase = cases[c];
+            ProductionRealPathResult cpuReference = computeProductionRealCpuReference(testCase, pc.params);
+            ok = (cpuReference.macStatus == FwbwMacStatus::Ok) && ok;
+
+            std::vector<double> samples;
+            const bool cpuMeasured = measureProductionRealPath(
                 config.warmup,
                 config.repeats,
-                gpuAvailable,
+                [&]() -> ProductionRealPathResult { return computeProductionRealCpuReference(testCase, pc.params); },
+                samples,
                 sink
             );
-            if (resultOnly.measured) {
-                ++resultOnlyMeasuredCount;
-            }
-            writeProductionRealResultOnlyRecord(
-                *out,
-                config.runId,
-                head,
-                gpuName,
-                testCase,
-                resultOnly,
-                config.warmup,
-                config.repeats
-            );
-        }
+            ProductionRealTimingStats cpuTiming = makeProductionRealTimingStats(samples);
+            ok = cpuMeasured && ok;
 
-        struct Candidate {
-            const char* mode;
-            const char* pathName;
-            bool requiresGpuMacShape;
-            ProductionRealPathResult (*func)(const ProductionRealCase&, const FwbwGpuParams&);
-        };
-        const Candidate candidates[] = {
-            {"gpu_dense_single_fwbw_cpu_mac", "current dense single-pair FwBw wrapper + CPU MAC on copied posterior", false, computeProductionRealGpuSingleCpuMac},
-            {"gpu_batch_serial_fwbw_cpu_mac", "current serial batch FwBw wrapper + CPU MAC on copied posterior", false, computeProductionRealGpuBatchCpuMac},
-            {"gpu_dense_single_fwbw_gpu_mac_trace", "current dense single-pair FwBw wrapper + GPU MAC traceback prototype", true, computeProductionRealGpuSingleGpuMac}
-        };
-
-        for (size_t m = 0; m < sizeof(candidates) / sizeof(candidates[0]); ++m) {
-            const Candidate& candidate = candidates[m];
-            ProductionRealPathResult probe = candidate.func(testCase, pc.params);
-            DiffStats posteriorDiff;
-            std::string notes;
-            bool comparable = compareProductionRealResult(cpuReference, probe, posteriorDiff, notes);
-            const bool shapeSupported = productionRealSupportedCurrentGpuShape(testCase) &&
-                                        (!candidate.requiresGpuMacShape || productionRealSupportedCurrentGpuMacShape(testCase));
-            ProductionRealTimingStats gpuTiming;
-            if (gpuAvailable && shapeSupported && effectiveProductionRealGpuStatus(probe) == FwbwGpuStatus::Ok) {
-                const bool gpuMeasured = measureProductionRealPath(
+            if (config.resultOnly) {
+                ProductionRealResultOnlyStats resultOnly = measureProductionRealResultOnlyGraph(
+                    testCase,
+                    pc.params,
+                    cpuReference,
                     config.warmup,
                     config.repeats,
-                    [&]() -> ProductionRealPathResult { return candidate.func(testCase, pc.params); },
-                    samples,
+                    gpuAvailable,
                     sink
                 );
-                gpuTiming = makeProductionRealTimingStats(samples);
-                if (!gpuMeasured) {
-                    notes += ";gpu_measurement_failed";
+                if (resultOnly.measured) {
+                    ++resultOnlyMeasuredCount;
                 }
-            } else {
-                if (!gpuAvailable) {
-                    notes += ";cuda_unavailable_cpu_build_safe";
-                } else if (!shapeSupported) {
-                    notes += ";current_PR1_shape_limit_exceeded";
-                }
+                writeProductionRealResultOnlyRecord(
+                    *out,
+                    config.runId,
+                    head,
+                    gpuName,
+                    testCase,
+                    resultOnly,
+                    config.warmup,
+                    config.repeats
+                );
             }
 
-            const bool accepted = comparable && gpuTiming.measured;
-            if (accepted) {
-                ++acceptedCount;
-                updateProductionRealFastest(fastest, testCase, candidate.mode, cpuTiming, gpuTiming);
-            } else if (gpuAvailable && shapeSupported) {
-                ok = false;
+            struct Candidate {
+                const char* mode;
+                const char* pathName;
+                bool requiresGpuMacShape;
+                ProductionRealPathResult (*func)(const ProductionRealCase&, const FwbwGpuParams&);
+            };
+            const Candidate candidates[] = {
+                {"gpu_dense_single_fwbw_cpu_mac", "current dense single-pair FwBw wrapper + CPU MAC on copied posterior", false, computeProductionRealGpuSingleCpuMac},
+                {"gpu_batch_serial_fwbw_cpu_mac", "current serial batch FwBw wrapper + CPU MAC on copied posterior", false, computeProductionRealGpuBatchCpuMac},
+                {"gpu_dense_single_fwbw_gpu_mac_trace", "current dense single-pair FwBw wrapper + GPU MAC traceback prototype", true, computeProductionRealGpuSingleGpuMac}
+            };
+
+            for (size_t m = 0; m < sizeof(candidates) / sizeof(candidates[0]); ++m) {
+                const Candidate& candidate = candidates[m];
+                ProductionRealPathResult probe = candidate.func(testCase, pc.params);
+                DiffStats posteriorDiff;
+                std::string notes;
+                bool comparable = compareProductionRealResult(cpuReference, probe, posteriorDiff, notes);
+                const bool shapeSupported = productionRealSupportedCurrentGpuShape(testCase) &&
+                                            (!candidate.requiresGpuMacShape || productionRealSupportedCurrentGpuMacShape(testCase));
+                ProductionRealTimingStats gpuTiming;
+                if (gpuAvailable && shapeSupported && effectiveProductionRealGpuStatus(probe) == FwbwGpuStatus::Ok) {
+                    const bool gpuMeasured = measureProductionRealPath(
+                        config.warmup,
+                        config.repeats,
+                        [&]() -> ProductionRealPathResult { return candidate.func(testCase, pc.params); },
+                        samples,
+                        sink
+                    );
+                    gpuTiming = makeProductionRealTimingStats(samples);
+                    if (!gpuMeasured) {
+                        notes += ";gpu_measurement_failed";
+                    }
+                } else {
+                    if (!gpuAvailable) {
+                        notes += ";cuda_unavailable_cpu_build_safe";
+                    } else if (!shapeSupported) {
+                        notes += ";current_PR1_shape_limit_exceeded";
+                    }
+                }
+
+                const bool accepted = comparable && gpuTiming.measured;
+                if (accepted) {
+                    ++acceptedCount;
+                    updateProductionRealFastest(fastest, testCase, candidate.mode, cpuTiming, gpuTiming);
+                } else if (gpuAvailable && shapeSupported) {
+                    ok = false;
+                }
+                writeProductionRealCaseRecord(
+                    *out,
+                    config.runId,
+                    head,
+                    gpuName,
+                    testCase,
+                    candidate.mode,
+                    candidate.pathName,
+                    cpuTiming,
+                    gpuTiming,
+                    cpuReference,
+                    probe,
+                    accepted,
+                    comparable,
+                    posteriorDiff,
+                    notes
+                );
             }
-            writeProductionRealCaseRecord(
-                *out,
-                config.runId,
-                head,
-                gpuName,
-                testCase,
-                candidate.mode,
-                candidate.pathName,
-                cpuTiming,
-                gpuTiming,
-                cpuReference,
-                probe,
-                accepted,
-                comparable,
-                posteriorDiff,
-                notes
-            );
         }
+
+        for (size_t i = 0; i < fastest.size(); ++i) {
+            writeProductionRealFastestRecord(*out, config.runId, head, gpuName, fastest[i]);
+        }
+
     }
 
-    for (size_t i = 0; i < fastest.size(); ++i) {
-        writeProductionRealFastestRecord(*out, config.runId, head, gpuName, fastest[i]);
+    if (config.batchSweep) {
+        ok = runProductionRealBatchSweepRecords(*out, config, head, gpuName, pc.params, sink) && ok;
     }
 
     if (!config.outputPath.empty()) {
@@ -9601,6 +10008,7 @@ int main(int argc, char** argv) {
     benchmarkV7.scoreMode = scores;
     benchmarkV7.paramsName = params;
     bool productionRealBenchmarkOnly = false;
+    bool productionRealCorrectnessRequested = false;
     ProductionRealBenchmarkConfig productionRealBenchmark;
 
     for (int i = 1; i < argc; ++i) {
@@ -9657,12 +10065,21 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--real-data-smoke") == 0 ||
                  std::strcmp(argv[i], "--real-smoke") == 0) { realDataSmokeOnly = true; }
         else if (std::strcmp(argv[i], "--production-real-benchmark") == 0 ||
-                 std::strcmp(argv[i], "--real-benchmark-production") == 0) { productionRealBenchmarkOnly = true; }
+                 std::strcmp(argv[i], "--real-benchmark-production") == 0) {
+            productionRealBenchmarkOnly = true;
+            productionRealCorrectnessRequested = true;
+        }
         else if (std::strcmp(argv[i], "--production-benchmark-result-only") == 0 ||
                  std::strcmp(argv[i], "--production-real-result-only") == 0 ||
                  std::strcmp(argv[i], "--production-result-only") == 0) {
             productionRealBenchmarkOnly = true;
+            productionRealCorrectnessRequested = true;
             productionRealBenchmark.resultOnly = true;
+        }
+        else if (std::strcmp(argv[i], "--production-benchmark-batch-sweep") == 0 ||
+                 std::strcmp(argv[i], "--production-real-batch-sweep") == 0) {
+            productionRealBenchmarkOnly = true;
+            productionRealBenchmark.batchSweep = true;
         }
         else if (std::strcmp(argv[i], "--gpu-mac") == 0) { gpuMacOnly = true; }
         else if (std::strcmp(argv[i], "--gpu-mac-trace") == 0) { gpuMacTraceOnly = true; }
@@ -9775,6 +10192,14 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--production-run-id") == 0) { productionRealBenchmark.runId = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--production-benchmark-no-large") == 0) { productionRealBenchmark.includeLarge = false; }
         else if (std::strcmp(argv[i], "--production-benchmark-include-large") == 0) { productionRealBenchmark.includeLarge = true; }
+        else if (std::strcmp(argv[i], "--production-benchmark-batch-sizes") == 0 ||
+                 std::strcmp(argv[i], "--production-real-batch-sizes") == 0) {
+            std::string parseError;
+            if (!parseProductionRealBatchSizes(argValue(i, argc, argv), productionRealBenchmark.batchSizes, parseError)) {
+                std::fprintf(stderr, "invalid production-real batch sizes: %s\n", parseError.c_str());
+                return 2;
+            }
+        }
         else if (std::strcmp(argv[i], "--case") == 0) {
             const char* v = argValue(i, argc, argv);
             mini = std::strcmp(v, "mini") == 0;
@@ -9802,12 +10227,16 @@ int main(int argc, char** argv) {
         }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--device-selection-v9|--gpu-devices-v9|--candidate-sharding-v9|--gpu-sharding-v9|--db-residency-v9|--database-residency-v9|--db-chunking-v9|--pipeline-cli|--pipeline-entry|--integration-config|--pipeline-result-merge|--result-merge-v83|--real-data-smoke|--real-smoke|--production-real-benchmark [--production-benchmark-result-only] [--production-benchmark-output PATH] [--production-benchmark-repeat N] [--production-benchmark-warmup N] [--production-run-id ID] [--production-benchmark-no-large]|--gpu-mac|--gpu-mac-trace|--validation-artifacts --validation-output DIR --validation-score-matrix PATH --validation-case-id ID --rows N --cols N [--validation-dataset NAME] [--validation-pattern NAME] [--validation-seed N] [--validation-gpu 0|1] [--validation-variant full|banded|mixed] [--validation-band-radius N] [--validation-band-diagonal-offset N] [--validation-mixed-precision] [--params A|B|C]|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--device-selection-v9|--gpu-devices-v9|--candidate-sharding-v9|--gpu-sharding-v9|--db-residency-v9|--database-residency-v9|--db-chunking-v9|--pipeline-cli|--pipeline-entry|--integration-config|--pipeline-result-merge|--result-merge-v83|--real-data-smoke|--real-smoke|--production-real-benchmark [--production-benchmark-result-only] [--production-benchmark-batch-sweep] [--production-benchmark-batch-sizes LIST] [--production-benchmark-output PATH] [--production-benchmark-repeat N] [--production-benchmark-warmup N] [--production-run-id ID] [--production-benchmark-no-large]|--gpu-mac|--gpu-mac-trace|--validation-artifacts --validation-output DIR --validation-score-matrix PATH --validation-case-id ID --rows N --cols N [--validation-dataset NAME] [--validation-pattern NAME] [--validation-seed N] [--validation-gpu 0|1] [--validation-variant full|banded|mixed] [--validation-band-radius N] [--validation-band-diagonal-offset N] [--validation-mixed-precision] [--params A|B|C]|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
             return 2;
         }
+    }
+
+    if (productionRealBenchmark.batchSweep && !productionRealCorrectnessRequested) {
+        productionRealBenchmark.emitCorrectnessRecords = false;
     }
 
     if (validationArtifactsOnly) {
