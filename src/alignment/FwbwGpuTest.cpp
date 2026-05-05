@@ -8297,6 +8297,8 @@ struct ProductionRealBenchmarkConfig {
     bool resultOnly = false;
     bool batchSweep = false;
     bool emitCorrectnessRecords = true;
+    bool candidateReplayOnly = false;
+    std::string candidateReplayPath;
     std::vector<int> batchSizes;
 };
 
@@ -8434,6 +8436,242 @@ static std::vector<ProductionRealCase> buildProductionRealCases(bool includeLarg
             repeatProteinWindow(kRibosomal, kShortQuery, 1024, 29),
             "deterministic_large_rectangular_real_sequence_derived_case_expected_gpu_too_large_until_PR3"
         });
+    }
+    return cases;
+}
+
+
+static std::string trimCopy(const std::string& value) {
+    size_t begin = 0;
+    while (begin < value.size() && std::isspace(static_cast<unsigned char>(value[begin]))) {
+        ++begin;
+    }
+    size_t end = value.size();
+    while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1]))) {
+        --end;
+    }
+    return value.substr(begin, end - begin);
+}
+
+static std::vector<std::string> splitTabLine(const std::string& line) {
+    std::vector<std::string> fields;
+    std::string field;
+    std::istringstream in(line);
+    while (std::getline(in, field, '\t')) {
+        fields.push_back(field);
+    }
+    if (!line.empty() && line[line.size() - 1] == '\t') {
+        fields.push_back(std::string());
+    }
+    return fields;
+}
+
+static int productionReplayColumnIndex(const std::vector<std::string>& header, const char* name) {
+    for (size_t i = 0; i < header.size(); ++i) {
+        if (trimCopy(header[i]) == name) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+static std::string productionReplayField(
+    const std::vector<std::string>& fields,
+    int index,
+    const std::string& fallback = std::string()
+) {
+    if (index < 0 || static_cast<size_t>(index) >= fields.size()) {
+        return fallback;
+    }
+    return trimCopy(fields[static_cast<size_t>(index)]);
+}
+
+static std::string sanitizeProductionReplayId(const std::string& value) {
+    std::string out;
+    out.reserve(value.size());
+    for (size_t i = 0; i < value.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(value[i]);
+        if (std::isalnum(c)) {
+            out.push_back(static_cast<char>(std::tolower(c)));
+        } else if (c == '_' || c == '-' || c == '.') {
+            out.push_back(static_cast<char>(c));
+        } else if (!out.empty() && out[out.size() - 1] != '_') {
+            out.push_back('_');
+        }
+    }
+    while (!out.empty() && out[out.size() - 1] == '_') {
+        out.resize(out.size() - 1);
+    }
+    if (out.empty()) {
+        out = "candidate";
+    }
+    if (out.size() > 96) {
+        out.resize(96);
+    }
+    return out;
+}
+
+static bool isLikelyProteinSequence(const std::string& seq) {
+    if (seq.empty()) {
+        return false;
+    }
+    for (size_t i = 0; i < seq.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(seq[i]);
+        if (!std::isalpha(c) && c != '*' && c != '-') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool loadProductionRealCandidateReplayCases(
+    const std::string& path,
+    std::vector<ProductionRealCase>& cases,
+    std::string& error
+) {
+    std::ifstream in(path.c_str());
+    if (!in) {
+        error = std::string("failed_to_open_candidate_replay_file:") + path;
+        return false;
+    }
+
+    std::string line;
+    std::vector<std::string> header;
+    while (std::getline(in, line)) {
+        if (line.empty() || line[0] == '#') {
+            continue;
+        }
+        header = splitTabLine(line);
+        break;
+    }
+    if (header.empty()) {
+        error = "candidate_replay_file_missing_header";
+        return false;
+    }
+
+    const int caseCol = productionReplayColumnIndex(header, "caseId");
+    const int queryIdCol = productionReplayColumnIndex(header, "queryId");
+    const int targetIdCol = productionReplayColumnIndex(header, "targetId");
+    const int querySeqCol = productionReplayColumnIndex(header, "querySeq");
+    const int targetSeqCol = productionReplayColumnIndex(header, "targetSeq");
+    const int queryStartCol = productionReplayColumnIndex(header, "queryStart");
+    const int queryEndCol = productionReplayColumnIndex(header, "queryEnd");
+    const int targetStartCol = productionReplayColumnIndex(header, "targetStart");
+    const int targetEndCol = productionReplayColumnIndex(header, "targetEnd");
+    const int rankCol = productionReplayColumnIndex(header, "rank");
+    const int evalueCol = productionReplayColumnIndex(header, "evalue");
+    const int bitsCol = productionReplayColumnIndex(header, "bits");
+    const int alnLenCol = productionReplayColumnIndex(header, "alnLen");
+    const int pidentCol = productionReplayColumnIndex(header, "pident");
+    const int sourceCol = productionReplayColumnIndex(header, "source");
+
+    if (queryIdCol < 0 || targetIdCol < 0 || querySeqCol < 0 || targetSeqCol < 0) {
+        error = "candidate_replay_header_requires_queryId_targetId_querySeq_targetSeq";
+        return false;
+    }
+
+    size_t lineNumber = 1;
+    size_t loaded = 0;
+    while (std::getline(in, line)) {
+        ++lineNumber;
+        if (line.empty() || line[0] == '#') {
+            continue;
+        }
+        const std::vector<std::string> fields = splitTabLine(line);
+        const std::string queryId = productionReplayField(fields, queryIdCol);
+        const std::string targetId = productionReplayField(fields, targetIdCol);
+        const std::string querySeq = productionReplayField(fields, querySeqCol);
+        const std::string targetSeq = productionReplayField(fields, targetSeqCol);
+        if (queryId.empty() || targetId.empty() || !isLikelyProteinSequence(querySeq) || !isLikelyProteinSequence(targetSeq)) {
+            std::ostringstream msg;
+            msg << "candidate_replay_invalid_required_field_at_line_" << lineNumber;
+            error = msg.str();
+            return false;
+        }
+
+        std::string caseId = productionReplayField(fields, caseCol);
+        if (caseId.empty()) {
+            std::ostringstream generated;
+            generated << "mmseqs_replay_" << (loaded + 1) << '_' << sanitizeProductionReplayId(queryId) << "_vs_" << sanitizeProductionReplayId(targetId);
+            caseId = generated.str();
+        }
+
+        std::ostringstream querySource;
+        querySource << "mmseqs2-candidate-replay:" << queryId;
+        const std::string qStart = productionReplayField(fields, queryStartCol);
+        const std::string qEnd = productionReplayField(fields, queryEndCol);
+        if (!qStart.empty() || !qEnd.empty()) {
+            querySource << ':' << qStart << '-' << qEnd;
+        }
+        std::ostringstream targetSource;
+        targetSource << "mmseqs2-candidate-replay:" << targetId;
+        const std::string tStart = productionReplayField(fields, targetStartCol);
+        const std::string tEnd = productionReplayField(fields, targetEndCol);
+        if (!tStart.empty() || !tEnd.empty()) {
+            targetSource << ':' << tStart << '-' << tEnd;
+        }
+
+        std::ostringstream note;
+        note << "mmseqs2_candidate_replay";
+        const std::string source = productionReplayField(fields, sourceCol);
+        if (!source.empty()) {
+            note << ";source=" << source;
+        }
+        const std::string rank = productionReplayField(fields, rankCol);
+        if (!rank.empty()) {
+            note << ";rank=" << rank;
+        }
+        const std::string evalue = productionReplayField(fields, evalueCol);
+        if (!evalue.empty()) {
+            note << ";evalue=" << evalue;
+        }
+        const std::string bits = productionReplayField(fields, bitsCol);
+        if (!bits.empty()) {
+            note << ";bits=" << bits;
+        }
+        const std::string alnLen = productionReplayField(fields, alnLenCol);
+        if (!alnLen.empty()) {
+            note << ";alnLen=" << alnLen;
+        }
+        const std::string pident = productionReplayField(fields, pidentCol);
+        if (!pident.empty()) {
+            note << ";pident=" << pident;
+        }
+        note << ";real_mmseqs2_candidate_window";
+
+        cases.push_back(ProductionRealCase{
+            caseId,
+            targetSource.str(),
+            querySource.str(),
+            targetSeq,
+            querySeq,
+            note.str()
+        });
+        ++loaded;
+    }
+
+    if (loaded == 0) {
+        error = "candidate_replay_file_has_no_cases";
+        return false;
+    }
+    return true;
+}
+
+static std::vector<ProductionRealCase> buildProductionRealBenchmarkCases(
+    const ProductionRealBenchmarkConfig& config,
+    bool& ok
+) {
+    std::vector<ProductionRealCase> cases;
+    ok = true;
+    if (!config.candidateReplayOnly) {
+        cases = buildProductionRealCases(config.includeLarge);
+    }
+    if (!config.candidateReplayPath.empty()) {
+        std::string error;
+        if (!loadProductionRealCandidateReplayCases(config.candidateReplayPath, cases, error)) {
+            std::fprintf(stderr, "production-real candidate replay load failed: %s\n", error.c_str());
+            ok = false;
+        }
     }
     return cases;
 }
@@ -9389,7 +9627,11 @@ static bool runProductionRealBatchSweepRecords(
     volatile double& sink
 ) {
     std::vector<int> batchSizes = config.batchSizes.empty() ? defaultProductionRealBatchSizes() : config.batchSizes;
-    std::vector<ProductionRealCase> cases = buildProductionRealCases(config.includeLarge);
+    bool casesOk = true;
+    std::vector<ProductionRealCase> cases = buildProductionRealBenchmarkCases(config, casesOk);
+    if (!casesOk) {
+        return false;
+    }
     const bool gpuAvailable = isFwbwGpuAvailable();
     bool ok = true;
 
@@ -9578,7 +9820,9 @@ static bool runProductionRealBenchmark(const ProductionRealBenchmarkConfig& inpu
     int resultOnlyMeasuredCount = 0;
 
     if (config.emitCorrectnessRecords) {
-        std::vector<ProductionRealCase> cases = buildProductionRealCases(config.includeLarge);
+        bool casesOk = true;
+        std::vector<ProductionRealCase> cases = buildProductionRealBenchmarkCases(config, casesOk);
+        ok = casesOk && ok;
         std::vector<ProductionRealFastest> fastest(static_cast<size_t>(FWBW_GPU_BUCKET_COUNT));
         for (int i = 0; i < FWBW_GPU_BUCKET_COUNT; ++i) {
             fastest[static_cast<size_t>(i)].bucket = fwbwGpuBucketName(static_cast<FwbwGpuBucket>(i));
@@ -10192,6 +10436,19 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--production-run-id") == 0) { productionRealBenchmark.runId = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--production-benchmark-no-large") == 0) { productionRealBenchmark.includeLarge = false; }
         else if (std::strcmp(argv[i], "--production-benchmark-include-large") == 0) { productionRealBenchmark.includeLarge = true; }
+        else if (std::strcmp(argv[i], "--production-candidate-replay") == 0 ||
+                 std::strcmp(argv[i], "--production-real-candidate-replay") == 0 ||
+                 std::strcmp(argv[i], "--production-benchmark-candidate-replay") == 0) {
+            productionRealBenchmarkOnly = true;
+            productionRealCorrectnessRequested = true;
+            productionRealBenchmark.candidateReplayPath = argValue(i, argc, argv);
+        }
+        else if (std::strcmp(argv[i], "--production-candidate-replay-only") == 0 ||
+                 std::strcmp(argv[i], "--production-real-candidate-replay-only") == 0) {
+            productionRealBenchmarkOnly = true;
+            productionRealCorrectnessRequested = true;
+            productionRealBenchmark.candidateReplayOnly = true;
+        }
         else if (std::strcmp(argv[i], "--production-benchmark-batch-sizes") == 0 ||
                  std::strcmp(argv[i], "--production-real-batch-sizes") == 0) {
             std::string parseError;
@@ -10227,7 +10484,7 @@ int main(int argc, char** argv) {
         }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--device-selection-v9|--gpu-devices-v9|--candidate-sharding-v9|--gpu-sharding-v9|--db-residency-v9|--database-residency-v9|--db-chunking-v9|--pipeline-cli|--pipeline-entry|--integration-config|--pipeline-result-merge|--result-merge-v83|--real-data-smoke|--real-smoke|--production-real-benchmark [--production-benchmark-result-only] [--production-benchmark-batch-sweep] [--production-benchmark-batch-sizes LIST] [--production-benchmark-output PATH] [--production-benchmark-repeat N] [--production-benchmark-warmup N] [--production-run-id ID] [--production-benchmark-no-large]|--gpu-mac|--gpu-mac-trace|--validation-artifacts --validation-output DIR --validation-score-matrix PATH --validation-case-id ID --rows N --cols N [--validation-dataset NAME] [--validation-pattern NAME] [--validation-seed N] [--validation-gpu 0|1] [--validation-variant full|banded|mixed] [--validation-band-radius N] [--validation-band-diagonal-offset N] [--validation-mixed-precision] [--params A|B|C]|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--device-selection-v9|--gpu-devices-v9|--candidate-sharding-v9|--gpu-sharding-v9|--db-residency-v9|--database-residency-v9|--db-chunking-v9|--pipeline-cli|--pipeline-entry|--integration-config|--pipeline-result-merge|--result-merge-v83|--real-data-smoke|--real-smoke|--production-real-benchmark [--production-benchmark-result-only] [--production-benchmark-batch-sweep] [--production-benchmark-batch-sizes LIST] [--production-benchmark-output PATH] [--production-benchmark-repeat N] [--production-benchmark-warmup N] [--production-run-id ID] [--production-benchmark-no-large] [--production-candidate-replay TSV] [--production-candidate-replay-only]|--gpu-mac|--gpu-mac-trace|--validation-artifacts --validation-output DIR --validation-score-matrix PATH --validation-case-id ID --rows N --cols N [--validation-dataset NAME] [--validation-pattern NAME] [--validation-seed N] [--validation-gpu 0|1] [--validation-variant full|banded|mixed] [--validation-band-radius N] [--validation-band-diagonal-offset N] [--validation-mixed-precision] [--params A|B|C]|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
