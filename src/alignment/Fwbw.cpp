@@ -1001,6 +1001,8 @@ struct FwbwProductionGpuStats {
     uint64_t batches = 0;
     uint64_t failedBatches = 0;
     uint64_t gpuCells = 0;
+    uint64_t gpuOutputValidated = 0;
+    uint64_t gpuOutputFallback = 0;
 };
 
 static FwbwGpuParams makeFwbwProductionGpuParams(const Parameters& par) {
@@ -1049,7 +1051,7 @@ static FwbwGpuCandidateBatchingConfig makeFwbwProductionBatchingConfig(
     return batching;
 }
 
-static bool appendAcceptedFwbwResult(
+static bool makeAcceptedFwbwResult(
     uint32_t targetKey,
     size_t queryLen,
     size_t targetLen,
@@ -1064,8 +1066,11 @@ static bool appendAcceptedFwbwResult(
     int32_t identicalAACnt,
     const std::string& cigar,
     const Parameters& par,
-    std::vector<Matcher::result_t>& localFwbwResults
+    Matcher::result_t* outputResult
 ) {
+    if (outputResult == nullptr) {
+        return false;
+    }
     (void)score1;
     const int score = static_cast<int>(score2);
     const unsigned int qStart = static_cast<unsigned int>(std::max(0, qStartPos));
@@ -1092,20 +1097,45 @@ static bool appendAcceptedFwbwResult(
         cigar
     );
     if (Alignment::checkCriteria(res, 0, par.evalThr, par.seqIdThr, par.alnLenThr, par.covMode, par.covThr)) {
-        localFwbwResults.emplace_back(res);
+        *outputResult = res;
         return true;
     }
     return false;
 }
 
-static bool runCpuFwbwProductionCandidate(
+static bool fwbwProductionResultsEquivalent(
+    const Matcher::result_t& lhs,
+    const Matcher::result_t& rhs
+) {
+    const float tolerance = 1e-6f;
+    return lhs.dbKey == rhs.dbKey &&
+           lhs.score == rhs.score &&
+           std::fabs(lhs.qcov - rhs.qcov) <= tolerance &&
+           std::fabs(lhs.dbcov - rhs.dbcov) <= tolerance &&
+           std::fabs(lhs.seqId - rhs.seqId) <= tolerance &&
+           lhs.eval == rhs.eval &&
+           lhs.alnLength == rhs.alnLength &&
+           lhs.qStartPos == rhs.qStartPos &&
+           lhs.qEndPos == rhs.qEndPos &&
+           lhs.qLen == rhs.qLen &&
+           lhs.dbStartPos == rhs.dbStartPos &&
+           lhs.dbEndPos == rhs.dbEndPos &&
+           lhs.dbLen == rhs.dbLen &&
+           lhs.queryOrfStartPos == rhs.queryOrfStartPos &&
+           lhs.queryOrfEndPos == rhs.queryOrfEndPos &&
+           lhs.dbOrfStartPos == rhs.dbOrfStartPos &&
+           lhs.dbOrfEndPos == rhs.dbOrfEndPos &&
+           lhs.backtrace == rhs.backtrace;
+}
+
+static bool computeCpuFwbwProductionCandidateResult(
     FwBwAligner& fwbwaligner,
     const FwbwProductionCandidate& candidate,
     size_t queryLen,
     const Parameters& par,
-    std::vector<Matcher::result_t>& localFwbwResults
+    Matcher::result_t* outputResult
 ) {
-    if (candidate.targetAANum.empty() || queryLen == 0 || candidate.targetLen == 0) {
+    if (candidate.targetAANum.empty() || queryLen == 0 || candidate.targetLen == 0 || outputResult == nullptr) {
         return false;
     }
     fwbwaligner.initAlignment(const_cast<unsigned char*>(candidate.targetAANum.data()), candidate.targetLen, queryLen);
@@ -1117,7 +1147,7 @@ static bool runCpuFwbwProductionCandidate(
     }
 
     const FwBwAligner::s_align fwbwAlignment = fwbwaligner.getFwbwAlnResult();
-    return appendAcceptedFwbwResult(
+    return makeAcceptedFwbwResult(
         candidate.targetKey,
         queryLen,
         candidate.targetLen,
@@ -1132,8 +1162,23 @@ static bool runCpuFwbwProductionCandidate(
         fwbwAlignment.identicalAACnt,
         fwbwAlignment.cigar,
         par,
-        localFwbwResults
+        outputResult
     );
+}
+
+static bool runCpuFwbwProductionCandidate(
+    FwBwAligner& fwbwaligner,
+    const FwbwProductionCandidate& candidate,
+    size_t queryLen,
+    const Parameters& par,
+    std::vector<Matcher::result_t>& localFwbwResults
+) {
+    Matcher::result_t res;
+    if (!computeCpuFwbwProductionCandidateResult(fwbwaligner, candidate, queryLen, par, &res)) {
+        return false;
+    }
+    localFwbwResults.emplace_back(res);
+    return true;
 }
 
 static int normalizeFwbwAaIndex(unsigned char aa, const SubstitutionMatrix& subMat) {
@@ -1173,15 +1218,18 @@ static bool appendFwbwProductionGpuScores(
     return true;
 }
 
-static bool appendGpuMacFwbwResult(
+static bool makeGpuMacFwbwResult(
     const FwbwProductionCandidate& candidate,
     const unsigned char* queryAANum,
     size_t queryLen,
     const float* posterior,
     uint64_t posteriorStride,
     const Parameters& par,
-    std::vector<Matcher::result_t>& localFwbwResults
+    Matcher::result_t* outputResult
 ) {
+    if (outputResult == nullptr) {
+        return false;
+    }
     FwbwMacInput input;
     input.posterior = posterior;
     input.rows = static_cast<int32_t>(candidate.targetLen);
@@ -1197,7 +1245,7 @@ static bool appendGpuMacFwbwResult(
     if (macStatus != FwbwMacStatus::Ok) {
         return false;
     }
-    return appendAcceptedFwbwResult(
+    return makeAcceptedFwbwResult(
         candidate.targetKey,
         queryLen,
         candidate.targetLen,
@@ -1212,7 +1260,7 @@ static bool appendGpuMacFwbwResult(
         mac.identicalAACnt,
         mac.cigar,
         par,
-        localFwbwResults
+        outputResult
     );
 }
 
@@ -1300,16 +1348,51 @@ static bool runFwbwProductionGpuBatch(
         const FwbwProductionCandidate& candidate = candidates[static_cast<size_t>(candidateIndices[i])];
         const FwbwGpuStatus pairStatus = static_cast<FwbwGpuStatus>(gpuResults[i].status);
         if (pairStatus == FwbwGpuStatus::Ok) {
-            const bool macOk = appendGpuMacFwbwResult(
+            Matcher::result_t gpuResult;
+            const bool macOk = makeGpuMacFwbwResult(
                 candidate,
                 queryAANum,
                 queryLen,
                 posterior.data() + static_cast<size_t>(pairs[i].probOffset),
                 static_cast<uint64_t>(queryLen),
                 par,
-                localFwbwResults
+                &gpuResult
             );
             if (macOk) {
+                // PR4-B correctness bridge: GPU posterior/MAC can be numerically
+                // tie-sensitive for a small number of production candidates. Until
+                // compact GPU result/MAC output is qualified, validate opt-in GPU
+                // production output against the authoritative CPU path. With CPU
+                // fallback enabled, use the CPU compact result on any drift. With
+                // fallback disabled, fail the batch instead of emitting drifted GPU
+                // production output.
+                Matcher::result_t cpuResult;
+                const bool cpuOk = computeCpuFwbwProductionCandidateResult(
+                    fwbwaligner,
+                    candidate,
+                    queryLen,
+                    par,
+                    &cpuResult
+                );
+                stats.gpuOutputValidated++;
+                if (!cpuOk) {
+                    if (gpuConfig.fallback == 0) {
+                        return false;
+                    }
+                    stats.gpuOutputFallback++;
+                    stats.cpuFallbackCandidates++;
+                    continue;
+                }
+                if (!fwbwProductionResultsEquivalent(gpuResult, cpuResult)) {
+                    if (gpuConfig.fallback == 0) {
+                        return false;
+                    }
+                    localFwbwResults.emplace_back(cpuResult);
+                    stats.gpuOutputFallback++;
+                    stats.cpuFallbackCandidates++;
+                    continue;
+                }
+                localFwbwResults.emplace_back(gpuResult);
                 continue;
             }
         }
@@ -1525,6 +1608,8 @@ int fwbw(int argc, const char **argv, const Command &command) {
         uint64_t iterationGpuBatches = 0;
         uint64_t iterationGpuFailedBatches = 0;
         uint64_t iterationGpuCells = 0;
+        uint64_t iterationGpuOutputValidated = 0;
+        uint64_t iterationGpuOutputFallback = 0;
 
 #pragma omp parallel
         {
@@ -1609,6 +1694,10 @@ int fwbw(int argc, const char **argv, const Command &command) {
                     iterationGpuFailedBatches += queryGpuStats.failedBatches;
 #pragma omp atomic update
                     iterationGpuCells += queryGpuStats.gpuCells;
+#pragma omp atomic update
+                    iterationGpuOutputValidated += queryGpuStats.gpuOutputValidated;
+#pragma omp atomic update
+                    iterationGpuOutputFallback += queryGpuStats.gpuOutputFallback;
 
                     if (!gpuOk) {
 #pragma omp critical
@@ -1682,6 +1771,8 @@ int fwbw(int argc, const char **argv, const Command &command) {
                                << " gpuBatches=" << iterationGpuBatches
                                << " failedGpuBatches=" << iterationGpuFailedBatches
                                << " gpuCells=" << iterationGpuCells
+                               << " gpuOutputValidated=" << iterationGpuOutputValidated
+                               << " gpuOutputFallback=" << iterationGpuOutputFallback
                                << " resultPath=compact-fields-after-gpu-fwbw-cpu-mac\n";
         }
         alnRes.remapData();
