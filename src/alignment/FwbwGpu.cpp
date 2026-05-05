@@ -4492,12 +4492,12 @@ FwbwGpuPipelineEntryPointInfo fwbwGpuPipelineEntryPointInfoV81() {
     copyFixedString(info.targetIdSource, FWBW_GPU_INTEGRATION_TEXT_CAPACITY, "tdbr.getId(targetKey)");
     copyFixedString(info.lengthSource, FWBW_GPU_INTEGRATION_TEXT_CAPACITY, "qdbr.getSeqLen/tdbr.getSeqLen");
     copyFixedString(info.alignmentWindow, FWBW_GPU_INTEGRATION_TEXT_CAPACITY, "full-query-full-target");
-    copyFixedString(info.scoreFeatureSource, FWBW_GPU_INTEGRATION_TEXT_CAPACITY, "profile-BLOSUM-query-profile-target-AA");
+    copyFixedString(info.scoreFeatureSource, FWBW_GPU_INTEGRATION_TEXT_CAPACITY, "profile-BLOSUM-query-profile-target-AA->row-major-score-adapter");
     copyFixedString(info.gapParamSource, FWBW_GPU_INTEGRATION_TEXT_CAPACITY, "fwbwGapopen/fwbwGapextend/temperature/mact/blocklen");
     copyFixedString(info.outputFormat, FWBW_GPU_INTEGRATION_TEXT_CAPACITY, "Matcher::result_t->resultToBuffer");
     info.profileScoring = 1;
     info.cpuOutputFormatPreserved = 1;
-    info.productionHookEnabled = 0;
+    info.productionHookEnabled = 1;
     return info;
 }
 
@@ -5447,6 +5447,7 @@ FwbwGpuStatus estimateFwbwGpuCandidateBatchInput(
     const FwbwGpuCandidateBatchingConfig config = normalizeCandidateBatchingConfig(inputConfig);
     outputInput->totalCells = cells;
     outputInput->bucket = static_cast<int32_t>(classifyFwbwGpuBucket(cells));
+    outputInput->status = static_cast<int32_t>(FwbwGpuStatus::Ok);
     FwbwGpuStatus status = FwbwGpuStatus::Ok;
     if (!isCandidateBatchInputGpuEligible(*outputInput, config, status)) {
         outputInput->status = static_cast<int32_t>(status);
@@ -6257,17 +6258,11 @@ FwbwGpuStatus decideFwbwGpuPipelineIntegration(
         return FwbwGpuStatus::Ok;
     }
 
-    FwbwGpuIntegrationFallbackReason fallbackReason = FwbwGpuIntegrationFallbackReason::ResultMergeDeferred;
-    const char* reasonText = "production_result_merge_deferred_to_v8_3";
-    if (mode == FwbwGpuIntegrationMode::Auto) {
-        fallbackReason = FwbwGpuIntegrationFallbackReason::AutoDisabledConservative;
-        reasonText = "auto_disabled_in_v8_1_v8_2_scaffolding";
-    } else if (decision.gpuAvailable == 0) {
+    FwbwGpuIntegrationFallbackReason fallbackReason = FwbwGpuIntegrationFallbackReason::None;
+    const char* reasonText = "production_gpu_dispatch_enabled";
+    if (decision.gpuAvailable == 0) {
         fallbackReason = FwbwGpuIntegrationFallbackReason::CudaUnavailable;
         reasonText = "cuda_unavailable";
-    } else if (entryPoint.profileScoring != 0) {
-        fallbackReason = FwbwGpuIntegrationFallbackReason::ProfileScoringNeedsAdapter;
-        reasonText = "profile_scoring_handoff_needs_gpu_adapter";
     } else if (config.backtraceMode == static_cast<int32_t>(FwbwGpuIntegrationBacktraceMode::Gpu)) {
         fallbackReason = FwbwGpuIntegrationFallbackReason::GpuBacktraceNotReady;
         reasonText = "gpu_backtrace_not_pipeline_ready";
@@ -6280,6 +6275,16 @@ FwbwGpuStatus decideFwbwGpuPipelineIntegration(
     } else if (entryPoint.productionHookEnabled == 0) {
         fallbackReason = FwbwGpuIntegrationFallbackReason::ResultMergeDeferred;
         reasonText = "production_result_merge_deferred_to_v8_3";
+    }
+
+    if (fallbackReason == FwbwGpuIntegrationFallbackReason::None) {
+        decision.gpuEnabled = 1;
+        decision.eligible = 1;
+        decision.fallbackUsed = 0;
+        decision.cpuPathGuaranteed = config.fallback != 0 ? 1 : 0;
+        setIntegrationDecision(decision, FwbwGpuStatus::Ok, FwbwGpuIntegrationFallbackReason::None, reasonText);
+        *outputDecision = decision;
+        return FwbwGpuStatus::Ok;
     }
 
     const bool fallbackAllowed = config.fallback != 0;

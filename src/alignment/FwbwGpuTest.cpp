@@ -6699,21 +6699,32 @@ static bool runPipelineIntegrationConfigTests() {
         "auto", "auto", "cpu", 0, 0, "fp32", 0, 1, &config
     );
     ok = (status == FwbwGpuStatus::Ok) && ok;
+    const FwbwGpuIntegrationFallbackReason autoReason = isFwbwGpuAvailable()
+        ? FwbwGpuIntegrationFallbackReason::None
+        : FwbwGpuIntegrationFallbackReason::CudaUnavailable;
     ok = printPipelineIntegrationDecision(
-        "auto-disabled",
+        "auto-selector",
         config,
         8192,
         FwbwGpuStatus::Ok,
         1,
-        FwbwGpuIntegrationFallbackReason::AutoDisabledConservative
+        autoReason
     ) && ok;
 
     status = configureFwbwGpuIntegrationFromCli(
         "1", "dense", "cpu", 2048, 4096, "fp32", 1, 1, &config
     );
     ok = (status == FwbwGpuStatus::Ok) && ok;
-    const FwbwGpuIntegrationFallbackReason onReason = isFwbwGpuAvailable()
-        ? FwbwGpuIntegrationFallbackReason::ProfileScoringNeedsAdapter
+    const bool cudaAvailable = isFwbwGpuAvailable();
+    const FwbwGpuIntegrationFallbackReason onReason = cudaAvailable
+        ? FwbwGpuIntegrationFallbackReason::None
+        : FwbwGpuIntegrationFallbackReason::CudaUnavailable;
+    const FwbwGpuStatus onNoFallbackStatus = cudaAvailable
+        ? FwbwGpuStatus::Ok
+        : FwbwGpuStatus::UnsupportedMode;
+    const int onNoFallbackCpuPath = 0;
+    const FwbwGpuIntegrationFallbackReason unsupportedBacktraceReason = cudaAvailable
+        ? FwbwGpuIntegrationFallbackReason::GpuBacktraceNotReady
         : FwbwGpuIntegrationFallbackReason::CudaUnavailable;
     ok = printPipelineIntegrationDecision(
         "on-fallback",
@@ -6732,9 +6743,22 @@ static bool runPipelineIntegrationConfigTests() {
         "on-no-fallback",
         config,
         1024,
-        FwbwGpuStatus::UnsupportedMode,
-        0,
+        onNoFallbackStatus,
+        onNoFallbackCpuPath,
         onReason
+    ) && ok;
+
+    status = configureFwbwGpuIntegrationFromCli(
+        "1", "dense", "gpu", 2048, 4096, "fp32", 0, 1, &config
+    );
+    ok = (status == FwbwGpuStatus::Ok) && ok;
+    ok = printPipelineIntegrationDecision(
+        "gpu-backtrace-fallback",
+        config,
+        1024,
+        FwbwGpuStatus::Ok,
+        1,
+        unsupportedBacktraceReason
     ) && ok;
 
     status = configureFwbwGpuIntegrationFromCli(
