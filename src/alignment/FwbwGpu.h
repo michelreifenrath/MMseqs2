@@ -541,6 +541,78 @@ struct FwbwGpuCandidateShardMergeStats {
     int32_t defaultUnchanged;
 };
 
+// PR4-B CPU-build-safe mixed candidate batching planner. This prepares
+// deterministic batch metadata for later pipeline replay and conservative
+// CPU/GPU selection only: no production dispatch, default CPU behavior,
+// sorting, top-k, e-value, bitscore, LoLscore, or result merge is changed.
+static const int32_t FWBW_GPU_CANDIDATE_BATCH_NOTE_CAPACITY = 224;
+
+struct FwbwGpuCandidateBatchingConfig {
+    uint64_t maxCellsPerPair;
+    uint64_t maxCellsPerBatch;
+    int32_t maxRowsPerPair;
+    int32_t maxColsPerPair;
+    int32_t minPairsForGpu;
+    int32_t allowTinySingletonGpu;
+    int32_t preserveOriginalOrder;
+};
+
+struct FwbwGpuCandidateBatchInput {
+    int32_t candidateId;
+    int32_t originalIndex;
+    int32_t rowLen;
+    int32_t colLen;
+    uint64_t totalCells;
+    int32_t bucket;                    // FwbwGpuBucket as int32_t.
+    int32_t status;                    // FwbwGpuStatus as int32_t.
+};
+
+struct FwbwGpuCandidateBatchAssignment {
+    int32_t candidateId;
+    int32_t originalIndex;
+    int32_t inputIndex;
+    int32_t batchIndex;                // -1 for CPU fallback/not assigned.
+    int32_t batchCandidateIndex;       // Batch-local slot, -1 for CPU fallback.
+    int32_t resultGatherIndex;         // Original-order slot for later merge.
+    int32_t bucket;                    // FwbwGpuBucket as int32_t.
+    int32_t status;                    // FwbwGpuStatus as int32_t.
+    int32_t fallbackReason;            // FwbwGpuStatus as int32_t for CPU fallback reason.
+    uint64_t totalCells;
+};
+
+struct FwbwGpuCandidateBatchInfo {
+    int32_t batchIndex;
+    int32_t candidateCount;
+    int32_t dominantBucket;            // FwbwGpuBucket as int32_t.
+    int32_t firstOriginalIndex;
+    int32_t lastOriginalIndex;
+    int32_t bucketCounts[FWBW_GPU_BUCKET_COUNT];
+    uint64_t totalCells;
+    uint64_t minCandidateCells;
+    uint64_t maxCandidateCells;
+};
+
+struct FwbwGpuCandidateBatchPlan {
+    int32_t status;                    // FwbwGpuStatus as int32_t.
+    int32_t candidateCount;
+    int32_t eligibleCandidates;
+    int32_t fallbackCandidates;
+    int32_t invalidCandidates;
+    int32_t tooLargeCandidates;
+    int32_t underfilledCpuCandidates;
+    int32_t batchCount;
+    int32_t deterministic;
+    int32_t mergeOrderPreserved;
+    int32_t defaultUnchanged;
+    int32_t productionDispatchUnchanged;
+    uint64_t totalCells;
+    uint64_t assignedCells;
+    uint64_t fallbackCells;
+    uint64_t minBatchCells;
+    uint64_t maxBatchCells;
+    char notes[FWBW_GPU_CANDIDATE_BATCH_NOTE_CAPACITY];
+};
+
 // V9.3 CPU-build-safe database residency/chunking planner. These PODs model
 // how structure/feature database payloads could be kept resident per selected
 // GPU, and how oversized databases would be split into deterministic chunks.
@@ -1722,6 +1794,28 @@ FwbwGpuStatus buildFwbwGpuCandidateShardMergeMetadata(
     FwbwGpuCandidateShardMergeEntry* outputEntries,
     int32_t outputCapacity,
     FwbwGpuCandidateShardMergeStats* outputStats
+);
+
+FwbwGpuCandidateBatchingConfig defaultFwbwGpuCandidateBatchingConfig();
+
+FwbwGpuStatus estimateFwbwGpuCandidateBatchInput(
+    int32_t candidateId,
+    int32_t originalIndex,
+    int32_t rowLen,
+    int32_t colLen,
+    const FwbwGpuCandidateBatchingConfig& config,
+    FwbwGpuCandidateBatchInput* outputInput
+);
+
+FwbwGpuStatus planFwbwGpuCandidateBatches(
+    const FwbwGpuCandidateBatchInput* candidates,
+    int32_t candidateCount,
+    const FwbwGpuCandidateBatchingConfig& config,
+    FwbwGpuCandidateBatchAssignment* outputAssignments,
+    int32_t outputAssignmentCapacity,
+    FwbwGpuCandidateBatchInfo* outputBatches,
+    int32_t outputBatchCapacity,
+    FwbwGpuCandidateBatchPlan* outputPlan
 );
 
 FwbwGpuDbResidencyConfig defaultFwbwGpuDbResidencyConfig();

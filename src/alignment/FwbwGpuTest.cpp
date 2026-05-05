@@ -7555,6 +7555,223 @@ static bool runCandidateShardingTests() {
     return ok;
 }
 
+static FwbwGpuCandidateBatchInput makeBatchCandidate(
+    const FwbwGpuCandidateBatchingConfig& config,
+    int32_t candidateId,
+    int32_t originalIndex,
+    int32_t rowLen,
+    int32_t colLen
+) {
+    FwbwGpuCandidateBatchInput input;
+    const FwbwGpuStatus status = estimateFwbwGpuCandidateBatchInput(
+        candidateId,
+        originalIndex,
+        rowLen,
+        colLen,
+        config,
+        &input
+    );
+    input.status = static_cast<int32_t>(status);
+    return input;
+}
+
+static bool runBatchPlan(
+    const std::vector<FwbwGpuCandidateBatchInput>& candidates,
+    const FwbwGpuCandidateBatchingConfig& config,
+    int32_t batchCapacity,
+    std::vector<FwbwGpuCandidateBatchAssignment>& assignments,
+    std::vector<FwbwGpuCandidateBatchInfo>& batches,
+    FwbwGpuCandidateBatchPlan& plan,
+    FwbwGpuStatus expectedStatus
+) {
+    assignments.assign(candidates.size(), FwbwGpuCandidateBatchAssignment());
+    batches.assign(static_cast<size_t>(std::max(0, batchCapacity)), FwbwGpuCandidateBatchInfo());
+    const FwbwGpuStatus status = planFwbwGpuCandidateBatches(
+        candidates.data(),
+        static_cast<int32_t>(candidates.size()),
+        config,
+        assignments.data(),
+        static_cast<int32_t>(assignments.size()),
+        batches.empty() ? nullptr : batches.data(),
+        batchCapacity,
+        &plan
+    );
+    return status == expectedStatus && static_cast<FwbwGpuStatus>(plan.status) == expectedStatus;
+}
+
+static bool sameBatchAssignments(
+    const std::vector<FwbwGpuCandidateBatchAssignment>& first,
+    const std::vector<FwbwGpuCandidateBatchAssignment>& second
+) {
+    if (first.size() != second.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < first.size(); ++i) {
+        if (first[i].candidateId != second[i].candidateId ||
+            first[i].originalIndex != second[i].originalIndex ||
+            first[i].batchIndex != second[i].batchIndex ||
+            first[i].batchCandidateIndex != second[i].batchCandidateIndex ||
+            first[i].resultGatherIndex != second[i].resultGatherIndex ||
+            first[i].status != second[i].status) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool runCandidateBatchingTests() {
+    bool ok = true;
+
+    {
+        FwbwGpuCandidateBatchingConfig config = defaultFwbwGpuCandidateBatchingConfig();
+        config.maxCellsPerPair = 12000;
+        config.maxCellsPerBatch = 12000;
+        config.minPairsForGpu = 2;
+        std::vector<FwbwGpuCandidateBatchInput> candidates;
+        candidates.push_back(makeBatchCandidate(config, 700, 0, 60, 100));
+        candidates.push_back(makeBatchCandidate(config, 701, 1, 30, 100));
+        candidates.push_back(makeBatchCandidate(config, 702, 2, 30, 100));
+        candidates.push_back(makeBatchCandidate(config, 703, 3, 40, 100));
+        candidates.push_back(makeBatchCandidate(config, 704, 4, 40, 100));
+        std::vector<FwbwGpuCandidateBatchAssignment> assignments;
+        std::vector<FwbwGpuCandidateBatchInfo> batches;
+        FwbwGpuCandidateBatchPlan plan;
+        bool pass = runBatchPlan(candidates, config, 4, assignments, batches, plan, FwbwGpuStatus::Ok);
+        pass = pass &&
+               plan.batchCount == 2 &&
+               plan.eligibleCandidates == 5 &&
+               plan.fallbackCandidates == 0 &&
+               batches[0].candidateCount == 3 &&
+               batches[0].totalCells == 12000ULL &&
+               batches[1].candidateCount == 2 &&
+               batches[1].totalCells == 8000ULL;
+        std::printf(
+            "candidate-batching-pr4b phase=PR4-B case=mixed-cap-split batches=%d eligible=%d fallback=%d batchCells=%llu,%llu %s\n",
+            plan.batchCount,
+            plan.eligibleCandidates,
+            plan.fallbackCandidates,
+            batches.empty() ? 0ULL : static_cast<unsigned long long>(batches[0].totalCells),
+            batches.size() < 2 ? 0ULL : static_cast<unsigned long long>(batches[1].totalCells),
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
+        FwbwGpuCandidateBatchingConfig config = defaultFwbwGpuCandidateBatchingConfig();
+        config.maxCellsPerPair = 9000;
+        config.maxCellsPerBatch = 9000;
+        config.minPairsForGpu = 2;
+        std::vector<FwbwGpuCandidateBatchInput> candidates;
+        candidates.push_back(makeBatchCandidate(config, 710, 0, 40, 100));
+        candidates.push_back(makeBatchCandidate(config, 711, 1, 40, 100));
+        candidates.push_back(makeBatchCandidate(config, 712, 2, 40, 100));
+        candidates.push_back(makeBatchCandidate(config, 713, 3, 40, 100));
+        std::vector<FwbwGpuCandidateBatchAssignment> assignmentsA;
+        std::vector<FwbwGpuCandidateBatchInfo> batchesA;
+        FwbwGpuCandidateBatchPlan planA;
+        std::vector<FwbwGpuCandidateBatchAssignment> assignmentsB;
+        std::vector<FwbwGpuCandidateBatchInfo> batchesB;
+        FwbwGpuCandidateBatchPlan planB;
+        bool pass = runBatchPlan(candidates, config, 4, assignmentsA, batchesA, planA, FwbwGpuStatus::Ok);
+        pass = runBatchPlan(candidates, config, 4, assignmentsB, batchesB, planB, FwbwGpuStatus::Ok) && pass;
+        pass = pass && sameBatchAssignments(assignmentsA, assignmentsB);
+        pass = pass &&
+               planA.batchCount == 2 &&
+               assignmentsA[0].batchIndex == 0 && assignmentsA[1].batchIndex == 0 &&
+               assignmentsA[2].batchIndex == 1 && assignmentsA[3].batchIndex == 1 &&
+               assignmentsA[0].resultGatherIndex == 0 && assignmentsA[3].resultGatherIndex == 3;
+        std::printf(
+            "candidate-batching-pr4b phase=PR4-B case=deterministic-mixed repeatStable=%d batches=%d gather=%d,%d,%d,%d %s\n",
+            sameBatchAssignments(assignmentsA, assignmentsB) ? 1 : 0,
+            planA.batchCount,
+            assignmentsA[0].resultGatherIndex,
+            assignmentsA[1].resultGatherIndex,
+            assignmentsA[2].resultGatherIndex,
+            assignmentsA[3].resultGatherIndex,
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
+        FwbwGpuCandidateBatchingConfig config = defaultFwbwGpuCandidateBatchingConfig();
+        config.maxCellsPerPair = 10000;
+        config.maxCellsPerBatch = 30000;
+        config.minPairsForGpu = 2;
+        std::vector<FwbwGpuCandidateBatchInput> candidates;
+        candidates.push_back(makeBatchCandidate(config, 720, 0, 40, 100));
+        candidates.push_back(makeBatchCandidate(config, 721, 1, 200, 200));
+        candidates.push_back(makeBatchCandidate(config, 722, 2, 40, 100));
+        std::vector<FwbwGpuCandidateBatchAssignment> assignments;
+        std::vector<FwbwGpuCandidateBatchInfo> batches;
+        FwbwGpuCandidateBatchPlan plan;
+        bool pass = runBatchPlan(candidates, config, 3, assignments, batches, plan, FwbwGpuStatus::Ok);
+        pass = pass &&
+               plan.batchCount == 1 &&
+               plan.tooLargeCandidates == 1 &&
+               plan.fallbackCandidates == 1 &&
+               assignments[1].status == static_cast<int32_t>(FwbwGpuStatus::TooLargeForGpu) &&
+               assignments[0].batchIndex == 0 && assignments[2].batchIndex == 0;
+        std::printf(
+            "candidate-batching-pr4b phase=PR4-B case=too-large-middle batches=%d fallback=%d tooLarge=%d status=%d(%s) %s\n",
+            plan.batchCount,
+            plan.fallbackCandidates,
+            plan.tooLargeCandidates,
+            assignments[1].status,
+            tokenString(fwbwGpuStatusMessage(static_cast<FwbwGpuStatus>(assignments[1].status))).c_str(),
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
+        FwbwGpuCandidateBatchingConfig config = defaultFwbwGpuCandidateBatchingConfig();
+        config.minPairsForGpu = 2;
+        std::vector<FwbwGpuCandidateBatchInput> candidates;
+        candidates.push_back(makeBatchCandidate(config, 730, 0, 40, 100));
+        std::vector<FwbwGpuCandidateBatchAssignment> assignments;
+        std::vector<FwbwGpuCandidateBatchInfo> batches;
+        FwbwGpuCandidateBatchPlan plan;
+        bool pass = runBatchPlan(candidates, config, 1, assignments, batches, plan, FwbwGpuStatus::Ok);
+        pass = pass &&
+               plan.batchCount == 0 &&
+               plan.underfilledCpuCandidates == 1 &&
+               assignments[0].batchIndex == -1 &&
+               assignments[0].status == static_cast<int32_t>(FwbwGpuStatus::UnsupportedMode);
+        std::printf(
+            "candidate-batching-pr4b phase=PR4-B case=underfilled-singleton batches=%d underfilled=%d status=%d(%s) %s\n",
+            plan.batchCount,
+            plan.underfilledCpuCandidates,
+            assignments[0].status,
+            tokenString(fwbwGpuStatusMessage(static_cast<FwbwGpuStatus>(assignments[0].status))).c_str(),
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
+        FwbwGpuCandidateBatchingConfig config = defaultFwbwGpuCandidateBatchingConfig();
+        std::vector<FwbwGpuCandidateBatchInput> candidates;
+        candidates.push_back(makeBatchCandidate(config, 740, 0, 40, 100));
+        candidates.push_back(makeBatchCandidate(config, 741, 1, 40, 100));
+        std::vector<FwbwGpuCandidateBatchAssignment> assignments;
+        std::vector<FwbwGpuCandidateBatchInfo> batches;
+        FwbwGpuCandidateBatchPlan plan;
+        bool pass = runBatchPlan(candidates, config, 0, assignments, batches, plan, FwbwGpuStatus::BufferTooSmall);
+        std::printf(
+            "candidate-batching-pr4b phase=PR4-B case=capacity-too-small status=%d(%s) %s\n",
+            plan.status,
+            tokenString(fwbwGpuStatusMessage(static_cast<FwbwGpuStatus>(plan.status))).c_str(),
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    std::printf("candidate-batching-pr4b tests %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static FwbwGpuDbResidencyDevice makeSimulatedDbResidencyDevice(
     int32_t deviceId,
     uint64_t memoryBudgetBytes
@@ -10635,6 +10852,7 @@ int main(int argc, char** argv) {
     bool architectureOnly = false;
     bool deviceSelectionOnly = false;
     bool candidateShardingOnly = false;
+    bool candidateBatchingOnly = false;
     bool dbResidencyOnly = false;
     bool pipelineIntegrationOnly = false;
     bool resultMergeOnly = false;
@@ -10692,6 +10910,9 @@ int main(int argc, char** argv) {
                  std::strcmp(argv[i], "--gpu-sharding-v9") == 0 ||
                  std::strcmp(argv[i], "--candidate-sharding-v92") == 0 ||
                  std::strcmp(argv[i], "--gpu-sharding-v92") == 0) { candidateShardingOnly = true; }
+        else if (std::strcmp(argv[i], "--candidate-batching-pr4b") == 0 ||
+                 std::strcmp(argv[i], "--pipeline-batching-pr4b") == 0 ||
+                 std::strcmp(argv[i], "--mixed-candidate-batching") == 0) { candidateBatchingOnly = true; }
         else if (std::strcmp(argv[i], "--db-residency-v9") == 0 ||
                  std::strcmp(argv[i], "--database-residency-v9") == 0 ||
                  std::strcmp(argv[i], "--db-chunking-v9") == 0 ||
@@ -10889,7 +11110,7 @@ int main(int argc, char** argv) {
         }
         else if (std::strcmp(argv[i], "--dump") == 0) { dump = argValue(i, argc, argv); }
         else if (std::strcmp(argv[i], "--help") == 0) {
-            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--device-selection-v9|--gpu-devices-v9|--candidate-sharding-v9|--gpu-sharding-v9|--db-residency-v9|--database-residency-v9|--db-chunking-v9|--pipeline-cli|--pipeline-entry|--integration-config|--pipeline-result-merge|--result-merge-v83|--real-data-smoke|--real-smoke|--production-real-benchmark [--production-benchmark-result-only] [--production-benchmark-batch-sweep] [--production-benchmark-batch-accepted] [--production-benchmark-batch-sizes LIST] [--production-benchmark-output PATH] [--production-benchmark-repeat N] [--production-benchmark-warmup N] [--production-run-id ID] [--production-benchmark-no-large] [--production-candidate-replay TSV] [--production-candidate-replay-only]|--gpu-mac|--gpu-mac-trace|--validation-artifacts --validation-output DIR --validation-score-matrix PATH --validation-case-id ID --rows N --cols N [--validation-dataset NAME] [--validation-pattern NAME] [--validation-seed N] [--validation-gpu 0|1] [--validation-variant full|banded|mixed] [--validation-band-radius N] [--validation-band-diagonal-offset N] [--validation-mixed-precision] [--params A|B|C]|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
+            std::printf("usage: %s [--all|--api-negative|--batch|--modes|--mac-reference|--trace-pack|--trace-pack-kernel|--trace-pack-cuda|--structure-score|--structure-on-the-fly|--memory-plan|--checkpoint-plan|--half-storage|--fp16-storage|--sparse-posterior|--diagonal-band|--banding|--anchor-multiband|--anchor-bands|--adaptive-band|--adaptive-banding|--async-streams|--streaming|--cuda-graphs|--graphs [--graph-repeat N]|--arch-optimization|--arch-info|--architecture|--device-selection-v9|--gpu-devices-v9|--candidate-sharding-v9|--gpu-sharding-v9|--candidate-batching-pr4b|--db-residency-v9|--database-residency-v9|--db-chunking-v9|--pipeline-cli|--pipeline-entry|--integration-config|--pipeline-result-merge|--result-merge-v83|--real-data-smoke|--real-smoke|--production-real-benchmark [--production-benchmark-result-only] [--production-benchmark-batch-sweep] [--production-benchmark-batch-accepted] [--production-benchmark-batch-sizes LIST] [--production-benchmark-output PATH] [--production-benchmark-repeat N] [--production-benchmark-warmup N] [--production-run-id ID] [--production-benchmark-no-large] [--production-candidate-replay TSV] [--production-candidate-replay-only]|--gpu-mac|--gpu-mac-trace|--validation-artifacts --validation-output DIR --validation-score-matrix PATH --validation-case-id ID --rows N --cols N [--validation-dataset NAME] [--validation-pattern NAME] [--validation-seed N] [--validation-gpu 0|1] [--validation-variant full|banded|mixed] [--validation-band-radius N] [--validation-band-diagonal-offset N] [--validation-mixed-precision] [--params A|B|C]|--benchmark --benchmark-repeat N|--benchmark-v7 [--benchmark-json|--benchmark-tsv] [--benchmark-warmup N] [--benchmark-repeat N] [--benchmark-pairs N] [--benchmark-bucket tiny|small|medium] [--benchmark-mode full|banded] [--benchmark-layout dense|checkpointed] [--benchmark-backtrace 0|1] [--benchmark-output PATH]|--case mini|--rows N --cols N --scores KIND --params A|B|C --seed N --dump PREFIX]\n", argv[0]);
             return 0;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
@@ -10983,6 +11204,14 @@ int main(int argc, char** argv) {
     if (all || candidateShardingOnly) {
         ok = runCandidateShardingTests() && ok;
         if (candidateShardingOnly) {
+            return ok ? 0 : 1;
+        }
+    }
+
+    if (all || candidateBatchingOnly) {
+        ok = runCandidateBatchingTests() && ok;
+        if (candidateBatchingOnly) {
+            std::printf("overall %s\n", ok ? "PASS" : "FAIL");
             return ok ? 0 : 1;
         }
     }

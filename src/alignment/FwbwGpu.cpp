@@ -3383,6 +3383,111 @@ FwbwGpuStatus copySelectedStructureRangeFromDevice(
 }
 #endif
 
+void clearCandidateBatchInput(FwbwGpuCandidateBatchInput& input, FwbwGpuStatus status) {
+    std::memset(&input, 0, sizeof(input));
+    input.candidateId = -1;
+    input.originalIndex = -1;
+    input.bucket = static_cast<int32_t>(FwbwGpuBucket::Huge);
+    input.totalCells = FWBW_GPU_UNKNOWN_CELL_COUNT;
+    input.status = static_cast<int32_t>(status);
+}
+
+void clearCandidateBatchAssignment(FwbwGpuCandidateBatchAssignment& assignment, FwbwGpuStatus status) {
+    std::memset(&assignment, 0, sizeof(assignment));
+    assignment.candidateId = -1;
+    assignment.originalIndex = -1;
+    assignment.inputIndex = -1;
+    assignment.batchIndex = -1;
+    assignment.batchCandidateIndex = -1;
+    assignment.resultGatherIndex = -1;
+    assignment.bucket = static_cast<int32_t>(FwbwGpuBucket::Huge);
+    assignment.status = static_cast<int32_t>(status);
+    assignment.fallbackReason = static_cast<int32_t>(status);
+    assignment.totalCells = FWBW_GPU_UNKNOWN_CELL_COUNT;
+}
+
+void clearCandidateBatchInfo(FwbwGpuCandidateBatchInfo& batch, int32_t batchIndex) {
+    std::memset(&batch, 0, sizeof(batch));
+    batch.batchIndex = batchIndex;
+    batch.dominantBucket = static_cast<int32_t>(FwbwGpuBucket::Huge);
+    batch.firstOriginalIndex = -1;
+    batch.lastOriginalIndex = -1;
+    batch.minCandidateCells = FWBW_GPU_UNKNOWN_CELL_COUNT;
+}
+
+void clearCandidateBatchPlan(FwbwGpuCandidateBatchPlan& plan, FwbwGpuStatus status) {
+    std::memset(&plan, 0, sizeof(plan));
+    plan.status = static_cast<int32_t>(status);
+    plan.deterministic = 1;
+    plan.mergeOrderPreserved = 1;
+    plan.defaultUnchanged = 1;
+    plan.productionDispatchUnchanged = 1;
+    plan.minBatchCells = FWBW_GPU_UNKNOWN_CELL_COUNT;
+    copyFixedString(
+        plan.notes,
+        FWBW_GPU_CANDIDATE_BATCH_NOTE_CAPACITY,
+        "PR4-B candidate_batching_planner_only; default_cpu_path_and_production_dispatch_unchanged"
+    );
+}
+
+FwbwGpuCandidateBatchingConfig normalizeCandidateBatchingConfig(const FwbwGpuCandidateBatchingConfig& input) {
+    FwbwGpuCandidateBatchingConfig config = input;
+    if (config.maxCellsPerPair == 0) {
+        config.maxCellsPerPair = FWBW_GPU_DEFAULT_MAX_CELLS_PER_PAIR;
+    }
+    if (config.maxCellsPerBatch == 0) {
+        config.maxCellsPerBatch = FWBW_GPU_DEFAULT_MAX_CELLS_PER_BATCH;
+    }
+    if (config.maxCellsPerBatch < config.maxCellsPerPair) {
+        config.maxCellsPerBatch = FWBW_GPU_DEFAULT_MAX_CELLS_PER_BATCH;
+    }
+    if (config.maxRowsPerPair <= 0) {
+        config.maxRowsPerPair = FWBW_GPU_MAX_ROWS_V0;
+    }
+    if (config.maxColsPerPair <= 0) {
+        config.maxColsPerPair = FWBW_GPU_MAX_COLS_V0;
+    }
+    if (config.minPairsForGpu <= 0) {
+        config.minPairsForGpu = 2;
+    }
+    config.allowTinySingletonGpu = config.allowTinySingletonGpu != 0 ? 1 : 0;
+    config.preserveOriginalOrder = config.preserveOriginalOrder != 0 ? 1 : 0;
+    return config;
+}
+
+bool isCandidateBatchInputGpuEligible(
+    const FwbwGpuCandidateBatchInput& input,
+    const FwbwGpuCandidateBatchingConfig& config,
+    FwbwGpuStatus& status
+) {
+    status = static_cast<FwbwGpuStatus>(input.status);
+    if (status != FwbwGpuStatus::Ok) {
+        return false;
+    }
+    if (input.rowLen <= 0 || input.colLen <= 0 || input.originalIndex < 0) {
+        status = FwbwGpuStatus::InvalidInput;
+        return false;
+    }
+    uint64_t cells = input.totalCells;
+    if (cells == 0 || cells == FWBW_GPU_UNKNOWN_CELL_COUNT) {
+        if (!checkedMul(static_cast<uint64_t>(input.rowLen), static_cast<uint64_t>(input.colLen), cells)) {
+            status = FwbwGpuStatus::TooLargeForGpu;
+            return false;
+        }
+    }
+    const FwbwGpuBucket bucket = classifyFwbwGpuBucket(cells);
+    if (input.rowLen > config.maxRowsPerPair ||
+        input.colLen > config.maxColsPerPair ||
+        cells > config.maxCellsPerPair ||
+        cells > config.maxCellsPerBatch ||
+        bucket == FwbwGpuBucket::Huge) {
+        status = FwbwGpuStatus::TooLargeForGpu;
+        return false;
+    }
+    status = FwbwGpuStatus::Ok;
+    return true;
+}
+
 } // namespace
 
 const char* fwbwGpuStatusMessage(FwbwGpuStatus status) {
@@ -5299,6 +5404,263 @@ FwbwGpuStatus buildFwbwGpuCandidateShardMergeMetadata(
         : FwbwGpuStatus::BufferTooSmall;
     stats.status = static_cast<int32_t>(status);
     return status;
+}
+
+FwbwGpuCandidateBatchingConfig defaultFwbwGpuCandidateBatchingConfig() {
+    FwbwGpuCandidateBatchingConfig config;
+    config.maxCellsPerPair = FWBW_GPU_DEFAULT_MAX_CELLS_PER_PAIR;
+    config.maxCellsPerBatch = FWBW_GPU_DEFAULT_MAX_CELLS_PER_BATCH;
+    config.maxRowsPerPair = FWBW_GPU_MAX_ROWS_V0;
+    config.maxColsPerPair = FWBW_GPU_MAX_COLS_V0;
+    config.minPairsForGpu = 2;
+    config.allowTinySingletonGpu = 0;
+    config.preserveOriginalOrder = 1;
+    return config;
+}
+
+FwbwGpuStatus estimateFwbwGpuCandidateBatchInput(
+    int32_t candidateId,
+    int32_t originalIndex,
+    int32_t rowLen,
+    int32_t colLen,
+    const FwbwGpuCandidateBatchingConfig& inputConfig,
+    FwbwGpuCandidateBatchInput* outputInput
+) {
+    if (outputInput == nullptr) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+    clearCandidateBatchInput(*outputInput, FwbwGpuStatus::InvalidInput);
+    outputInput->candidateId = candidateId;
+    outputInput->originalIndex = originalIndex;
+    outputInput->rowLen = rowLen;
+    outputInput->colLen = colLen;
+
+    if (rowLen <= 0 || colLen <= 0 || originalIndex < 0) {
+        outputInput->status = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+        return FwbwGpuStatus::InvalidInput;
+    }
+    uint64_t cells = 0;
+    if (!checkedMul(static_cast<uint64_t>(rowLen), static_cast<uint64_t>(colLen), cells)) {
+        outputInput->status = static_cast<int32_t>(FwbwGpuStatus::TooLargeForGpu);
+        return FwbwGpuStatus::TooLargeForGpu;
+    }
+    const FwbwGpuCandidateBatchingConfig config = normalizeCandidateBatchingConfig(inputConfig);
+    outputInput->totalCells = cells;
+    outputInput->bucket = static_cast<int32_t>(classifyFwbwGpuBucket(cells));
+    FwbwGpuStatus status = FwbwGpuStatus::Ok;
+    if (!isCandidateBatchInputGpuEligible(*outputInput, config, status)) {
+        outputInput->status = static_cast<int32_t>(status);
+        return status;
+    }
+    outputInput->status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+    return FwbwGpuStatus::Ok;
+}
+
+FwbwGpuStatus planFwbwGpuCandidateBatches(
+    const FwbwGpuCandidateBatchInput* candidates,
+    int32_t candidateCount,
+    const FwbwGpuCandidateBatchingConfig& inputConfig,
+    FwbwGpuCandidateBatchAssignment* outputAssignments,
+    int32_t outputAssignmentCapacity,
+    FwbwGpuCandidateBatchInfo* outputBatches,
+    int32_t outputBatchCapacity,
+    FwbwGpuCandidateBatchPlan* outputPlan
+) {
+    if (outputPlan == nullptr || candidateCount < 0 || outputAssignmentCapacity < 0 || outputBatchCapacity < 0 ||
+        (candidateCount > 0 && candidates == nullptr) ||
+        (candidateCount > 0 && outputAssignments == nullptr) ||
+        (outputBatchCapacity > 0 && outputBatches == nullptr)) {
+        return FwbwGpuStatus::InvalidInput;
+    }
+
+    FwbwGpuCandidateBatchPlan& plan = *outputPlan;
+    clearCandidateBatchPlan(plan, FwbwGpuStatus::Ok);
+    plan.candidateCount = candidateCount;
+    if (candidateCount == 0) {
+        plan.minBatchCells = 0;
+        return FwbwGpuStatus::Ok;
+    }
+    if (outputAssignmentCapacity < candidateCount) {
+        plan.status = static_cast<int32_t>(FwbwGpuStatus::BufferTooSmall);
+        return FwbwGpuStatus::BufferTooSmall;
+    }
+
+    const FwbwGpuCandidateBatchingConfig config = normalizeCandidateBatchingConfig(inputConfig);
+    FwbwGpuStatus hardStatus = FwbwGpuStatus::Ok;
+    std::vector<int32_t> current;
+    current.reserve(static_cast<size_t>(std::max(1, config.minPairsForGpu)));
+    uint64_t currentCells = 0;
+    int32_t batchCount = 0;
+
+    for (int32_t i = 0; i < candidateCount; ++i) {
+        FwbwGpuCandidateBatchInput candidate = candidates[i];
+        if ((candidate.totalCells == 0 || candidate.totalCells == FWBW_GPU_UNKNOWN_CELL_COUNT) &&
+            candidate.rowLen > 0 && candidate.colLen > 0) {
+            uint64_t computedCells = 0;
+            if (checkedMul(static_cast<uint64_t>(candidate.rowLen), static_cast<uint64_t>(candidate.colLen), computedCells)) {
+                candidate.totalCells = computedCells;
+                candidate.bucket = static_cast<int32_t>(classifyFwbwGpuBucket(computedCells));
+            }
+        }
+        FwbwGpuCandidateBatchAssignment& assignment = outputAssignments[i];
+        clearCandidateBatchAssignment(assignment, FwbwGpuStatus::Ok);
+        assignment.candidateId = candidate.candidateId;
+        assignment.originalIndex = candidate.originalIndex;
+        assignment.inputIndex = i;
+        assignment.resultGatherIndex = config.preserveOriginalOrder != 0 ? candidate.originalIndex : i;
+        assignment.bucket = candidate.bucket;
+        assignment.totalCells = candidate.totalCells;
+        if (candidate.totalCells != FWBW_GPU_UNKNOWN_CELL_COUNT &&
+            !checkedAdd(plan.totalCells, candidate.totalCells, plan.totalCells)) {
+            assignment.status = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+            assignment.fallbackReason = static_cast<int32_t>(FwbwGpuStatus::InvalidInput);
+            hardStatus = FwbwGpuStatus::InvalidInput;
+            plan.invalidCandidates++;
+            plan.fallbackCandidates++;
+            continue;
+        }
+
+        FwbwGpuStatus candidateStatus = FwbwGpuStatus::Ok;
+        if (!isCandidateBatchInputGpuEligible(candidate, config, candidateStatus)) {
+            assignment.status = static_cast<int32_t>(candidateStatus);
+            assignment.fallbackReason = static_cast<int32_t>(candidateStatus);
+            if (candidateStatus == FwbwGpuStatus::InvalidInput) {
+                hardStatus = FwbwGpuStatus::InvalidInput;
+                plan.invalidCandidates++;
+            } else if (candidateStatus == FwbwGpuStatus::TooLargeForGpu) {
+                plan.tooLargeCandidates++;
+            }
+            plan.fallbackCandidates++;
+            if (candidate.totalCells != FWBW_GPU_UNKNOWN_CELL_COUNT) {
+                checkedAdd(plan.fallbackCells, candidate.totalCells, plan.fallbackCells);
+            }
+            continue;
+        }
+
+        const uint64_t cells = candidate.totalCells;
+        uint64_t nextCells = 0;
+        if (!current.empty() && (!checkedAdd(currentCells, cells, nextCells) || nextCells > config.maxCellsPerBatch)) {
+            if (static_cast<int32_t>(current.size()) < config.minPairsForGpu &&
+                !(config.allowTinySingletonGpu != 0 &&
+                  current.size() == 1 &&
+                  outputAssignments[current[0]].bucket == static_cast<int32_t>(FwbwGpuBucket::Tiny))) {
+                for (size_t j = 0; j < current.size(); ++j) {
+                    FwbwGpuCandidateBatchAssignment& prior = outputAssignments[current[j]];
+                    prior.status = static_cast<int32_t>(FwbwGpuStatus::UnsupportedMode);
+                    prior.fallbackReason = static_cast<int32_t>(FwbwGpuStatus::UnsupportedMode);
+                    prior.batchIndex = -1;
+                    prior.batchCandidateIndex = -1;
+                    plan.fallbackCandidates++;
+                    plan.underfilledCpuCandidates++;
+                    plan.fallbackCells += prior.totalCells;
+                }
+            } else {
+                if (batchCount >= outputBatchCapacity || outputBatches == nullptr) {
+                    plan.status = static_cast<int32_t>(FwbwGpuStatus::BufferTooSmall);
+                    return FwbwGpuStatus::BufferTooSmall;
+                }
+                FwbwGpuCandidateBatchInfo& batch = outputBatches[batchCount];
+                clearCandidateBatchInfo(batch, batchCount);
+                batch.candidateCount = static_cast<int32_t>(current.size());
+                batch.totalCells = currentCells;
+                for (size_t j = 0; j < current.size(); ++j) {
+                    FwbwGpuCandidateBatchAssignment& prior = outputAssignments[current[j]];
+                    prior.batchIndex = batchCount;
+                    prior.batchCandidateIndex = static_cast<int32_t>(j);
+                    prior.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+                    prior.fallbackReason = static_cast<int32_t>(FwbwGpuStatus::Ok);
+                    batch.firstOriginalIndex = batch.firstOriginalIndex < 0 ? prior.originalIndex : std::min(batch.firstOriginalIndex, prior.originalIndex);
+                    batch.lastOriginalIndex = std::max(batch.lastOriginalIndex, prior.originalIndex);
+                    batch.minCandidateCells = std::min(batch.minCandidateCells, prior.totalCells);
+                    batch.maxCandidateCells = std::max(batch.maxCandidateCells, prior.totalCells);
+                    if (prior.bucket >= 0 && prior.bucket < FWBW_GPU_BUCKET_COUNT) {
+                        batch.bucketCounts[prior.bucket]++;
+                    }
+                }
+                int32_t dominantBucket = 0;
+                for (int32_t b = 1; b < FWBW_GPU_BUCKET_COUNT; ++b) {
+                    if (batch.bucketCounts[b] > batch.bucketCounts[dominantBucket]) {
+                        dominantBucket = b;
+                    }
+                }
+                batch.dominantBucket = dominantBucket;
+                plan.eligibleCandidates += batch.candidateCount;
+                plan.assignedCells += batch.totalCells;
+                plan.minBatchCells = std::min(plan.minBatchCells, batch.totalCells);
+                plan.maxBatchCells = std::max(plan.maxBatchCells, batch.totalCells);
+                ++batchCount;
+            }
+            current.clear();
+            currentCells = 0;
+        }
+
+        if (current.empty()) {
+            currentCells = cells;
+        } else {
+            checkedAdd(currentCells, cells, currentCells);
+        }
+        current.push_back(i);
+    }
+
+    if (!current.empty()) {
+        if (static_cast<int32_t>(current.size()) < config.minPairsForGpu &&
+                !(config.allowTinySingletonGpu != 0 &&
+                  current.size() == 1 &&
+                  outputAssignments[current[0]].bucket == static_cast<int32_t>(FwbwGpuBucket::Tiny))) {
+            for (size_t j = 0; j < current.size(); ++j) {
+                FwbwGpuCandidateBatchAssignment& prior = outputAssignments[current[j]];
+                prior.status = static_cast<int32_t>(FwbwGpuStatus::UnsupportedMode);
+                prior.fallbackReason = static_cast<int32_t>(FwbwGpuStatus::UnsupportedMode);
+                prior.batchIndex = -1;
+                prior.batchCandidateIndex = -1;
+                plan.fallbackCandidates++;
+                plan.underfilledCpuCandidates++;
+                plan.fallbackCells += prior.totalCells;
+            }
+        } else {
+            if (batchCount >= outputBatchCapacity || outputBatches == nullptr) {
+                plan.status = static_cast<int32_t>(FwbwGpuStatus::BufferTooSmall);
+                return FwbwGpuStatus::BufferTooSmall;
+            }
+            FwbwGpuCandidateBatchInfo& batch = outputBatches[batchCount];
+            clearCandidateBatchInfo(batch, batchCount);
+            batch.candidateCount = static_cast<int32_t>(current.size());
+            batch.totalCells = currentCells;
+            for (size_t j = 0; j < current.size(); ++j) {
+                FwbwGpuCandidateBatchAssignment& prior = outputAssignments[current[j]];
+                prior.batchIndex = batchCount;
+                prior.batchCandidateIndex = static_cast<int32_t>(j);
+                prior.status = static_cast<int32_t>(FwbwGpuStatus::Ok);
+                prior.fallbackReason = static_cast<int32_t>(FwbwGpuStatus::Ok);
+                batch.firstOriginalIndex = batch.firstOriginalIndex < 0 ? prior.originalIndex : std::min(batch.firstOriginalIndex, prior.originalIndex);
+                batch.lastOriginalIndex = std::max(batch.lastOriginalIndex, prior.originalIndex);
+                batch.minCandidateCells = std::min(batch.minCandidateCells, prior.totalCells);
+                batch.maxCandidateCells = std::max(batch.maxCandidateCells, prior.totalCells);
+                if (prior.bucket >= 0 && prior.bucket < FWBW_GPU_BUCKET_COUNT) {
+                    batch.bucketCounts[prior.bucket]++;
+                }
+            }
+            int32_t dominantBucket = 0;
+            for (int32_t b = 1; b < FWBW_GPU_BUCKET_COUNT; ++b) {
+                if (batch.bucketCounts[b] > batch.bucketCounts[dominantBucket]) {
+                    dominantBucket = b;
+                }
+            }
+            batch.dominantBucket = dominantBucket;
+            plan.eligibleCandidates += batch.candidateCount;
+            plan.assignedCells += batch.totalCells;
+            plan.minBatchCells = std::min(plan.minBatchCells, batch.totalCells);
+            plan.maxBatchCells = std::max(plan.maxBatchCells, batch.totalCells);
+            ++batchCount;
+        }
+    }
+
+    plan.batchCount = batchCount;
+    if (plan.minBatchCells == FWBW_GPU_UNKNOWN_CELL_COUNT) {
+        plan.minBatchCells = 0;
+    }
+    plan.status = static_cast<int32_t>(hardStatus);
+    return hardStatus;
 }
 
 FwbwGpuDbResidencyConfig defaultFwbwGpuDbResidencyConfig() {
