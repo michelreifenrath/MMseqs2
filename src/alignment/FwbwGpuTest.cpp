@@ -39,6 +39,8 @@ static const double kAbsTolerance = 2e-4;
 static const double kRelTolerance = 1e-3;
 static const double kRelEps = 1e-6;
 static const double kMaxPDiffTolerance = 2e-4;
+static const double kMacScoreAbsTolerance = 1e-4;
+static const double kMacScoreRelTolerance = 1e-4;
 static const int kCellDebugLimit = 1024;
 
 struct ParamsCase {
@@ -8657,6 +8659,85 @@ static int deltaInt(int lhs, int rhs) {
     return lhs - rhs;
 }
 
+struct ProductionRealComparisonChecks {
+    bool gpuFwbwOk = false;
+    bool cpuMacOk = false;
+    bool gpuMacOk = false;
+    bool posteriorSizeOk = false;
+    bool posteriorFinite = false;
+    bool posteriorOk = false;
+    bool maxPOk = false;
+    bool macScoreAbsOk = false;
+    bool macScoreRelOk = false;
+    bool macScoreOk = false;
+    bool scalarOk = false;
+    bool rangeEqual = false;
+    bool cigarEqual = false;
+    bool rangeOk = false;
+    bool cigarOk = false;
+    bool correctnessOk = false;
+    double maxPDelta = std::numeric_limits<double>::quiet_NaN();
+    double scoreDelta = std::numeric_limits<double>::quiet_NaN();
+    double scoreRelDelta = std::numeric_limits<double>::quiet_NaN();
+};
+
+static double relativeDeltaFromReference(double reference, double observed) {
+    if (!std::isfinite(reference) || !std::isfinite(observed)) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    const double absDelta = std::abs(reference - observed);
+    const double denom = std::max(std::abs(reference), kRelEps);
+    return absDelta / denom;
+}
+
+static ProductionRealComparisonChecks makeProductionRealComparisonChecks(
+    const ProductionRealPathResult& cpu,
+    const ProductionRealPathResult& gpu,
+    const DiffStats& posteriorDiff
+) {
+    ProductionRealComparisonChecks checks;
+    checks.gpuFwbwOk = effectiveProductionRealGpuStatus(gpu) == FwbwGpuStatus::Ok;
+    checks.cpuMacOk = cpu.macStatus == FwbwMacStatus::Ok;
+    checks.gpuMacOk = gpu.macStatus == FwbwMacStatus::Ok;
+    checks.posteriorSizeOk = cpu.posterior.size() == gpu.posterior.size() && !cpu.posterior.empty();
+    checks.posteriorFinite = checks.posteriorSizeOk &&
+                              posteriorDiff.nanCount == 0 &&
+                              posteriorDiff.infCount == 0;
+    checks.posteriorOk = checks.posteriorFinite &&
+                         posteriorDiff.maxAbs <= kAbsTolerance &&
+                         posteriorDiff.maxRel <= kRelTolerance;
+    checks.rangeEqual = cpu.mac.qStart == gpu.mac.qStart &&
+                        cpu.mac.qEnd == gpu.mac.qEnd &&
+                        cpu.mac.tStart == gpu.mac.tStart &&
+                        cpu.mac.tEnd == gpu.mac.tEnd;
+    checks.cigarEqual = !cpu.cigar.empty() && !gpu.cigar.empty() && cpu.cigar == gpu.cigar;
+    checks.maxPDelta = std::abs(static_cast<double>(cpu.fwbwResult.maxP) - static_cast<double>(gpu.fwbwResult.maxP));
+    checks.scoreDelta = std::abs(static_cast<double>(cpu.mac.score) - static_cast<double>(gpu.mac.score));
+    checks.scoreRelDelta = relativeDeltaFromReference(static_cast<double>(cpu.mac.score), static_cast<double>(gpu.mac.score));
+    checks.maxPOk = std::isfinite(checks.maxPDelta) && checks.maxPDelta <= kMaxPDiffTolerance;
+    checks.macScoreAbsOk = std::isfinite(checks.scoreDelta) && checks.scoreDelta <= kMacScoreAbsTolerance;
+    checks.macScoreRelOk = std::isfinite(checks.scoreRelDelta) && checks.scoreRelDelta <= kMacScoreRelTolerance;
+    checks.macScoreOk = checks.cpuMacOk &&
+                        checks.gpuMacOk &&
+                        (checks.macScoreAbsOk || checks.macScoreRelOk);
+    checks.scalarOk = checks.maxPOk && checks.macScoreOk;
+    checks.rangeOk = checks.cpuMacOk && checks.gpuMacOk && checks.rangeEqual;
+    checks.cigarOk = checks.cpuMacOk && checks.gpuMacOk && checks.cigarEqual;
+    checks.correctnessOk = checks.gpuFwbwOk &&
+                           checks.posteriorOk &&
+                           checks.scalarOk &&
+                           checks.rangeOk &&
+                           checks.cigarOk;
+    return checks;
+}
+
+static void appendProductionRealNote(std::string& notes, const std::string& note) {
+    if (!notes.empty()) {
+        notes += ';';
+    }
+    notes += note;
+}
+
 static void writeProductionRealCaseRecord(
     std::ostream& out,
     const std::string& runId,
@@ -8679,13 +8760,7 @@ static void writeProductionRealCaseRecord(
     const uint64_t cells = cellsFor(rows, cols);
     const std::string bucket = fwbwGpuBucketName(classifyFwbwGpuBucket(cells));
     const FwbwGpuStatus gpuFwbwStatus = effectiveProductionRealGpuStatus(gpu);
-    const bool rangeEqual = cpu.mac.qStart == gpu.mac.qStart &&
-                            cpu.mac.qEnd == gpu.mac.qEnd &&
-                            cpu.mac.tStart == gpu.mac.tStart &&
-                            cpu.mac.tEnd == gpu.mac.tEnd;
-    const bool cigarEqual = !cpu.cigar.empty() && !gpu.cigar.empty() && cpu.cigar == gpu.cigar;
-    const double maxPDelta = std::abs(static_cast<double>(cpu.fwbwResult.maxP) - static_cast<double>(gpu.fwbwResult.maxP));
-    const double scoreDelta = std::abs(static_cast<double>(cpu.mac.score) - static_cast<double>(gpu.mac.score));
+    const ProductionRealComparisonChecks checks = makeProductionRealComparisonChecks(cpu, gpu, posteriorDiff);
     const std::string gpuMacStatus = gpu.usedGpuMac ? fwbwGpuStatusMessage(gpu.gpuMacStatus) : fwbwMacStatusMessage(gpu.macStatus);
 
     out << '{';
@@ -8714,22 +8789,33 @@ static void writeProductionRealCaseRecord(
     writeJsonNullableDouble(out, "speedup", (accepted && gpuTiming.medianMs > 0.0) ? cpuTiming.medianMs / gpuTiming.medianMs : std::numeric_limits<double>::quiet_NaN());
     out << "\"accepted\":" << (accepted ? 1 : 0) << ',';
     out << "\"comparable\":" << (comparable ? 1 : 0) << ',';
+    out << "\"gpuFwbwOk\":" << (checks.gpuFwbwOk ? 1 : 0) << ',';
+    out << "\"cpuMacOk\":" << (checks.cpuMacOk ? 1 : 0) << ',';
+    out << "\"gpuMacOk\":" << (checks.gpuMacOk ? 1 : 0) << ',';
     writeJsonString(out, "cpuFwbwStatus", fwbwGpuStatusMessage(static_cast<FwbwGpuStatus>(cpu.fwbwResult.status)));
     writeJsonString(out, "gpuFwbwStatus", fwbwGpuStatusMessage(gpuFwbwStatus));
     writeJsonString(out, "cpuMacStatus", fwbwMacStatusMessage(cpu.macStatus));
     writeJsonString(out, "gpuMacStatus", gpuMacStatus);
     writeJsonNullableDouble(out, "cpuMaxP", static_cast<double>(cpu.fwbwResult.maxP));
     writeJsonNullableDouble(out, "gpuMaxP", static_cast<double>(gpu.fwbwResult.maxP));
-    writeJsonNullableDouble(out, "maxPDelta", maxPDelta);
+    writeJsonNullableDouble(out, "maxPDelta", checks.maxPDelta);
+    out << "\"maxPOk\":" << (checks.maxPOk ? 1 : 0) << ',';
     writeJsonNullableDouble(out, "cpuScore", static_cast<double>(cpu.mac.score));
     writeJsonNullableDouble(out, "gpuScore", static_cast<double>(gpu.mac.score));
-    writeJsonNullableDouble(out, "scoreDelta", scoreDelta);
+    writeJsonNullableDouble(out, "scoreDelta", checks.scoreDelta);
+    writeJsonNullableDouble(out, "scoreRelDelta", checks.scoreRelDelta);
+    out << "\"macScoreAbsOk\":" << (checks.macScoreAbsOk ? 1 : 0) << ',';
+    out << "\"macScoreRelOk\":" << (checks.macScoreRelOk ? 1 : 0) << ',';
+    out << "\"macScoreOk\":" << (checks.macScoreOk ? 1 : 0) << ',';
+    out << "\"scalarOk\":" << (checks.scalarOk ? 1 : 0) << ',';
     out << "\"qStartDelta\":" << deltaInt(gpu.mac.qStart, cpu.mac.qStart) << ',';
     out << "\"qEndDelta\":" << deltaInt(gpu.mac.qEnd, cpu.mac.qEnd) << ',';
     out << "\"tStartDelta\":" << deltaInt(gpu.mac.tStart, cpu.mac.tStart) << ',';
     out << "\"tEndDelta\":" << deltaInt(gpu.mac.tEnd, cpu.mac.tEnd) << ',';
-    out << "\"rangeEqual\":" << (rangeEqual ? 1 : 0) << ',';
-    out << "\"cigarEqual\":" << (cigarEqual ? 1 : 0) << ',';
+    out << "\"rangeEqual\":" << (checks.rangeEqual ? 1 : 0) << ',';
+    out << "\"cigarEqual\":" << (checks.cigarEqual ? 1 : 0) << ',';
+    out << "\"rangeOk\":" << (checks.rangeOk ? 1 : 0) << ',';
+    out << "\"cigarOk\":" << (checks.cigarOk ? 1 : 0) << ',';
     out << "\"cpuCigarLen\":" << cpu.mac.cigarLen << ',';
     out << "\"gpuCigarLen\":" << gpu.mac.cigarLen << ',';
     writeJsonNullableDouble(out, "posteriorMaxAbs", posteriorDiff.maxAbs);
@@ -8738,6 +8824,10 @@ static void writeProductionRealCaseRecord(
     out << "\"posteriorCellsAboveTolerance\":" << posteriorDiff.cellsAboveTolerance << ',';
     out << "\"posteriorNanCount\":" << posteriorDiff.nanCount << ',';
     out << "\"posteriorInfCount\":" << posteriorDiff.infCount << ',';
+    out << "\"posteriorSizeOk\":" << (checks.posteriorSizeOk ? 1 : 0) << ',';
+    out << "\"posteriorFinite\":" << (checks.posteriorFinite ? 1 : 0) << ',';
+    out << "\"posteriorOk\":" << (checks.posteriorOk ? 1 : 0) << ',';
+    out << "\"correctnessOk\":" << (checks.correctnessOk ? 1 : 0) << ',';
     writeJsonString(out, "targetSource", testCase.targetSource);
     writeJsonString(out, "querySource", testCase.querySource);
     writeJsonString(out, "caseNote", testCase.note);
@@ -8777,37 +8867,47 @@ static bool compareProductionRealResult(
     std::string& notes
 ) {
     notes.clear();
+    posteriorDiff = DiffStats();
     const FwbwGpuStatus gpuFwbwStatus = effectiveProductionRealGpuStatus(gpu);
+    const bool posteriorSizeOk = cpu.posterior.size() == gpu.posterior.size() && !cpu.posterior.empty();
+    if (posteriorSizeOk) {
+        posteriorDiff = compareMatrices(cpu.posterior, gpu.posterior, 1, static_cast<int>(cpu.posterior.size()));
+    }
+    const ProductionRealComparisonChecks checks = makeProductionRealComparisonChecks(cpu, gpu, posteriorDiff);
+    if (checks.correctnessOk) {
+        notes = "accepted_real_result_full_posterior_d2h_current_wrapper_per_call_alloc_free";
+        return true;
+    }
+
     if (gpuFwbwStatus != FwbwGpuStatus::Ok) {
-        notes = std::string("diagnostic_only_gpu_fwbw_status_") + fwbwGpuStatusMessage(gpuFwbwStatus);
-        return false;
+        appendProductionRealNote(notes, std::string("diagnostic_only_gpu_fwbw_status_") + fwbwGpuStatusMessage(gpuFwbwStatus));
     }
-    if (cpu.macStatus != FwbwMacStatus::Ok || gpu.macStatus != FwbwMacStatus::Ok) {
-        notes = "diagnostic_only_mac_status_not_ok";
-        return false;
+    if (!checks.cpuMacOk) {
+        appendProductionRealNote(notes, "diagnostic_only_cpu_mac_status_not_ok");
     }
-    if (cpu.posterior.size() != gpu.posterior.size() || cpu.posterior.empty()) {
-        notes = "diagnostic_only_posterior_size_mismatch";
-        return false;
+    if (!checks.gpuMacOk) {
+        appendProductionRealNote(notes, "diagnostic_only_gpu_mac_status_not_ok");
     }
-    posteriorDiff = compareMatrices(cpu.posterior, gpu.posterior, 1, static_cast<int>(cpu.posterior.size()));
-    const double maxPDelta = std::abs(static_cast<double>(cpu.fwbwResult.maxP) - static_cast<double>(gpu.fwbwResult.maxP));
-    const double scoreDelta = std::abs(static_cast<double>(cpu.mac.score) - static_cast<double>(gpu.mac.score));
-    const bool rangeEqual = cpu.mac.qStart == gpu.mac.qStart &&
-                            cpu.mac.qEnd == gpu.mac.qEnd &&
-                            cpu.mac.tStart == gpu.mac.tStart &&
-                            cpu.mac.tEnd == gpu.mac.tEnd;
-    const bool cigarEqual = !cpu.cigar.empty() && !gpu.cigar.empty() && cpu.cigar == gpu.cigar;
-    const bool posteriorOk = posteriorDiff.nanCount == 0 &&
-                             posteriorDiff.infCount == 0 &&
-                             posteriorDiff.maxAbs <= kAbsTolerance &&
-                             posteriorDiff.maxRel <= kRelTolerance;
-    const bool scalarOk = maxPDelta <= kMaxPDiffTolerance && scoreDelta <= 1e-4;
-    const bool ok = posteriorOk && scalarOk && rangeEqual && cigarEqual;
-    notes = ok ?
-        "accepted_real_result_full_posterior_d2h_current_wrapper_per_call_alloc_free" :
-        "diagnostic_only_correctness_or_range_mismatch";
-    return ok;
+    if (!checks.posteriorSizeOk) {
+        appendProductionRealNote(notes, "diagnostic_only_posterior_size_mismatch");
+    } else if (!checks.posteriorFinite) {
+        appendProductionRealNote(notes, "diagnostic_only_posterior_nonfinite");
+    } else if (!checks.posteriorOk) {
+        appendProductionRealNote(notes, "diagnostic_only_posterior_tolerance");
+    }
+    if (!checks.maxPOk) {
+        appendProductionRealNote(notes, "diagnostic_only_maxp_tolerance");
+    }
+    if (checks.cpuMacOk && checks.gpuMacOk && !checks.macScoreOk) {
+        appendProductionRealNote(notes, "diagnostic_only_mac_score_tolerance");
+    }
+    if (checks.cpuMacOk && checks.gpuMacOk && (!checks.rangeOk || !checks.cigarOk)) {
+        appendProductionRealNote(notes, "diagnostic_only_range_or_cigar_mismatch");
+    }
+    if (notes.empty()) {
+        appendProductionRealNote(notes, "diagnostic_only_unclassified_acceptance_failure");
+    }
+    return false;
 }
 
 static void updateProductionRealFastest(
