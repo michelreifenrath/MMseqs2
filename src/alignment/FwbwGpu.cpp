@@ -5418,6 +5418,27 @@ FwbwGpuCandidateBatchingConfig defaultFwbwGpuCandidateBatchingConfig() {
     return config;
 }
 
+FwbwGpuCandidateBatchingConfig fwbwGpuProductionCandidateBatchingConfig(
+    const FwbwGpuIntegrationConfig& integrationConfig
+) {
+    FwbwGpuCandidateBatchingConfig config = defaultFwbwGpuCandidateBatchingConfig();
+    if (integrationConfig.maxCellsPerPair != 0) {
+        config.maxCellsPerPair = integrationConfig.maxCellsPerPair;
+    }
+    if (integrationConfig.maxCellsPerBatch != 0) {
+        config.maxCellsPerBatch = integrationConfig.maxCellsPerBatch;
+    }
+    // PR4-C safety/speed selector: enabling production GPU dispatch is not a
+    // request to force singleton or underfilled work onto the GPU. Current RTX
+    // evidence only supports GPU dispatch for sizeable batches; smaller groups
+    // keep the authoritative CPU path until compact GPU result/MAC output is
+    // qualified enough to move the crossover lower.
+    config.minPairsForGpu = FWBW_GPU_PRODUCTION_MIN_PAIRS_FOR_GPU;
+    config.allowTinySingletonGpu = 0;
+    config.preserveOriginalOrder = 1;
+    return normalizeCandidateBatchingConfig(config);
+}
+
 FwbwGpuStatus estimateFwbwGpuCandidateBatchInput(
     int32_t candidateId,
     int32_t originalIndex,

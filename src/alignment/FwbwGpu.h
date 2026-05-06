@@ -557,6 +557,8 @@ struct FwbwGpuCandidateBatchingConfig {
     int32_t preserveOriginalOrder;
 };
 
+static const int32_t FWBW_GPU_PRODUCTION_MIN_PAIRS_FOR_GPU = 64;
+
 struct FwbwGpuCandidateBatchInput {
     int32_t candidateId;
     int32_t originalIndex;
@@ -1797,6 +1799,9 @@ FwbwGpuStatus buildFwbwGpuCandidateShardMergeMetadata(
 );
 
 FwbwGpuCandidateBatchingConfig defaultFwbwGpuCandidateBatchingConfig();
+FwbwGpuCandidateBatchingConfig fwbwGpuProductionCandidateBatchingConfig(
+    const FwbwGpuIntegrationConfig& integrationConfig
+);
 
 FwbwGpuStatus estimateFwbwGpuCandidateBatchInput(
     int32_t candidateId,

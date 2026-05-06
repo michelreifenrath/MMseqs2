@@ -1031,24 +1031,7 @@ static FwbwGpuLimits makeFwbwProductionGpuLimits(const FwbwGpuIntegrationConfig&
 static FwbwGpuCandidateBatchingConfig makeFwbwProductionBatchingConfig(
     const FwbwGpuIntegrationConfig& config
 ) {
-    FwbwGpuCandidateBatchingConfig batching = defaultFwbwGpuCandidateBatchingConfig();
-    if (config.maxCellsPerPair != 0) {
-        batching.maxCellsPerPair = config.maxCellsPerPair;
-    }
-    if (config.maxCellsPerBatch != 0) {
-        batching.maxCellsPerBatch = config.maxCellsPerBatch;
-    }
-    if (config.integrationMode == static_cast<int32_t>(FwbwGpuIntegrationMode::On)) {
-        batching.minPairsForGpu = 1;
-        batching.allowTinySingletonGpu = 1;
-    } else {
-        // Auto mode is intentionally conservative: only sizeable candidate
-        // groups are sent to the GPU so tiny/singleton work keeps the proven CPU path.
-        batching.minPairsForGpu = 16;
-        batching.allowTinySingletonGpu = 0;
-    }
-    batching.preserveOriginalOrder = 1;
-    return batching;
+    return fwbwGpuProductionCandidateBatchingConfig(config);
 }
 
 static bool makeAcceptedFwbwResult(

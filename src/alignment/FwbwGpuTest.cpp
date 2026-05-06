@@ -7775,6 +7775,52 @@ static bool runCandidateBatchingTests() {
     }
 
     {
+        FwbwGpuIntegrationConfig integrationConfig;
+        const FwbwGpuStatus configStatus = configureFwbwGpuIntegrationFromCli(
+            "1", "auto", "cpu", 0, 0, "fp32", 0, 1, &integrationConfig
+        );
+        FwbwGpuCandidateBatchingConfig config = fwbwGpuProductionCandidateBatchingConfig(integrationConfig);
+        std::vector<FwbwGpuCandidateBatchInput> underfilled;
+        for (int32_t i = 0; i < FWBW_GPU_PRODUCTION_MIN_PAIRS_FOR_GPU - 1; ++i) {
+            underfilled.push_back(makeBatchCandidate(config, 750 + i, i, 20, 20));
+        }
+        std::vector<FwbwGpuCandidateBatchInput> crossover;
+        for (int32_t i = 0; i < FWBW_GPU_PRODUCTION_MIN_PAIRS_FOR_GPU; ++i) {
+            crossover.push_back(makeBatchCandidate(config, 850 + i, i, 20, 20));
+        }
+        std::vector<FwbwGpuCandidateBatchAssignment> underfilledAssignments;
+        std::vector<FwbwGpuCandidateBatchInfo> underfilledBatches;
+        FwbwGpuCandidateBatchPlan underfilledPlan;
+        std::vector<FwbwGpuCandidateBatchAssignment> crossoverAssignments;
+        std::vector<FwbwGpuCandidateBatchInfo> crossoverBatches;
+        FwbwGpuCandidateBatchPlan crossoverPlan;
+        bool pass = configStatus == FwbwGpuStatus::Ok &&
+                    config.minPairsForGpu == FWBW_GPU_PRODUCTION_MIN_PAIRS_FOR_GPU &&
+                    config.allowTinySingletonGpu == 0 &&
+                    config.maxCellsPerBatch == 64ULL * 1024ULL * 1024ULL;
+        pass = runBatchPlan(underfilled, config, 1, underfilledAssignments, underfilledBatches, underfilledPlan, FwbwGpuStatus::Ok) && pass;
+        pass = runBatchPlan(crossover, config, 1, crossoverAssignments, crossoverBatches, crossoverPlan, FwbwGpuStatus::Ok) && pass;
+        pass = pass &&
+               underfilledPlan.batchCount == 0 &&
+               underfilledPlan.underfilledCpuCandidates == FWBW_GPU_PRODUCTION_MIN_PAIRS_FOR_GPU - 1 &&
+               underfilledPlan.fallbackCandidates == FWBW_GPU_PRODUCTION_MIN_PAIRS_FOR_GPU - 1 &&
+               crossoverPlan.batchCount == 1 &&
+               crossoverPlan.eligibleCandidates == FWBW_GPU_PRODUCTION_MIN_PAIRS_FOR_GPU &&
+               crossoverBatches[0].candidateCount == FWBW_GPU_PRODUCTION_MIN_PAIRS_FOR_GPU;
+        std::printf(
+            "candidate-batching-pr4c phase=PR4-C case=production-selector-crossover minPairs=%d underfilledBatches=%d underfilledCpu=%d crossoverBatches=%d crossoverEligible=%d maxBatchCells=%llu %s\n",
+            config.minPairsForGpu,
+            underfilledPlan.batchCount,
+            underfilledPlan.underfilledCpuCandidates,
+            crossoverPlan.batchCount,
+            crossoverPlan.eligibleCandidates,
+            static_cast<unsigned long long>(config.maxCellsPerBatch),
+            pass ? "PASS" : "FAIL"
+        );
+        ok = pass && ok;
+    }
+
+    {
         FwbwGpuCandidateBatchingConfig config = defaultFwbwGpuCandidateBatchingConfig();
         std::vector<FwbwGpuCandidateBatchInput> candidates;
         candidates.push_back(makeBatchCandidate(config, 740, 0, 40, 100));
